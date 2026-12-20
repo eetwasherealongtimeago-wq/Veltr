@@ -146,6 +146,16 @@ def wall_forces(case_dir, time: str | None = None, patches: list[str] | None = N
 HISTORY_KEYS = ("iteration", "Cd", "Cl", "Cs", "Cm", "Cl_front", "Cl_rear")
 
 
+def history_entry(forces: dict) -> dict:
+    """Compact per-write record of ``wall_forces``: coefficients plus the axial drag/lift bins
+    (kept so that breakdowns can be window-averaged like the coefficients)."""
+    h = {k: forces[k] for k in HISTORY_KEYS if k in forces}
+    b = forces.get("bins")
+    if b:
+        h["bins"] = {"x": list(b["x"]), "drag": list(b["drag"]), "lift": list(b["lift"])}
+    return h
+
+
 def force_history(case_dir, meta: dict | None = None) -> list[dict]:
     """Coefficients at every result time currently on disk (the window kept by purgeWrite).
 
@@ -158,8 +168,7 @@ def force_history(case_dir, meta: dict | None = None) -> list[dict]:
     for t in case.times():
         if float(t) <= 0:
             continue
-        r = wall_forces(case, t, meta=meta)
-        hist.append({k: r[k] for k in HISTORY_KEYS if k in r})
+        hist.append(history_entry(wall_forces(case, t, meta=meta)))
     return hist
 
 
@@ -180,6 +189,13 @@ def summarize_history(hist: list[dict], average_fraction: float = 0.3) -> dict:
     states = [out[k]["state"] for k in ("Cd", "Cl") if k in out]
     out["state"] = ("drifting" if "drifting" in states else "insufficient" if "insufficient" in states
                     else "oscillating" if "oscillating" in states else "converged")
+    # window-averaged axial breakdown over the same window as the coefficients
+    n_win = max(1, int(round(len(hist) * average_fraction)))
+    win = [h.get("bins") for h in hist[-n_win:]]
+    if all(win) and len({len(b["drag"]) for b in win}) == 1:
+        out["bins"] = {"x": win[-1]["x"], "samples": len(win),
+                       "drag": np.mean([b["drag"] for b in win], axis=0).tolist(),
+                       "lift": np.mean([b["lift"] for b in win], axis=0).tolist()}
     return out
 
 
