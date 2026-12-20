@@ -146,10 +146,12 @@ def performance_run(rc) -> RunOutput:
     R = v.wheel_radius()
     dt = p["dt"]
 
-    def accel(speed):
+    def accel(speed, min_gear=1):
+        """Acceleration in the best gear not below min_gear (a run only upshifts: no shift chatter)."""
         tyre = v.max_longitudinal_accel(speed, False, rho) * v.mass
-        drive, gear = v.powertrain.max_tractive_force(max(speed, 0.1), R)
-        return (min(tyre, drive) - v.resistive_force(speed, rho)) / v.mass, gear
+        per = v.powertrain.wheel_force_envelope([max(speed, 0.1)], R)["per_gear"][:, 0]
+        k = (min_gear - 1) + int(np.argmax(per[min_gear - 1:]))
+        return (min(tyre, float(per[k])) - v.resistive_force(speed, rho)) / v.mass, k + 1
 
     def decel(speed):
         tyre = v.max_longitudinal_accel(speed, True, rho) * v.mass
@@ -161,7 +163,7 @@ def performance_run(rc) -> RunOutput:
     T, S, V, GEAR = [0.0], [0.0], [0.0], [1]
     marks = {}
     while t < p["max_time_s"]:
-        a, g = accel(spd)
+        a, g = accel(spd, gear_prev or 1)
         if gear_prev is not None and g != gear_prev and p["shift_time_s"] > 0:
             ts = p["shift_time_s"]
             a_coast = -v.resistive_force(spd, rho) / v.mass
@@ -184,7 +186,13 @@ def performance_run(rc) -> RunOutput:
         if "quarter_mile" not in marks and s >= 402.336:
             marks["quarter_mile"] = t
             marks["quarter_mile_speed"] = spd
-    top = max(V)
+    # top speed: where the best-gear tractive force (traction-limited) meets drag + rolling resistance
+    vg = np.linspace(1.0, v.powertrain.top_speed_by_gearing(R) * 1.001, 3000)
+    env = v.powertrain.wheel_force_envelope(vg, R)["max_force"]
+    surplus = np.array([min(f, v.max_longitudinal_accel(x, False, rho) * v.mass) - v.resistive_force(x, rho) for x, f in zip(vg, env)])
+    pos = np.flatnonzero(surplus > 0)
+    top = float(vg[pos[-1]]) if pos.size else float(max(V))
+    top_limit = "gearing (rev limiter)" if pos.size and pos[-1] == len(vg) - 1 else "power vs drag"
     # braking from 100 km/h
     spd, s = 100 / 3.6, 0.0
     while spd > 0:
@@ -202,14 +210,15 @@ def performance_run(rc) -> RunOutput:
     add("t_0_60", marks.get("0_60"), "s", "0-60 km/h", "min")
     add("t_0_200", marks.get("0_200"), "s", "0-200 km/h", "min")
     add("quarter_mile_s", marks.get("quarter_mile"), "s", "Quarter mile", "min")
-    add("top_speed_kmh", top * 3.6, "km/h", "Top speed (power/drag limited)", "max")
+    add("top_speed_kmh", top * 3.6, "km/h", f"Top speed (limited by {top_limit})", "max")
     add("brake_100_0_m", brake100, "m", "Braking distance 100-0 km/h", "min")
     add("lateral_g_low", lat[0], "g", "Lateral grip at 10 m/s", "max")
     add("lateral_g_high", lat[-1], "g", f"Lateral grip at {max(top, 20) * 3.6:.0f} km/h", "max")
     charts = {"accel": chart("Acceleration run", "Time (s)", "Speed (km/h)", [{"name": "Speed", "x": T[::5], "y": np.asarray(V[::5]) * 3.6}]),
               "lateral": chart("Lateral grip vs speed", "Speed (km/h)", "Lateral acceleration (g)",
                                [{"name": "Max lateral", "x": np.linspace(10, max(top, 20), 25) * 3.6, "y": lat}])}
-    return RunOutput(metrics=m, summary={"marks": marks, "top_speed_kmh": top * 3.6, "braking_100_m": brake100},
+    return RunOutput(metrics=m, summary={"marks": marks, "top_speed_kmh": top * 3.6, "top_speed_limit": top_limit,
+                                         "braking_100_m": brake100},
                      assumptions=["Point-mass longitudinal dynamics with tyre-limited traction/braking and the powertrain envelope.",
                                   "Rotational inertia of wheels and driveline neglected (times slightly optimistic).",
                                   "Launch from rest with ideal clutch slip; shift pauses as specified."] + ([note] if note else []),

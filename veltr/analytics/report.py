@@ -124,8 +124,12 @@ def _ticks(lo, hi, n=5):
 
 
 def line_chart(series: list[dict], x_label: str = "", y_label: str = "", width: int = 880, height: int = 260,
-               ref_lines: list[dict] | None = None) -> str:
-    """series: [{name, x, y}] (<= 8). ref_lines: [{name, value}] dashed horizontal references."""
+               ref_lines: list[dict] | None = None, mode: str = "line", shade_from: float | None = None) -> str:
+    """series: [{name, x, y}] (<= 8). ref_lines: [{name, value}] dashed horizontal references.
+
+    mode: "line", "step" (held values, e.g. gear) or "scatter" (8 px dots, translucent so density reads).
+    shade_from: shade x >= this value (e.g. the averaging window of a transient run).
+    """
     pad_l, pad_r, pad_t, pad_b = 56, 110 if len(series) <= 4 else 20, 12, 36
     xs = np.concatenate([np.asarray(s["x"], float) for s in series])
     ys = np.concatenate([np.asarray(s["y"], float) for s in series] + [np.array([r["value"] for r in ref_lines or []], float)])
@@ -143,6 +147,9 @@ def line_chart(series: list[dict], x_label: str = "", y_label: str = "", width: 
     xt = _ticks(x0, x1, 6)
     for t, lab in zip(xt, _tick_labels(xt)):
         parts.append(f'<text x="{X(t):.1f}" y="{pad_t + H + 16}" text-anchor="middle">{lab}</text>')
+    if shade_from is not None and x0 <= shade_from < x1:
+        parts.append(f'<rect x="{X(shade_from):.1f}" y="{pad_t}" width="{pad_l + W - X(shade_from):.1f}" height="{H}" fill="var(--grid)" opacity=".45">'
+                     f'<title>Averaging window from {fmt(shade_from)}</title></rect>')
     parts.append(f'<line x1="{pad_l}" x2="{pad_l + W}" y1="{pad_t + H}" y2="{pad_t + H}" stroke="var(--axis)" stroke-width="1"/>')
     parts.append(f'<text x="{pad_l + W / 2}" y="{height - 4}" text-anchor="middle">{esc(x_label)}</text>')
     parts.append(f'<text x="12" y="{pad_t + H / 2}" text-anchor="middle" transform="rotate(-90 12 {pad_t + H / 2})">{esc(y_label)}</text>')
@@ -154,10 +161,18 @@ def line_chart(series: list[dict], x_label: str = "", y_label: str = "", width: 
     for i, s in enumerate(series[:8]):
         x, y = np.asarray(s["x"], float), np.asarray(s["y"], float)
         ok = np.isfinite(x) & np.isfinite(y)
-        pts = " ".join(f"{X(a):.1f},{Y(b):.1f}" for a, b in zip(x[ok], y[ok]))
         col = f"var(--s{i + 1})"
-        parts.append(f'<polyline points="{pts}" fill="none" stroke="{col}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>')
-        if ok.any():
+        if mode == "scatter":
+            step = max(1, int(ok.sum() / 1500))
+            parts.append(f'<g fill="{col}" fill-opacity=".35">' + "".join(
+                f'<circle cx="{X(a):.1f}" cy="{Y(b):.1f}" r="4"/>' for a, b in list(zip(x[ok], y[ok]))[::step]) + "</g>")
+        else:
+            xa, ya = x[ok], y[ok]
+            if mode == "step" and len(xa) > 1:
+                xa, ya = np.repeat(xa, 2)[1:], np.repeat(ya, 2)[:-1]
+            pts = " ".join(f"{X(a):.1f},{Y(b):.1f}" for a, b in zip(xa, ya))
+            parts.append(f'<polyline points="{pts}" fill="none" stroke="{col}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>')
+        if ok.any() and mode != "scatter":
             xe, ye = x[ok][-1], y[ok][-1]
             parts.append(f'<circle cx="{X(xe):.1f}" cy="{Y(ye):.1f}" r="4" fill="{col}" stroke="var(--surface)" stroke-width="2">'
                          f'<title>{esc(s["name"])}: {fmt(ye)} at {fmt(xe)}</title></circle>')
@@ -286,7 +301,8 @@ def build_report(title: str, blocks: list[dict], subtitle: str = "", project: st
         elif t == "metrics":
             inner = _metric_tiles(b["metrics"])
         elif t == "line":
-            inner = line_chart(b["series"], b.get("x_label", ""), b.get("y_label", ""), ref_lines=b.get("ref_lines"))
+            inner = line_chart(b["series"], b.get("x_label", ""), b.get("y_label", ""), ref_lines=b.get("ref_lines"),
+                               mode=b.get("mode", "line"), shade_from=b.get("shade_from"))
         elif t == "bar":
             inner = bar_chart(b["labels"], b["values"], b.get("unit", ""))
         elif t == "table":

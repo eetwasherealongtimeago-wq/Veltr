@@ -326,11 +326,13 @@ def vehicle_rules(metrics: dict, ctx: dict) -> list[Insight]:
     v = ctx.get("vehicle")
     if v is not None:
         nf = v.natural_frequencies()
-        if nf["rear_hz"] < nf["front_hz"]:
+        ratio = nf["rear_hz"] / max(nf["front_hz"], 1e-9)
+        if ratio < 0.97:  # a difference smaller than ~3% is within spring-rate tolerances and has no practical effect
             out.append(Insight(
                 "vehicle.ride", "vehicle", "advisory", "Rear ride frequency is lower than the front",
                 "Over bumps the car may pitch more than necessary.",
-                f"Front {nf['front_hz']:.2f} Hz, rear {nf['rear_hz']:.2f} Hz. 'Flat ride' practice for road cars keeps the rear 10-20% above the front so both ends settle together.",
+                f"Front {nf['front_hz']:.2f} Hz, rear {nf['rear_hz']:.2f} Hz ({100 * (ratio - 1):+.0f}%). 'Flat ride' practice for road cars "
+                "keeps the rear 10-20% above the front so both ends settle together; race cars often deviate for aero platform reasons.",
                 [_ev("front ride frequency", nf["front_hz"], "Hz"), _ev("rear ride frequency", nf["rear_hz"], "Hz")],
                 [Suggestion("Increase rear wheel rate or reduce front", "Aligns the pitch response after a bump.",
                             "Less pitching", ["Changes roll stiffness balance"], "Virtual Proving Ground bump test")],

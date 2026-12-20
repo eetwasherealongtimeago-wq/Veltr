@@ -35,7 +35,9 @@ FIELD_INFO = {
     "min_principal": {"label": "Min principal stress", "unit": "Pa", "colormap": "diverging", "center": 0.0},
     "displacement_magnitude": {"label": "Displacement", "unit": "m", "colormap": "sequential"},
     "safety_factor": {"label": "Safety factor", "unit": "", "colormap": "status", "thresholds": [1.0, 1.5, 3.0]},
-    "temperature": {"label": "Temperature", "unit": "K", "colormap": "sequential"},
+    "temperature": {"label": "Temperature", "unit": "°C", "colormap": "sequential"},
+    "peak_temperature": {"label": "Peak temperature over time", "unit": "°C", "colormap": "sequential"},
+    "fatigue_life": {"label": "Fatigue life, log10(repeats)", "unit": "", "colormap": "sequential"},
     "drag_density": {"label": "Local drag contribution", "unit": "N/m²", "colormap": "diverging", "center": 0.0},
 }
 

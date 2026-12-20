@@ -255,14 +255,17 @@ register(SimType(
     presets={"preview": {"cells_per_length": 64, "warmup_lengths": 2.0, "average_lengths": 2.0},
              "standard": {"cells_per_length": 112, "warmup_lengths": 2.5, "average_lengths": 3.0},
              "high": {"cells_per_length": 180, "warmup_lengths": 3.0, "average_lengths": 6.0, "u_lattice": 0.06}},
-    preset_notes={"preview": "Coarse grid: trends and flow structures only; Cd typically within ~20-30%.",
-                  "standard": "Indicative absolute values (sphere benchmark +14% at 16 cells/diameter); reliable for comparisons at equal resolution.",
-                  "high": "Finer grid and longer averaging; boundary layers remain unresolved - use OpenFOAM for absolute drag."},
+    preset_notes={"preview": "Coarse grid: flow structures and wakes only. Force values are not reliable at this resolution.",
+                  "standard": "Flow structures, wakes and drafting trends. Absolute forces on ground vehicles are not yet validated: "
+                              "use the OpenFOAM simulation for drag and downforce numbers.",
+                  "high": "Finer grid and longer averaging; boundary layers remain unresolved (no wall model). Use OpenFOAM for absolute forces."},
     estimate=lbm_estimate, available=lambda: (__import__("veltr.core.jit", fromlist=["HAVE_NUMBA"]).HAVE_NUMBA,
                                               "numba is not installed (pip install numba)"),
     resource="heavy", insight_kinds=("aero",), version="1",
-    validation="Sphere at Re=100 vs Schiller-Naumann (Cd +14% at 16 cells/diameter), uniform-flow preservation, voxel centring (tests/test_lbm.py).",
-    status="validated"))
+    validation="Sphere at Re=100 vs Schiller-Naumann: Cd +14% at 16 cells/diameter (tests/test_lbm.py). Ahmed body 25° at "
+               "64 cells/length, Re 2.8 million: Cd 1.06 against 0.285 measured, so high-Reynolds ground-vehicle forces fail "
+               "validation at present (docs/VALIDATION.md).",
+    status="experimental"))
 
 
 # ================================================================== OpenFOAM

@@ -33,6 +33,14 @@ WEB_DIST = os.path.join(os.path.dirname(os.path.dirname(__file__)), "web", "dist
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
 
 
+def host_only(h: str) -> str:
+    """Host header without the port ('[::1]:8000' -> '[::1]', 'localhost:80' -> 'localhost')."""
+    h = h.strip().lower()
+    if h.startswith("["):
+        return h[:h.find("]") + 1] if "]" in h else h
+    return h.split(":", 1)[0]
+
+
 def J(obj, status: int = 200) -> JSONResponse:
     return JSONResponse(jsonable(obj), status_code=status)
 
@@ -45,7 +53,7 @@ def create_app(state: AppState | None = None, require_token: bool = True) -> Fas
     # ---------------------------------------------------------------- security
     @app.middleware("http")
     async def guard(request: Request, call_next):
-        host = (request.headers.get("host") or "").rsplit(":", 1)[0]
+        host = host_only(request.headers.get("host") or "")
         if host not in LOCAL_HOSTS and host != "testserver":
             return JSONResponse({"detail": "forbidden host"}, status_code=403)
         path = request.url.path
@@ -377,7 +385,8 @@ def create_app(state: AppState | None = None, require_token: bool = True) -> Fas
 
     @app.post("/api/setups/{sid}/run")
     def setup_run(sid: str, body: dict = Body(default={})):
-        return J(st.submit_setup(sid, force=bool(body.get("force")), label=body.get("label", ""), priority=int(body.get("priority", 0))))
+        return J(st.submit_setup(sid, force=bool(body.get("force")), label=body.get("label", ""), priority=int(body.get("priority", 0)),
+                                 use_cache=not body.get("no_cache")))
 
     @app.post("/api/setups/{sid}/mesh")
     def setup_mesh(sid: str):
@@ -578,7 +587,7 @@ def create_app(state: AppState | None = None, require_token: bool = True) -> Fas
     # ---------------------------------------------------------------- events
     @app.websocket("/api/events")
     async def events(ws: WebSocket):
-        host = (ws.headers.get("host") or "").rsplit(":", 1)[0]
+        host = host_only(ws.headers.get("host") or "")
         tok = ws.query_params.get("token") or ws.cookies.get("veltr_token")
         if (require_token and tok != st.token) or (host not in LOCAL_HOSTS and host != "testserver"):
             await ws.close(code=4401)

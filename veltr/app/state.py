@@ -98,6 +98,9 @@ class AppState:
         return self._attach(Project.create(folder, name, description))
 
     def open_project(self, path: str, force: bool = False) -> Project:
+        if self.project is not None and os.path.realpath(self.project.path) == os.path.realpath(
+                os.path.dirname(path) if path.endswith("project.json") else path):
+            return self.project
         return self._attach(Project.open(path, force=force))
 
     def close_project(self):
@@ -150,7 +153,8 @@ class AppState:
         return None
 
     def submit_setup(self, setup_id: str, force: bool = False, label: str = "", project: Project | None = None,
-                     priority: int = 0, study: str | None = None) -> dict:
+                     priority: int = 0, study: str | None = None, use_cache: bool = True) -> dict:
+        """Queue a run of a setup. force: skip the memory check. use_cache: reuse a cached result with identical inputs."""
         p = project or self.require_project()
         setup = p.get("setups", setup_id)
         st = sims.get_type(setup["type"])
@@ -170,15 +174,16 @@ class AppState:
         rid = run["id"]
 
         def job(ctx):
-            return sims.execute(p, setup, p.data["runs"][rid], ctx, self.settings, self.cache)
+            return sims.execute(p, setup, p.data["runs"][rid], ctx, self.settings, self.cache if use_cache else None)
 
         j = self.jobs.submit(job, f"{setup.get('name', setup_id)}", kind=setup["type"], resource=st.resource, priority=priority,
                              estimate_s=est.get("seconds"), meta={"run": rid, "setup": setup_id, "project": p.path, "study": study})
         p.update_run(rid, job=j.id)
         return {"run": p.data["runs"][rid], "job": j.to_dict(), "estimate": est, "warning": problem}
 
-    def run_sync(self, setup_id: str, project: Project | None = None, timeout: float | None = None, study: str | None = None) -> dict:
-        r = self.submit_setup(setup_id, project=project, force=True, study=study)
+    def run_sync(self, setup_id: str, project: Project | None = None, timeout: float | None = None, study: str | None = None,
+                 use_cache: bool = True) -> dict:
+        r = self.submit_setup(setup_id, project=project, force=True, study=study, use_cache=use_cache)
         j = self.jobs.wait(r["job"]["id"], timeout)
         p = project or self.project
         rec = p.run_record(r["run"]["id"])

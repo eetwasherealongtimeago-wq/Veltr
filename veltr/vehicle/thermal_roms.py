@@ -87,31 +87,79 @@ class Radiator:
 # ----------------------------------------------------------------------------- brake disc
 @dataclass
 class BrakeDisc:
+    """Lumped brake disc: braking heat in, convection and radiation out.
+
+    Convection combines two textbook mechanisms, blended as (h1^3 + h2^3)^(1/3)
+    (Churchill-type mixed-convection blending):
+
+    * the disc's own rotation: rotating disc in still air (Cobb & Saunders),
+      Nu = 0.36 Re_w^0.5 laminar, 0.015 Re_w^0.8 turbulent, Re_w = w r^2 / nu;
+    * air flowing past it: turbulent flat plate (Incropera eq. 7.38),
+      Nu = 0.037 Re^0.8 Pr^(1/3), at ``exposure`` times the vehicle speed.
+
+    Vented discs add the vane passage area, cooled at the rotation-driven rate
+    times ``vane_effectiveness``. ``exposure`` (how much of the vehicle's speed
+    reaches the disc: about 0.2-0.3 behind a wheel, 0.5-0.7 with a cooling
+    duct) and ``vane_effectiveness`` are assumptions, not correlations:
+    calibrate them, or ``calibrate``, against a test or a CFD/FEM run.
+    """
     mass: float = 8.0  # kg
     cp: float = 460.0  # J/kg K (grey iron); carbon-ceramic ~ 800-1200
     diameter: float = 0.34
-    area: float = 0.15  # m^2 wetted (both faces + vanes, effective)
+    inner_diameter: float = 0.0  # friction-ring inner diameter; 0 = 0.6 x diameter
+    vane_area: float | None = None  # m^2 internal passage area; None = 1.1 x face area if vented
     emissivity: float = 0.55
     heat_partition: float = 0.9  # fraction of braking energy into the disc (rest to the pad)
     vented: bool = True
+    exposure: float = 0.25
+    vane_effectiveness: float = 1.0
     k_air: float = 0.028
     nu_air: float = 1.7e-5
+    pr_air: float = 0.71
     wheel_radius: float = 0.32
     max_temp: float = 700.0  # C, material/pad fade guidance
     calibrate: float = 1.0
 
-    def h(self, speed: float) -> float:
-        """Convective coefficient from rotating-disc correlations (Dorfman/Limpert form)."""
+    @property
+    def face_area(self) -> float:
+        di = self.inner_diameter or 0.6 * self.diameter
+        return 2 * np.pi / 4 * (self.diameter ** 2 - di ** 2)
+
+    @property
+    def vanes(self) -> float:
+        if not self.vented:
+            return 0.0
+        return 1.1 * self.face_area if self.vane_area is None else self.vane_area
+
+    @property
+    def area(self) -> float:
+        """Total convecting area (both faces + vane passages)."""
+        return self.face_area + self.vanes
+
+    def _h_rot(self, speed: float) -> float:
         omega = abs(speed) / self.wheel_radius
         re = omega * (self.diameter / 2) ** 2 / self.nu_air
         nu = 0.36 * re ** 0.5 if re < 2.4e5 else 0.015 * re ** 0.8
-        hv = nu * self.k_air / self.diameter
-        return self.calibrate * (hv * (1.6 if self.vented else 1.0) + 5.0)  # + natural convection floor
+        return nu * self.k_air / (self.diameter / 2)
+
+    def _h_cross(self, speed: float) -> float:
+        re = self.exposure * abs(speed) * self.diameter / self.nu_air
+        return 0.037 * re ** 0.8 * self.pr_air ** (1 / 3) * self.k_air / self.diameter
+
+    def hA(self, speed: float) -> float:
+        """Convective conductance (W/K) at a vehicle speed (m/s), incl. a 5 W/m2K natural-convection floor."""
+        hf = (self._h_rot(speed) ** 3 + self._h_cross(speed) ** 3) ** (1 / 3)
+        hv = self.vane_effectiveness * self._h_rot(speed)
+        return self.calibrate * (hf * self.face_area + hv * self.vanes + 5.0 * self.area)
+
+    def h(self, speed: float) -> float:
+        """Area-averaged convective coefficient (W/m2K)."""
+        return self.hA(speed) / self.area
 
     def step(self, T: float, brake_power: float, speed: float, T_amb: float, dt: float) -> float:
         Tk, Ta = T + 273.15, T_amb + 273.15
         q_in = self.heat_partition * brake_power
-        q_out = self.h(speed) * self.area * (T - T_amb) + self.emissivity * SIGMA * self.area * (Tk ** 4 - Ta ** 4)
+        q_out = self.hA(speed) * (T - T_amb) + self.emissivity * SIGMA * self.face_area * (Tk ** 4 - Ta ** 4)
         return T + (q_in - q_out) / (self.mass * self.cp) * dt
 
     def simulate(self, t, brake_power, speed, T0: float = 40.0, T_amb: float = 25.0) -> np.ndarray:

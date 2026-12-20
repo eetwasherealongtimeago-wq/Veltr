@@ -346,11 +346,18 @@ register(SimType(
 
 # ------------------------------------------------------------------ thermal
 def _thermal_bcs(rc, table):
+    """Setup thermal BCs (temperatures in °C) -> solver BCs (kelvin), selections remapped to the current mesh."""
     bcs = []
     for b in rc.setup.get("thermal_bcs") or []:
         b = dict(b)
         if "selection" in b:
             b["selection"] = remap_selection(b["selection"], table)
+        # setups store temperatures in °C (as the UI shows them); the solver works in kelvin
+        if b["type"] == "temperature":
+            b["value"] = float(b["value"]) + 273.15
+        for k in ("t_inf", "t_amb"):
+            if k in b:
+                b[k] = float(b[k]) + 273.15
         bcs.append(b)
     if not bcs:
         raise ValueError("add thermal boundary conditions (temperature, heat flux/power, convection or radiation)")
@@ -368,30 +375,43 @@ def thermal_run(rc) -> RunOutput:
     t_init = p["initial_temperature_c"] + 273.15
     transient = p["mode"] == "transient"
     if transient:
-        res = tm.solve_transient(bcs, p["end_time_s"], t_init=t_init, tol=p["step_tolerance_K"], n_snapshots=p["snapshots"],
+        res = tm.solve_transient(bcs, p["end_time_s"], t_init=t_init, tol=p["step_tolerance_K"], rel_tol=p["step_rel_tolerance"],
+                                 n_snapshots=p["snapshots"],
                                  probes=rc.setup.get("probes") or None, progress=lambda f, s: rc.progress(0.3 + 0.6 * f, s),
                                  cancel=rc.cancelled)
     else:
         res = tm.solve_steady(bcs, t_init=t_init, progress=lambda f, s: rc.progress(0.3 + 0.6 * f, s))
     T = np.asarray(res.temperature)
+    Tpk = np.asarray(res.peak) if transient and res.peak is not None else T
     src = {"solver": "Veltr FEM heat conduction", "run": rc.run["id"]}
-    metrics = {"max_temperature_C": Metric("max_temperature_C", float(T.max() - 273.15), "°C", "Maximum temperature", direction="min",
+    metrics = {"max_temperature_C": Metric("max_temperature_C", float(Tpk.max() - 273.15), "°C",
+                                           "Peak temperature (over time)" if transient else "Maximum temperature", direction="min",
                                            group="thermal", source=src),
-               "min_temperature_C": Metric("min_temperature_C", float(T.min() - 273.15), "°C", "Minimum temperature", group="thermal", source=src)}
+               "min_temperature_C": Metric("min_temperature_C", float(T.min() - 273.15), "°C",
+                                           "Minimum temperature at the end" if transient else "Minimum temperature", group="thermal", source=src)}
+    if transient:
+        metrics["final_max_temperature_C"] = Metric("final_max_temperature_C", float(T.max() - 273.15), "°C", "Maximum temperature at the end",
+                                                    direction="min", group="thermal", source=src)
     for k, v in (res.summary.get("heat_balance") or {}).items():
         metrics[f"heat_{k}"] = Metric(f"heat_{k}", float(v), "W", f"Heat leaving through {k}", group="thermal", source=src)
     limits = [mat["t_max"] for mat in mats if mat.get("t_max")]  # K
-    ctx = {"max_temperature": float(T.max()), "temperature_limit": min(limits) if limits else None}
+    ctx = {"max_temperature": float(Tpk.max()), "temperature_limit": min(limits) if limits else None}
     fields = {"temperature": T - 273.15}
+    if transient:
+        fields["peak_temperature"] = Tpk - 273.15
     charts = {}
     if transient and res.times is not None and res.history is not None:
         H = np.asarray(res.history)
         charts["history"] = chart("Temperature vs time", "Time (s)", "Temperature (°C)",
                                   [{"name": "Maximum", "x": res.times, "y": H.max(1) - 273.15},
                                    {"name": "Mean", "x": res.times, "y": H.mean(1) - 273.15}])
-        for name, pr in (res.probes or {}).items():
+        pt = np.asarray((res.probes or {}).get("t", []), float)
+        every = max(1, len(pt) // 2000)
+        for name, vals in (res.probes or {}).items():
+            if name == "t":
+                continue
             charts.setdefault("probes", chart("Probe temperatures", "Time (s)", "Temperature (°C)", []))["series"].append(
-                {"name": name, "x": np.asarray(pr["t"]).tolist(), "y": (np.asarray(pr["T"]) - 273.15).tolist()})
+                {"name": name, "x": pt[::every].tolist(), "y": (np.asarray(vals, float)[::every] - 273.15).tolist()})
         # time-resolved surface animation: keep a bounded number of frames
         s = m.surface_trimesh()
         ids = s.meta["node_ids"]
@@ -416,11 +436,15 @@ register(SimType(
         Param("initial_temperature_c", 20.0, "Initial / reference temperature", "°C"),
         Param("end_time_s", 600.0, "End time", "s", min=0.001, group="Transient"),
         Param("step_tolerance_K", 0.05, "Time-step error tolerance", "K", min=1e-4, max=5, group="Transient", advanced=True),
+        Param("step_rel_tolerance", 1e-3, "…or fraction of the temperature range", min=0, max=0.05, group="Transient", advanced=True,
+              help="Each step's error may be this fraction of the temperature range reached so far, if larger than the K tolerance."),
         Param("snapshots", 60, "Stored frames", kind="int", min=2, max=500, group="Transient", advanced=True),
     ],
-    presets={"preview": {"element_order": 1, "step_tolerance_K": 0.5}, "standard": {"element_order": 2, "step_tolerance_K": 0.05},
-             "high": {"element_order": 2, "size_min_fraction": 0.1, "step_tolerance_K": 0.01}},
-    preset_notes={"standard": "Fin, lumped-capacitance and radiation-equilibrium analytic solutions reproduced in the test suite; adaptive steps hold the stated K tolerance."},
+    presets={"preview": {"element_order": 1, "step_tolerance_K": 0.5, "step_rel_tolerance": 5e-3},
+             "standard": {"element_order": 2, "step_tolerance_K": 0.05, "step_rel_tolerance": 1e-3},
+             "high": {"element_order": 2, "size_min_fraction": 0.1, "step_tolerance_K": 0.01, "step_rel_tolerance": 2e-4}},
+    preset_notes={"standard": "Fin, lumped-capacitance, radiation-equilibrium and radiative-cooling references reproduced in the test suite; "
+                              "adaptive steps hold each step's error below 0.05 K or 0.1% of the temperature range."},
     estimate=_mesh_estimate, resource="heavy", needs=("model",), insight_kinds=("thermal",), version="1",
     validation="Fin with adiabatic tip (<0.1 K), lumped-capacitance transient (<0.05 K), radiation equilibrium (0.2%) (tests/test_thermal.py).", status="validated"))
 

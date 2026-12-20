@@ -46,3 +46,24 @@ def test_radiation_equilibrium_with_generation():
     r = tm.solve_steady(bcs, t_init=400.0)
     T_an = (P / (0.9 * 5.670374419e-8 * 0.06)) ** 0.25
     assert r.temperature.mean() == pytest.approx(T_an, rel=2e-3)
+
+
+def test_transient_radiative_cooling_matches_ode():
+    """Lumped copper cube cooling by radiation and convection (nonlinear transient path) vs an ODE reference."""
+    from scipy.integrate import solve_ivp
+    a = 0.02
+    c = box_mesh((a, a, a), (3, 3, 3))
+    cu = {"k": 400.0, "density": 8900, "cp": 385}
+    tm = ThermalModel(c, [cu])
+    eps, h, Ta, T0, t_end = 0.8, 15.0, 300.0, 1000.0, 600.0
+    bcs = [{"type": "radiation", "selection": {"kind": "all"}, "emissivity": eps, "t_amb": Ta},
+           {"type": "convection", "selection": {"kind": "all"}, "h": h, "t_inf": Ta}]
+    r = tm.solve_transient(bcs, t_end, T0, tol=0.05, probes={"centre": [a / 2] * 3})
+    A, mc = 6 * a * a, 8900 * 385 * a ** 3
+    sol = solve_ivp(lambda t, T: [-(eps * 5.670374419e-8 * A * (T[0] ** 4 - Ta ** 4) + h * A * (T[0] - Ta)) / mc],
+                    (0, t_end), [T0], rtol=1e-10, atol=1e-8, dense_output=True)
+    assert r.temperature.mean() == pytest.approx(sol.y[0, -1], abs=0.5)
+    pt = np.asarray(r.probes["t"])
+    ref = sol.sol(pt)[0]
+    assert np.abs(np.asarray(r.probes["centre"]) - ref).max() < 1.5
+    assert r.summary["linear_solver"] == "direct" and r.summary["cg_iterations"] > 0  # radiation went through the matrix-free path

@@ -67,6 +67,9 @@ class ProjectLocked(RuntimeError):
     pass
 
 
+_OPEN_IN_PROCESS: set[str] = set()  # real paths of projects open in this process
+
+
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
@@ -96,6 +99,7 @@ class Project:
         self.dirty = False
         self.last_save = time.time()
         self._locked = False
+        self.read_only = False
         self.listeners: list = []  # callables(event: dict)
 
     # ------------------------------------------------------------------ lifecycle
@@ -116,7 +120,8 @@ class Project:
         return p
 
     @classmethod
-    def open(cls, path: str, force: bool = False) -> "Project":
+    def open(cls, path: str, force: bool = False, read_only: bool = False) -> "Project":
+        """Open a project folder. read_only: no lock and no writes (reports, inspection while it is open elsewhere)."""
         if os.path.isfile(path) and os.path.basename(path) == "project.json":
             path = os.path.dirname(path)
         fn = os.path.join(path, "project.json")
@@ -129,24 +134,42 @@ class Project:
         for k in KINDS + ("runs",):
             data.setdefault(k, {})
         p = cls(path, data)
+        if read_only:
+            p.read_only = True
+            return p
         p.acquire_lock(force=force)
         p._recover_interrupted_runs()
         return p
 
     def acquire_lock(self, force: bool = False) -> None:
+        """Lock the folder: one writer at a time (a stale lock from a dead process is taken over).
+
+        A lock held by another live process on this machine, by another machine (shared
+        drive) or by another open Project in this process raises ProjectLocked; force=True
+        opens anyway (the user confirms that the other copy is closed).
+        """
         fn = os.path.join(self.path, ".lock")
         me = f"{os.getpid()}@{socket.gethostname()}"
-        if os.path.exists(fn) and not force:
-            try:
-                with open(fn) as f:
-                    owner = f.read().strip()
+        key = os.path.realpath(self.path)
+        if not force:
+            if key in _OPEN_IN_PROCESS:
+                raise ProjectLocked("this project is already open in this Veltr window")
+            owner = ""
+            if os.path.exists(fn):
+                try:
+                    with open(fn) as f:
+                        owner = f.read().strip()
+                except OSError:
+                    owner = ""
+            if owner and owner != me and "@" in owner:
                 pid, host = owner.split("@", 1)
-                if owner != me and host == socket.gethostname() and _pid_alive(int(pid)):
+                if host != socket.gethostname():
+                    raise ProjectLocked(f"project is open on another computer ({host}); open it anyway only if it is closed there")
+                if pid.isdigit() and _pid_alive(int(pid)):
                     raise ProjectLocked(f"project is open in another Veltr window (process {pid})")
-            except (ValueError, OSError):
-                pass
         with open(fn, "w") as f:
             f.write(me)
+        _OPEN_IN_PROCESS.add(key)
         self._locked = True
 
     def close(self) -> None:
@@ -158,6 +181,7 @@ class Project:
                     os.remove(os.path.join(self.path, ".lock"))
                 except OSError:
                     pass
+                _OPEN_IN_PROCESS.discard(os.path.realpath(self.path))
                 self._locked = False
 
     # ------------------------------------------------------------------ persistence
@@ -176,6 +200,8 @@ class Project:
                     pass
 
     def save(self) -> None:
+        if self.read_only:
+            return
         with self.lock:
             write_json_atomic(os.path.join(self.path, "project.json"), self.data)
             self.dirty = False
@@ -261,7 +287,13 @@ class Project:
         for k in KINDS:
             ea, eb = A.get(k, {}), B.get(k, {})
             changed = [i for i in set(ea) & set(eb) if json.dumps(ea[i], sort_keys=True) != json.dumps(eb[i], sort_keys=True)]
-            out[k] = {"added": sorted(set(eb) - set(ea)), "removed": sorted(set(ea) - set(eb)), "changed": sorted(changed)}
+            fields = {}
+            for i in changed:
+                rows: list = []
+                _field_diff(ea[i], eb[i], "", rows)
+                fields[i] = [r for r in rows if r["path"] not in ("modified",)]
+            out[k] = {"added": sorted(set(eb) - set(ea)), "removed": sorted(set(ea) - set(eb)), "changed": sorted(changed),
+                      "fields": fields}
         return out
 
     # ------------------------------------------------------------------ generic entities
@@ -607,6 +639,36 @@ class Project:
 
 
 # ---------------------------------------------------------------------- helpers
+def _field_diff(a, b, prefix: str, out: list, limit: int = 60) -> None:
+    """Leaf-level differences [{path, before, after}] between two JSON values (large arrays summarised)."""
+    if len(out) >= limit:
+        return
+    if isinstance(a, dict) and isinstance(b, dict):
+        for k in sorted(set(a) | set(b), key=str):
+            p = f"{prefix}.{k}" if prefix else str(k)
+            if k not in a:
+                out.append({"path": p, "before": None, "after": _short(b[k])})
+            elif k not in b:
+                out.append({"path": p, "before": _short(a[k]), "after": None})
+            elif a[k] != b[k]:
+                _field_diff(a[k], b[k], p, out, limit)
+        return
+    if isinstance(a, list) and isinstance(b, list) and len(a) == len(b) and len(a) <= 50:
+        for i, (x, y) in enumerate(zip(a, b)):
+            if x != y:
+                _field_diff(x, y, f"{prefix}.{i}", out, limit)
+        return
+    out.append({"path": prefix, "before": _short(a), "after": _short(b)})
+
+
+def _short(v):
+    if isinstance(v, list) and len(v) > 12:
+        return f"[{len(v)} items]"
+    if isinstance(v, dict) and len(json.dumps(v, default=str)) > 400:
+        return f"{{{len(v)} fields}}"
+    return v
+
+
 def _deep_merge(a: dict, b: dict) -> dict:
     out = dict(a)
     for k, v in b.items():

@@ -207,22 +207,28 @@ def simulate_lap(vehicle: Vehicle, track: Track, ds: float = 2.0, rho: float = 1
     def gg(v, key):
         return np.interp(v, T["v"], T[key])
 
-    # 1) cornering limit (banking adds g*sin(bank) to the available lateral acceleration)
+    # 1) cornering limit: the highest speed the car can hold through the corner. Banking adds g*sin(bank) to the
+    #    lateral acceleration available; holding speed also needs longitudinal tyre force against drag and gradient,
+    #    which the friction ellipse takes from the lateral capacity (otherwise the speed would chatter at the limit).
     vc = np.full(n, vmax)
     ak = np.abs(kappa)
+    slope = np.sin(np.arctan(grade))
+    bank_ay = G * np.sin(bank) * np.sign(kappa)
     for i in range(n):
         if ak[i] < 1e-5:
             continue
         lo, hi = 0.5, vmax
         for _ in range(40):
             mid = 0.5 * (lo + hi)
-            cap = gg(mid, "ay") + G * np.sin(bank[i]) * np.sign(kappa[i])
+            hold = max(gg(mid, "F_resist") / m + G * slope[i], 0.0)
+            r = min(hold / max(gg(mid, "ax_traction"), 1e-6), 1.0)
+            cap = gg(mid, "ay") * np.sqrt(1.0 - r * r) + bank_ay[i]
             lo, hi = (mid, hi) if mid * mid * ak[i] <= cap else (lo, mid)
         vc[i] = lo
 
     def ell(v, i):
-        ay_need = v * v * ak[i]
-        r = np.clip(ay_need / max(gg(v, "ay"), 1e-6), 0.0, 1.0)
+        ay_tyre = max(v * v * ak[i] - bank_ay[i], 0.0)  # lateral acceleration the tyres must provide
+        r = np.clip(ay_tyre / max(gg(v, "ay"), 1e-6), 0.0, 1.0)
         return np.sqrt(1.0 - r * r)
 
     def accel(v, i):

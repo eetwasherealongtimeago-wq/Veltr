@@ -97,6 +97,38 @@ def cylinder(radius: float = 0.5, height: float = 1.0, segments: int = 48, axis:
     return _orient_axis(m, axis).translated(center)
 
 
+def revolve(profile, segments: int = 72, axis: str = "z", center=(0, 0, 0), name: str = "revolved") -> TriMesh:
+    """Revolve a closed (radius, axial) profile polygon about an axis into a closed solid surface.
+
+    profile: (n, 2) points, radius > 0 everywhere (the profile must not touch the axis),
+    not repeating the first point. Brake discs, hubs, rings, pulleys.
+    """
+    pr = np.asarray(profile, float)
+    if np.any(pr[:, 0] <= 0):
+        raise ValueError("revolve: every profile radius must be > 0 (use a hole at the axis)")
+    th = np.linspace(0, 2 * np.pi, segments, endpoint=False)
+    r, a = pr[:, 0][None, :], pr[:, 1][None, :]
+    c, s_ = np.cos(th)[:, None], np.sin(th)[:, None]
+    if axis == "z":
+        V = np.stack([r * c, r * s_, np.broadcast_to(a, (segments, len(pr)))], -1)
+    elif axis == "y":
+        V = np.stack([r * c, np.broadcast_to(a, (segments, len(pr))), r * s_], -1)
+    else:
+        V = np.stack([np.broadcast_to(a, (segments, len(pr))), r * c, r * s_], -1)
+    n = len(pr)
+    i = np.arange(segments)[:, None]
+    j = np.arange(n)[None, :]
+    a00 = (i * n + j).ravel()
+    a10 = (((i + 1) % segments) * n + j).ravel()
+    a01 = (i * n + (j + 1) % n).ravel()
+    a11 = (((i + 1) % segments) * n + (j + 1) % n).ravel()
+    F = np.concatenate([np.stack([a00, a10, a11], 1), np.stack([a00, a11, a01], 1)])
+    m = TriMesh(V.reshape(-1, 3), F, name)
+    if m.signed_volume < 0:
+        m.faces = m.faces[:, ::-1].copy()
+    return m.translated(center)
+
+
 def _orient_axis(m: TriMesh, axis: str) -> TriMesh:
     if axis == "z":
         return m
