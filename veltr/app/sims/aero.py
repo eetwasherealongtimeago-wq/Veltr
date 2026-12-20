@@ -121,9 +121,10 @@ def _lbm_objects(rc, p, fc):
     return objs, meta, float(ref_area), float(p.get("ref_length_m") or hi[0] - lo[0])
 
 
-def _lbm_settings(p, fc, ref_area, ref_length, threads):
+def _lbm_settings(p, fc, ref_area, ref_length, threads, totals=None):
     from ...cfd.lbm import LBMSettings
-    return LBMSettings(air_speed=fc["airspeed"], vehicle_speed=fc["vehicle_speed"], yaw_deg=fc["yaw_deg"], density=fc["rho"],
+    return LBMSettings(totals=totals, wall_model=p.get("wall_model", "werner-wengle"),
+                       wall_interpolation=bool(p.get("wall_interpolation", True)), air_speed=fc["airspeed"], vehicle_speed=fc["vehicle_speed"], yaw_deg=fc["yaw_deg"], density=fc["rho"],
                        nu=fc["nu"], cells_per_length=p["cells_per_length"], ref_area=ref_area, ref_length=ref_length,
                        upstream=p["upstream"], downstream=p["downstream"], lateral=p["lateral"], top=p["top"],
                        ground=fc["ground"], lateral_bc=p["lateral_bc"], warmup_lengths=p["warmup_lengths"],
@@ -153,7 +154,8 @@ def lbm_run(rc) -> RunOutput:
     env = rc.environment()
     fc = flow_conditions(env, p)
     objs, meta, A, L = _lbm_objects(rc, p, fc)
-    s = _lbm_settings(p, fc, A, L, rc.threads)
+    subject_groups = list(dict.fromkeys(o.group for o, m in zip(objs, meta) if m["subject"]))
+    s = _lbm_settings(p, fc, A, L, rc.threads, totals={"subject": subject_groups})
     rc.progress(0.01, "Voxelising geometry")
     sim = LBMSimulation(objs, s)
     ck = rc.path("checkpoint.npz")
@@ -196,7 +198,9 @@ def lbm_run(rc) -> RunOutput:
     for f in ("checkpoint.npz", "checkpoint_history.json"):
         if os.path.exists(rc.path(f)) and res.meta.get("status") == "completed":
             os.remove(rc.path(f))
-    metrics = aero_lbm(res, rc.run["id"])
+    subject_inst = next((m["instance"] for m in meta if m["subject"]), None)
+    subject_name = next((i.get("name") or i["id"] for i in env.get("instances", []) if i["id"] == subject_inst), subject_inst)
+    metrics = aero_lbm(res, rc.run["id"], subject_name)
     first = next(iter(res.groups))
     conv = _convergence_from_history(res.history, first, res.meta["warmup_steps"] / max(res.meta["steps"], 1))
     charts = {"history": chart("Force coefficients vs flow time", "Flow time (s)", "Coefficient",
@@ -215,7 +219,7 @@ def lbm_run(rc) -> RunOutput:
                                          "and carry larger uncertainty."]
     return RunOutput(
         metrics=metrics, status=status, notes=notes, assumptions=res.assumptions,
-        summary={"groups": res.groups, "meta": res.meta, "flow": fc, "objects": meta, "convergence": conv, "ref_area_m2": A,
+        summary={"groups": res.groups, "totals": res.totals, "meta": res.meta, "flow": fc, "objects": meta, "convergence": conv, "ref_area_m2": A,
                  "ref_length_m": L},
         files=["field.npz", "surface.npz", "surface.json", "streamlines.npz"], charts=charts, insight_ctx=ctx,
         viewport={"surface": "surface.npz", "field": "field.npz", "streamlines": "streamlines.npz", "fields": surf["fields"],
@@ -245,6 +249,11 @@ register(SimType(
         Param("u_lattice", 0.08, "Lattice velocity", min=0.02, max=0.12, group="Numerics", advanced=True,
               help="Lattice Mach number = u·√3. Lower is more accurate and slower."),
         Param("smagorinsky", 0.16, "Smagorinsky constant", min=0.0, max=0.3, group="Numerics", advanced=True),
+        Param("wall_model", "werner-wengle", "Wall model", kind="choice", choices=["werner-wengle", "none"], group="Numerics",
+              advanced=True, help="Equilibrium wall function for the unresolved boundary layer. Without it, flow separates "
+                                  "too early on rounded bodies at road-vehicle Reynolds numbers."),
+        Param("wall_interpolation", True, "Interpolated walls", kind="bool", group="Numerics", advanced=True,
+              help="Place walls at the true surface position (interpolated bounce-back) instead of a voxel staircase."),
         Param("ref_area_m2", 0.0, "Reference area (0 = frontal area)", "m²", min=0, group="Outputs", advanced=True),
         Param("ref_length_m", 0.0, "Reference length (0 = body length)", "m", min=0, group="Outputs", advanced=True),
         Param("time_budget_min", 0.0, "Time limit (0 = none)", "min", min=0, group="Compute"),
@@ -256,14 +265,17 @@ register(SimType(
              "standard": {"cells_per_length": 112, "warmup_lengths": 2.5, "average_lengths": 3.0},
              "high": {"cells_per_length": 180, "warmup_lengths": 3.0, "average_lengths": 6.0, "u_lattice": 0.06}},
     preset_notes={"preview": "Coarse grid: flow structures and wakes only. Force values are not reliable at this resolution.",
-                  "standard": "Flow structures, wakes and drafting trends. Absolute forces on ground vehicles are not yet validated: "
-                              "use the OpenFOAM simulation for drag and downforce numbers.",
-                  "high": "Finer grid and longer averaging; boundary layers remain unresolved (no wall model). Use OpenFOAM for absolute forces."},
+                  "standard": "Flow structures, wakes and drafting trends. Absolute drag on ground vehicles is over-predicted "
+                              "(Ahmed body +51% at 64 cells/length): use the OpenFOAM simulation for drag and downforce numbers.",
+                  "high": "Finer grid and longer averaging; boundary layers are modelled by a wall function, not resolved. "
+                          "Use OpenFOAM for absolute forces."},
     estimate=lbm_estimate, available=lambda: (__import__("veltr.core.jit", fromlist=["HAVE_NUMBA"]).HAVE_NUMBA,
                                               "numba is not installed (pip install numba)"),
     resource="heavy", insight_kinds=("aero",), version="1",
-    validation="Sphere at Re=100 vs Schiller-Naumann: Cd +14% at 16 cells/diameter (tests/test_lbm.py). Ahmed body 25° at "
-               "64 cells/length, Re 2.8 million: Cd 1.06 against 0.285 measured, so high-Reynolds ground-vehicle forces fail "
+    validation="Sphere at Re=100 vs Schiller-Naumann: Cd +7.6% at 16 cells/diameter with interpolated walls (+14% with "
+               "staircase walls; tests/test_lbm.py). Ahmed body 25° on a moving ground, Re 2.8 million, with wall function and "
+               "interpolated walls: Cd 0.51 / 0.475 / 0.431 at 32 / 48 / 64 cells per length against 0.285 measured (1.06 "
+               "without the wall treatment). The excess is mostly forebody pressure drag, so ground-vehicle drag fails "
                "validation at present (docs/VALIDATION.md).",
     status="experimental"))
 

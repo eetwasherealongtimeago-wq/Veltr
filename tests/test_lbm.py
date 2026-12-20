@@ -67,6 +67,107 @@ def test_sphere_re100_drag():
     assert res.meta["convergence"]["converged"]
 
 
+@pytest.mark.slow
+def test_sphere_re100_drag_interpolated_walls():
+    """Interpolated bounce-back halves the staircase error at 10 cells/diameter (measured +25% -> +14%)."""
+    D = 1.0
+    sph = P.icosphere(D / 2, 4, center=(0.0, 0.0, 0.0))
+    s = LBMSettings(air_speed=1.0, nu=D / 100.0, cells_per_length=10, ref_length=D, upstream=3, downstream=6,
+                    lateral=2, top=2, ground="none", lateral_bc="slip", u_lattice=0.05, smagorinsky=0.0,
+                    warmup_lengths=8, average_lengths=4, ref_area=np.pi * D ** 2 / 4, wall_interpolation=True)
+    sim = LBMSimulation([FlowObject("sphere", sph)], s)
+    res = sim.run()
+    cd = res.groups["sphere"]["Cd"]
+    ref = 24 / 100 * (1 + 0.15 * 100 ** 0.687)
+    assert sim.link_info["missed_links"] == 0
+    assert ref * 1.0 < cd < ref * 1.19
+
+
+def test_link_fractions_match_plane_position():
+    """A box face at a known position gives q = distance / link length on every crossing link."""
+    from veltr.cfd.lbm_links import link_fractions
+    box = P.box((2.0, 2.0, 2.0))
+    lo = np.array([3.3, 3.3, 3.3])  # box occupies [3.3, 5.3]^3 in lattice units
+    V = box.vertices - box.vertices.min(axis=0) + lo
+    nx = 9
+    g = np.arange(nx)
+    X, Y, Z = np.meshgrid(g, g, g, indexing="ij")
+    solid = (X >= 3.3) & (X <= 5.3) & (Y >= 3.3) & (Y <= 5.3) & (Z >= 3.3) & (Z <= 5.3)
+    bidx, qtab, info = link_fractions(solid, [(V, box.faces)])
+    assert info["missed_links"] == 0
+    # node (3, 4, 4): direction 2, c = (-1, 0, 0), is pulled from the solid node (4, 4, 4); the x = 3.3 face is 0.3 away
+    row = bidx[3, 4, 4]
+    assert row >= 0
+    assert qtab[row, 2] == pytest.approx(0.3, abs=1e-6)
+    # node (6, 4, 4): direction 1, c = (1, 0, 0), pulled from (5, 4, 4); the x = 5.3 face is 0.7 away
+    assert qtab[bidx[6, 4, 4], 1] == pytest.approx(0.7, abs=1e-6)
+    # diagonal direction 8, c = (-1, -1, 0), pulled from (4, 5, 4): crosses x = 3.3 at 0.3 of the link
+    assert qtab[row, 8] == pytest.approx(0.3, abs=1e-6)
+    # directions whose source is fluid carry no fraction
+    assert qtab[row, 1] == 0.0
+    # with a floor, small fractions are raised
+    _, q2, info2 = link_fractions(solid, [(V, box.faces)], q_min=0.75)
+    assert q2[bidx[3, 4, 4], 2] == pytest.approx(0.75)
+    assert info2["links_below_q_min"] > 0
+
+
+def test_werner_wengle_friction_velocity_inverts_the_law():
+    from veltr.cfd.lbm_kernels import friction_velocity, WW_A, WW_B
+    nu, y = 2e-6, 0.5
+    for utau in (1e-3, 3e-3, 1e-2):
+        yp = y * utau / nu
+        ut = utau * (WW_A * yp ** WW_B if yp > 11.81 else yp)
+        assert friction_velocity(ut, y, nu) == pytest.approx(utau, rel=1e-9)
+    # viscous sublayer
+    utau = 1e-5
+    ut = utau * (y * utau / nu)
+    assert friction_velocity(ut, y, nu) == pytest.approx(utau, rel=1e-9)
+
+
+def test_wall_model_runs_and_reports_totals():
+    """Two bodies with the wall model and interpolated walls: stable, and the named total equals the group sum."""
+    D = 1.0
+    a = P.icosphere(D / 2, 3, center=(0.0, 0.0, 1.0))
+    b = P.icosphere(D / 2, 3, center=(2.5, 0.0, 1.0))
+    s = LBMSettings(air_speed=20.0, cells_per_length=8, ref_length=D, upstream=1, downstream=2, lateral=1, top=1,
+                    ground="moving", warmup_lengths=1.0, average_lengths=1.0, ref_area=np.pi * D ** 2 / 4,
+                    wall_model="werner-wengle", wall_interpolation=True, totals={"subject": ["a", "b"]})
+    sim = LBMSimulation([FlowObject("a", a), FlowObject("b", b)], s)
+    res = sim.run()
+    t = res.totals["subject"]
+    assert t["Cd"] == pytest.approx(res.groups["a"]["Cd"] + res.groups["b"]["Cd"], rel=1e-9)
+    assert t["members"] == ["a", "b"]
+    assert np.isfinite(t["Cd"])
+    assert any("wall function" in x for x in res.assumptions)
+    assert res.meta["underbody_gap_cells"]["median_cells"] > 0
+
+
+def test_underbody_gap_flagged_when_unresolved():
+    from veltr.cfd.lbm import MIN_GAP_CELLS
+    body = P.box((1.0, 0.4, 0.28), center=(0.5, 0.0, 0.16))
+    s = LBMSettings(air_speed=20.0, cells_per_length=10, upstream=0.5, downstream=1, lateral=0.5, top=0.5,
+                    ground="moving", max_steps=4)
+    sim = LBMSimulation([FlowObject("b", body)], s)
+    assert sim.underbody_gap["p10_cells"] < MIN_GAP_CELLS
+    res = sim.run()
+    assert any("underbody" in a for a in res.assumptions)
+
+
+def test_body_touching_ground_has_no_reference_pressure_force():
+    """A block resting on the ground has no fluid under its contact area; forces must be gauge forces, so the
+    absolute lattice pressure (rho/3, about 100 dynamic pressures) acting on its top must not appear as down-force."""
+    block = P.box((1.0, 0.6, 0.5), center=(0.5, 0.0, 0.25))  # touches z = 0
+    s = LBMSettings(air_speed=10.0, cells_per_length=10, upstream=0.5, downstream=1, lateral=0.5, top=0.6,
+                    ground="moving", max_steps=40)
+    sim = LBMSimulation([FlowObject("block", block)], s)
+    contact = int(sim.solid[:, :, 0].sum())
+    assert contact > 0
+    sim.run_steps(40)
+    fz = np.mean(sim.history["block.Fz"][-10:])
+    p0_force = contact / 3.0  # absolute reference pressure on the unbalanced contact area, lattice units
+    assert abs(fz) < 0.02 * p0_force
+
+
 def _grid(fn, shape=(20, 12, 10), dx=0.1):
     origin = np.array([-1.0, -0.6, 0.0])
     X, Y, Z = np.meshgrid(*(origin[i] + np.arange(shape[i]) * dx for i in range(3)), indexing="ij")

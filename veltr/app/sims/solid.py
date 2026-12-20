@@ -446,7 +446,8 @@ register(SimType(
     preset_notes={"standard": "Fin, lumped-capacitance, radiation-equilibrium and radiative-cooling references reproduced in the test suite; "
                               "adaptive steps hold each step's error below 0.05 K or 0.1% of the temperature range."},
     estimate=_mesh_estimate, resource="heavy", needs=("model",), insight_kinds=("thermal",), version="1",
-    validation="Fin with adiabatic tip (<0.1 K), lumped-capacitance transient (<0.05 K), radiation equilibrium (0.2%) (tests/test_thermal.py).", status="validated"))
+    validation="Fin with adiabatic tip (<0.1 K), lumped-capacitance transient (<0.05 K), radiation equilibrium (0.2%), "
+               "nonlinear radiative + convective cooling vs ODE (0.5 K) (tests/test_thermal.py).", status="validated"))
 
 
 # ------------------------------------------------------------------ thermal -> structural

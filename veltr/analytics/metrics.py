@@ -41,22 +41,39 @@ def _m(out, name, value, unit="", label="", **kw):
     out[name] = Metric(name, v, unit, label or name, **kw)
 
 
-def aero_lbm(result, run_id: str = "") -> dict:
-    """Metrics from an LBMResult (vehicle group = first group)."""
+def _aero_group(out, p, g, src, label_suffix=""):
+    sfx = f" ({label_suffix})" if label_suffix else ""
+    basis = "statistical (batch means)"
+    _m(out, p + "Cd", g["Cd"], "", "Drag coefficient" + sfx, uncertainty=g.get("uncertainty_Cd"), basis=basis, direction="min",
+       group="aero", source=src)
+    _m(out, p + "Cl", g["Cl"], "", "Lift coefficient (negative = downforce)" + sfx, uncertainty=g.get("uncertainty_Cl"),
+       basis=basis, direction="min", group="aero", source=src)
+    _m(out, p + "CdA", g["CdA"], "m²", "Drag area" + sfx, direction="min", group="aero", source=src)
+    _m(out, p + "drag_N", g["drag_N"], "N", "Drag force" + sfx, direction="min", group="aero", source=src)
+    _m(out, p + "downforce_N", g["downforce_N"], "N", "Downforce" + sfx, direction="max", group="aero", source=src)
+    _m(out, p + "aero_balance_front", g.get("aero_balance_front"), "", "Aero balance (front share)" + sfx, group="aero", source=src)
+    _m(out, p + "L_over_D", g.get("efficiency_L_over_D"), "", "Aero efficiency (-L/D)" + sfx, direction="max", group="aero", source=src)
+    _m(out, p + "drag_power_kW", g.get("drag_power_kW"), "kW", "Power to overcome drag" + sfx, direction="min", group="aero", source=src)
+
+
+def aero_lbm(result, run_id: str = "", subject: str | None = None) -> dict:
+    """Metrics from an LBMResult.
+
+    One body: unprefixed names (Cd, drag_N, ...). Several bodies: each group is
+    prefixed with its name ("lead.Cd"), and the subject total (``result.totals
+    ["subject"]``, summed over the subject's groups) also carries the unprefixed
+    names, so studies and comparisons can target ``drag_N`` whatever the scene.
+    """
     out = {}
     src = {"solver": "LBM (Veltr)", "fidelity": result.meta.get("fidelity", ""), "run": run_id}
-    for gname, g in result.groups.items():
-        p = "" if len(result.groups) == 1 else f"{gname}."
-        u = g.get("uncertainty_Cd")
-        _m(out, p + "Cd", g["Cd"], "", "Drag coefficient", uncertainty=u, basis="statistical (batch means)", direction="min", group="aero", source=src)
-        _m(out, p + "Cl", g["Cl"], "", "Lift coefficient (negative = downforce)", uncertainty=g.get("uncertainty_Cl"),
-           basis="statistical (batch means)", direction="min", group="aero", source=src)
-        _m(out, p + "CdA", g["CdA"], "m²", "Drag area", direction="min", group="aero", source=src)
-        _m(out, p + "drag_N", g["drag_N"], "N", "Drag force", direction="min", group="aero", source=src)
-        _m(out, p + "downforce_N", g["downforce_N"], "N", "Downforce", direction="max", group="aero", source=src)
-        _m(out, p + "aero_balance_front", g.get("aero_balance_front"), "", "Aero balance (front share)", group="aero", source=src)
-        _m(out, p + "L_over_D", g.get("efficiency_L_over_D"), "", "Aero efficiency (-L/D)", direction="max", group="aero", source=src)
-        _m(out, p + "drag_power_kW", g.get("drag_power_kW"), "kW", "Power to overcome drag", direction="min", group="aero", source=src)
+    totals = getattr(result, "totals", None) or {}
+    if len(result.groups) == 1:
+        _aero_group(out, "", next(iter(result.groups.values())), src)
+    else:
+        for gname, g in result.groups.items():
+            _aero_group(out, f"{gname}.", g, src, gname)
+        if "subject" in totals:
+            _aero_group(out, "", totals["subject"], src, subject or "subject")
     meta = result.meta
     _m(out, "blockage_ratio", meta.get("blockage_ratio"), "", "Blockage ratio", group="numerics", source=src)
     conv = meta.get("convergence", {})

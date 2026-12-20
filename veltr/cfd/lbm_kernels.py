@@ -3,7 +3,16 @@
 Collision: regularised BGK (second-order Hermite projection of the
 non-equilibrium part, Latt & Chopard 2006) with a Smagorinsky subgrid model
 (Hou et al. 1996). Walls: half-way bounce-back with moving-wall correction
-(Ladd 1994); forces by momentum exchange.
+(Ladd 1994); forces by momentum exchange relative to the reference state (gauge pressure).
+
+Optional wall model (``wall_model=1``): at fluid nodes next to a wall the
+tangential velocity of the previous step is fed to the Werner-Wengle power law
+(viscous sublayer below y+ = 11.81) to get the friction velocity u_tau. The
+node's eddy viscosity is set to the mixing-length value kappa*y*u_tau, and the
+bounce-back wall velocity is given a tangential slip u_s chosen so that the
+resolved shear across the half cell, (nu + nu_t)(u_t - u_s)/y, equals
+u_tau^2. This is the slip-velocity form of an equilibrium wall function; it is
+appropriate for attached boundary layers and approximate at separation.
 """
 from __future__ import annotations
 
@@ -33,12 +42,40 @@ MIRZ = _mirror(2)
 # boundary codes
 BC_SLIP, BC_PERIODIC, BC_WALL, BC_FARFIELD = 0, 1, 2, 3
 
+KAPPA = 0.41
+WW_A = 8.3
+WW_B = 1.0 / 7.0
+Y_WALL = 0.5  # wall distance of the first node for half-way bounce-back (cells)
+
+
+@njit(fastmath=True)
+def _wall_velocity(o, xs, ys, zs, obj_kind, obj_center, obj_omega, obj_vel):
+    if obj_kind[o] == 1:  # rotating
+        rx = xs - obj_center[o, 0]
+        ry = ys - obj_center[o, 1]
+        rz = zs - obj_center[o, 2]
+        return (obj_omega[o, 1] * rz - obj_omega[o, 2] * ry,
+                obj_omega[o, 2] * rx - obj_omega[o, 0] * rz,
+                obj_omega[o, 0] * ry - obj_omega[o, 1] * rx)
+    if obj_kind[o] == 2:  # translating
+        return obj_vel[o, 0], obj_vel[o, 1], obj_vel[o, 2]
+    return 0.0, 0.0, 0.0
+
+
+@njit(fastmath=True)
+def friction_velocity(ut, y, nu):
+    """Werner-Wengle: u+ = y+ below y+ = 11.81, else u+ = 8.3 y+^(1/7)."""
+    utau = np.sqrt(nu * ut / y)
+    if y * utau / nu > 11.81:
+        utau = (ut / (WW_A * (y / nu) ** WW_B)) ** (1.0 / (1.0 + WW_B))
+    return utau
+
 
 @njit(parallel=True, fastmath=True)
 def step(f_src, f_dst, solid, obj, obj_kind, obj_center, obj_omega, obj_vel,
          u_in, tau0, cs2_smag, sponge_start, sponge_tau,
          bc_y, bc_zlo, bc_zhi, wall_zlo_u,
-         rho_out, ux_out, uy_out, uz_out, force_acc, ref_point):
+         rho_out, ux_out, uy_out, uz_out, force_acc, ref_point, wall_model, nu_mol, interp, bidx, qtab, tau_wall_min):
     nx = f_src.shape[1]
     ny = f_src.shape[2]
     nz = f_src.shape[3]
@@ -57,6 +94,88 @@ def step(f_src, f_dst, solid, obj, obj_kind, obj_center, obj_omega, obj_vel,
             for z in range(nz):
                 if solid[x, y, z]:
                     continue
+                # ---------------- wall model: slip velocity from the previous step's velocity
+                slx = 0.0
+                sly = 0.0
+                slz = 0.0
+                nut_w = -1.0
+                brow = bidx[x, y, z] if interp != 0 else -1
+                if wall_model != 0:
+                    nwx = 0.0
+                    nwy = 0.0
+                    nwz = 0.0
+                    awx = 0.0
+                    awy = 0.0
+                    awz = 0.0
+                    nl = 0
+                    for i in range(1, 19):
+                        cx = C[i, 0]
+                        cy = C[i, 1]
+                        cz = C[i, 2]
+                        xs = x - cx
+                        ys = y - cy
+                        zs = z - cz
+                        if zs < 0:
+                            if bc_zlo == 2:
+                                nl += 1
+                                nwx += W[i] * cx
+                                nwy += W[i] * cy
+                                nwz += W[i] * cz
+                                awx += wall_zlo_u[0]
+                                awy += wall_zlo_u[1]
+                                awz += wall_zlo_u[2]
+                            continue
+                        if xs < 0 or xs >= nx or ys < 0 or ys >= ny or zs >= nz:
+                            continue
+                        if solid[xs, ys, zs]:
+                            vx, vy, vz = _wall_velocity(obj[xs, ys, zs], xs, ys, zs, obj_kind, obj_center, obj_omega, obj_vel)
+                            nl += 1
+                            nwx += W[i] * cx
+                            nwy += W[i] * cy
+                            nwz += W[i] * cz
+                            awx += vx
+                            awy += vy
+                            awz += vz
+                    if nl > 0:
+                        nn = np.sqrt(nwx * nwx + nwy * nwy + nwz * nwz)
+                        if nn > 1e-9:
+                            nwx /= nn
+                            nwy /= nn
+                            nwz /= nn
+                            # wall distance: weighted mean of q_i (c_i . n) over the wall links (0.5 without q)
+                            ywall = Y_WALL
+                            if brow >= 0:
+                                sw = 0.0
+                                sy = 0.0
+                                for i in range(1, 19):
+                                    qi = qtab[brow, i]
+                                    if qi > 0.0:
+                                        cn = C[i, 0] * nwx + C[i, 1] * nwy + C[i, 2] * nwz
+                                        if cn > 0.0:
+                                            sw += W[i]
+                                            sy += W[i] * qi * cn
+                                if sw > 0.0:
+                                    ywall = min(max(sy / sw, 0.15), 1.0)
+                            rx = ux_out[x, y, z] - awx / nl
+                            ry = uy_out[x, y, z] - awy / nl
+                            rz = uz_out[x, y, z] - awz / nl
+                            un = rx * nwx + ry * nwy + rz * nwz
+                            tx = rx - un * nwx
+                            ty = ry - un * nwy
+                            tz = rz - un * nwz
+                            ut = np.sqrt(tx * tx + ty * ty + tz * tz)
+                            if ut > 1e-12:
+                                utau = friction_velocity(ut, ywall, nu_mol)
+                                nut_w = max(KAPPA * ywall * utau, (tau_wall_min - tau_base) / 3.0)
+                                nu_tot = (tau_base - 0.5) / 3.0 + nut_w
+                                us = ut - utau * utau * ywall / nu_tot
+                                if us > 0.0:
+                                    f_s = us / ut
+                                    slx = f_s * tx
+                                    sly = f_s * ty
+                                    slz = f_s * tz
+                            else:
+                                nut_w = max(0.0, (tau_wall_min - tau_base) / 3.0)
                 # ---------------- gather (pull) with boundary handling
                 for i in range(19):
                     cx = C[i, 0]
@@ -86,8 +205,8 @@ def step(f_src, f_dst, solid, obj, obj_kind, obj_center, obj_omega, obj_vel,
                             ii = MIRY[i]
                     # vertical boundaries
                     if zs < 0:
-                        if bc_zlo == 2:  # no-slip wall (possibly moving)
-                            cu = cx * wall_zlo_u[0] + cy * wall_zlo_u[1] + cz * wall_zlo_u[2]
+                        if bc_zlo == 2:  # no-slip wall (possibly moving), plus wall-model slip
+                            cu = cx * (wall_zlo_u[0] + slx) + cy * (wall_zlo_u[1] + sly) + cz * (wall_zlo_u[2] + slz)
                             fl[i] = f_src[OPP[i], x, y, z] + 6.0 * W[i] * cu
                             continue
                         elif bc_zlo == 1:
@@ -112,25 +231,31 @@ def step(f_src, f_dst, solid, obj, obj_kind, obj_center, obj_omega, obj_vel,
                     if solid[xs, ys, zs]:
                         # half-way bounce-back from a solid object
                         o = obj[xs, ys, zs]
-                        uwx = 0.0
-                        uwy = 0.0
-                        uwz = 0.0
-                        if obj_kind[o] == 1:  # rotating
-                            rx = xs - obj_center[o, 0]
-                            ry = ys - obj_center[o, 1]
-                            rz = zs - obj_center[o, 2]
-                            uwx = obj_omega[o, 1] * rz - obj_omega[o, 2] * ry
-                            uwy = obj_omega[o, 2] * rx - obj_omega[o, 0] * rz
-                            uwz = obj_omega[o, 0] * ry - obj_omega[o, 1] * rx
-                        elif obj_kind[o] == 2:  # translating
-                            uwx = obj_vel[o, 0]
-                            uwy = obj_vel[o, 1]
-                            uwz = obj_vel[o, 2]
+                        uwx, uwy, uwz = _wall_velocity(o, xs, ys, zs, obj_kind, obj_center, obj_omega, obj_vel)
+                        uwx += slx
+                        uwy += sly
+                        uwz += slz
                         fo = f_src[OPP[i], x, y, z]
-                        fb = fo + 6.0 * W[i] * (cx * uwx + cy * uwy + cz * uwz)
+                        cuw = 6.0 * W[i] * (cx * uwx + cy * uwy + cz * uwz)
+                        fb = fo + cuw
+                        if brow >= 0:
+                            # interpolated bounce-back (Bouzidi, Firdaouss & Lallemand 2001), wall at fraction q
+                            q = qtab[brow, i]
+                            if q > 0.0 and q < 0.5:
+                                xn = x + cx
+                                yn = y + cy
+                                zn = z + cz
+                                if 0 <= xn < nx and 0 <= yn < ny and 0 <= zn < nz and not solid[xn, yn, zn]:
+                                    fb = 2.0 * q * fo + (1.0 - 2.0 * q) * f_src[OPP[i], xn, yn, zn] + cuw
+                            elif q >= 0.5:
+                                fb = (fo + (2.0 * q - 1.0) * f_src[i, x, y, z] + cuw) / (2.0 * q)
                         fl[i] = fb
-                        # momentum exchange: momentum given to the solid along c_opp = -c_i
-                        s = fo + fb
+                        # momentum exchange: momentum given to the solid along c_opp = -c_i. The rest state at the
+                        # reference density (2 w_i rho_ref, rho_ref = 1) is subtracted so forces are gauge forces: it
+                        # sums to zero over a closed surface, but not over bodies that touch the ground (wheels), where
+                        # the absolute lattice pressure on the unbalanced contact area would otherwise add a large
+                        # spurious down-force.
+                        s = fo + fb - 2.0 * W[i]
                         fx = -cx * s
                         fy = -cy * s
                         fz = -cz * s
@@ -181,7 +306,10 @@ def step(f_src, f_dst, solid, obj, obj_kind, obj_center, obj_omega, obj_vel,
                     pxz += cx * cz * fn
                     pyz += cy * cz * fn
                 pnorm = np.sqrt(pxx * pxx + pyy * pyy + pzz * pzz + 2.0 * (pxy * pxy + pxz * pxz + pyz * pyz))
-                tau = 0.5 * (tau_base + np.sqrt(tau_base * tau_base + 18.0 * 1.4142135623730951 * cs2_smag * pnorm / rho))
+                if nut_w >= 0.0:  # wall node: mixing-length eddy viscosity from the wall model
+                    tau = tau_base + 3.0 * nut_w
+                else:
+                    tau = 0.5 * (tau_base + np.sqrt(tau_base * tau_base + 18.0 * 1.4142135623730951 * cs2_smag * pnorm / rho))
                 om = 1.0 - 1.0 / tau
                 tr = (pxx + pyy + pzz) / 3.0
                 for i in range(19):

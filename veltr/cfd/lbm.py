@@ -32,12 +32,15 @@ from .stats import window_stats
 
 ASSUMPTIONS = [
     "Weakly compressible lattice Boltzmann (D3Q19), regularised BGK collision, Smagorinsky LES (Cs = {cs}).",
-    "Staircase (voxel) walls with half-way bounce-back; boundary layers are not resolved and no wall model is applied.",
+    "{walls}",
     "Lattice Mach number {ma:.3f}: compressibility error in pressure of order Ma^2 = {ma2:.1%}.",
     "Velocity inlet, zero-gradient outlet with sponge layer; lateral/top boundaries: {lat}.",
     "Ground: {ground}. Wheels rotate as rigid bodies (contact patch modelled by voxel overlap).",
     "Forces by momentum exchange; reported values are time averages after the start-up transient.",
 ]
+
+
+MIN_GAP_CELLS = 6  # fluid cells across the underbody gap below which ground-effect forces are flagged
 
 
 @dataclass
@@ -72,6 +75,10 @@ class LBMSettings:
     lateral_bc: str = "slip"  # slip | periodic | farfield
     u_lattice: float = 0.08
     smagorinsky: float = 0.16
+    wall_model: str = "none"  # none | werner-wengle (equilibrium wall function, slip-velocity form)
+    wall_interpolation: bool = False  # interpolated bounce-back (Bouzidi) with mesh wall distances
+    wall_tau_min: float = 0.52  # floor on the wall-node relaxation time with the wall model (stability)
+    q_min: float = 0.25  # floor on the interpolated wall fraction (small q is unstable at low viscosity)
     warmup_lengths: float = 2.5  # vehicle lengths of flow travel before averaging
     average_lengths: float = 3.0
     max_steps: int | None = None
@@ -81,6 +88,7 @@ class LBMSettings:
     moment_ref: tuple | None = None
     snapshot_every: int = 0  # steps between transient slice snapshots (0 = off)
     checkpoint_every: int = 0
+    totals: dict | None = None  # name -> list of group names reported as one summed body
 
 
 @dataclass
@@ -91,6 +99,7 @@ class LBMResult:
     fields: dict = field(default_factory=dict)
     snapshots: list = field(default_factory=list)
     assumptions: list = field(default_factory=list)
+    totals: dict = field(default_factory=dict)  # name -> group statistics summed over member groups
 
 
 def _rotz(deg):
@@ -177,6 +186,15 @@ class LBMSimulation:
         self.groups = {}
         for k, o in enumerate(objects, start=1):
             self.groups.setdefault(o.group or o.name, []).append(k)
+        self.underbody_gap = self._underbody_gap(meshes) if s.ground in ("moving", "fixed") else None
+        if s.wall_interpolation:
+            from .lbm_links import link_fractions
+            mlat = [((m.vertices - origin) / dx, m.faces) for m in meshes]
+            self.bidx, self.qtab, self.link_info = link_fractions(self.solid, mlat, s.q_min)
+        else:
+            self.bidx = np.full((1, 1, 1), -1, np.int32)
+            self.qtab = np.zeros((1, 19), np.float32)
+            self.link_info = None
         # flow / boundaries
         self.u_in = np.array([s.u_lattice, 0.0, 0.0])
         ground_u = self.R @ np.array([vs, 0, 0]) * uconv
@@ -185,6 +203,8 @@ class LBMSimulation:
         self.bc_zhi = K.BC_SLIP if s.ground != "none" else K.BC_FARFIELD
         self.bc_y = {"slip": K.BC_SLIP, "periodic": K.BC_PERIODIC, "farfield": K.BC_FARFIELD}[s.lateral_bc]
         nu_lb = s.nu * dt / dx ** 2
+        self.nu_lb = nu_lb
+        self.wall_model = {"none": 0, "werner-wengle": 1}[s.wall_model]
         self.tau0 = max(0.5 + 3 * nu_lb, 0.5 + s.min_tau_offset)
         self.nu_lb_eff = (self.tau0 - 0.5) / 3
         self.cs2 = s.smagorinsky ** 2
@@ -214,13 +234,31 @@ class LBMSimulation:
         self.ref_area = s.ref_area or projected_area([o.mesh for o in objects if (o.group or o.name) == next(iter(self.groups))], (1, 0, 0), 400)["area"]
         self.vs = vs
 
+    def _underbody_gap(self, meshes) -> dict | None:
+        """Fluid cells between the ground and the underside of the bodies, over the columns whose lowest solid node
+        belongs to a body that does not touch the ground (wheels and stilts touch and are excluded). A lifted body
+        whose gap is thinner than the grid counts as zero cells."""
+        touching = np.zeros(len(meshes) + 1, bool)
+        for k, m in enumerate(meshes, start=1):
+            touching[k] = m.bounds[0][2] <= 1e-3 * self.L
+        any_solid = self.solid.any(axis=2)
+        first = np.argmax(self.solid, axis=2)
+        owner = np.take_along_axis(self.obj, first[..., None], axis=2)[..., 0]
+        cols = any_solid & ~touching[owner]
+        if not cols.any():
+            return None
+        gaps = first[cols].astype(float)
+        return {"min_cells": float(gaps.min()), "p10_cells": float(np.percentile(gaps, 10)),
+                "median_cells": float(np.median(gaps)), "columns": int(cols.sum())}
+
     # ------------------------------------------------------------ stepping
     def run_steps(self, n: int, average: bool = False, avg_every: int = 4):
         s = self.s
         for _ in range(n):
             K.step(self.f, self.g, self.solid, self.obj, self.obj_kind, self.obj_center, self.obj_omega, self.obj_vel,
                    self.u_in, self.tau0, self.cs2, self.sponge_start, self.sponge_tau, self.bc_y, self.bc_zlo, self.bc_zhi,
-                   self.wall_zlo_u, self.rho, self.ux, self.uy, self.uz, self.force_acc, self.ref_lattice)
+                   self.wall_zlo_u, self.rho, self.ux, self.uy, self.uz, self.force_acc, self.ref_lattice,
+                   self.wall_model, self.nu_lb, int(self.s.wall_interpolation), self.bidx, self.qtab, self.s.wall_tau_min)
             self.f, self.g = self.g, self.f
             self.step_count += 1
             F = self.force_acc.sum(axis=0)
@@ -298,12 +336,15 @@ class LBMSimulation:
         q_lb = 0.5 * self.u_lb ** 2 * A_lb
         q_phys = 0.5 * s.density * s.air_speed ** 2
         Rt = self.R.T
-        groups = {}
         steps = np.array(self.history["step"])
         sel = steps > warm
-        for g in self.groups:
-            F = np.stack([np.array(self.history[f"{g}.{k}"]) for k in ("Fx", "Fy", "Fz")], 1)
-            M = np.stack([np.array(self.history[f"{g}.{k}"]) for k in ("Mx", "My", "Mz")], 1)
+
+        def summed(names, k):
+            return np.sum([np.array(self.history[f"{n}.{k}"]) for n in names], axis=0)
+
+        def group_stats(names):
+            F = np.stack([summed(names, k) for k in ("Fx", "Fy", "Fz")], 1)
+            M = np.stack([summed(names, k) for k in ("Mx", "My", "Mz")], 1)
             Fw = F / q_lb  # wind-axis coefficients (x along flow)
             Fb = (Rt @ F.T).T / q_lb  # body-axis coefficients
             Mb = (Rt @ M.T).T / (q_lb * self.L / self.dx)
@@ -316,13 +357,14 @@ class LBMSimulation:
             cd, cl = stats["Cd"]["mean"], stats["Cl"]["mean"]
             cm = stats["Cm_pitch"]["mean"]
             # front/rear lift split about the moment reference (midpoint) using wheelbase if known
-            wb = self.objects[self.groups[g][0] - 1].mesh.meta.get("wheelbase") if self.groups[g] else None
+            first = self.groups[names[0]]
+            wb = self.objects[first[0] - 1].mesh.meta.get("wheelbase") if first else None
             Lref = wb or self.L
             # axle loads from the pitching moment about the axle midpoint (moment_ref):
             # M_y = (wb/2)(L_f - L_r)  ->  Cl_f = Cl/2 + Cm*L/wb
             clf = cl / 2 + cm * self.L / Lref
             clr = cl / 2 - cm * self.L / Lref
-            groups[g] = {
+            return {
                 "coefficients": stats,
                 "Cd": cd, "Cl": cl, "Cs": stats["Cs"]["mean"],
                 "CdA": cd * self.ref_area, "ClA": cl * self.ref_area,
@@ -333,7 +375,17 @@ class LBMSimulation:
                 "efficiency_L_over_D": float(-cl / cd) if cd > 1e-9 else None,
                 "drag_power_kW": cd * q_phys * self.ref_area * s.air_speed / 1e3,
                 "uncertainty_Cd": stats["Cd"]["sem"], "uncertainty_Cl": stats["Cl"]["sem"],
+                "members": list(names),
             }
+
+        groups = {g: group_stats([g]) for g in self.groups}
+        # named totals (e.g. the subject vehicle summed over its components), from the summed force history so
+        # the statistical uncertainty accounts for correlation between the parts
+        totals = {}
+        for tname, members in (s.totals or {}).items():
+            members = [m for m in members if m in self.groups]
+            if members:
+                totals[tname] = group_stats(members)
         Re = s.air_speed * self.L / s.nu
         Re_lb = self.u_lb * (self.L / self.dx) / self.nu_lb_eff
         cf = 0.0576 * Re ** -0.2
@@ -345,12 +397,33 @@ class LBMSimulation:
                 "first_cell_y_plus_estimate": float(y_plus), "ref_area_m2": self.ref_area, "ref_length_m": self.L,
                 "yaw_deg": s.yaw_deg, "air_speed": s.air_speed, "vehicle_speed": self.vs,
                 "blockage_ratio": float(self.ref_area / ((self.shape[1] * self.dx) * (self.shape[2] * self.dx))),
-                "tau0": self.tau0, "convergence": conv, "fidelity": "indicative (unresolved boundary layers)"}
+                "tau0": self.tau0, "convergence": conv, "fidelity": "indicative (unresolved boundary layers)",
+                "wall_model": s.wall_model, "wall_interpolation": bool(s.wall_interpolation), "wall_links": self.link_info}
         lat = {K.BC_SLIP: "free-slip", K.BC_PERIODIC: "periodic", K.BC_FARFIELD: "far-field (equilibrium)"}[self.bc_y]
         gr = {"moving": "moving ground at vehicle speed", "fixed": "stationary no-slip floor (wind-tunnel)",
               "slip": "free-slip floor", "none": "no ground (free air)"}[s.ground]
         ma = self.u_lb * np.sqrt(3)
-        assumptions = [a.format(cs=s.smagorinsky, ma=ma, ma2=ma * ma, lat=lat, ground=gr) for a in ASSUMPTIONS]
+        if s.wall_interpolation:
+            walls = (f"Walls placed at the mesh surface by interpolated bounce-back (Bouzidi et al. 2001; wall fractions "
+                     f"below {s.q_min:g} cell are raised to {s.q_min:g} for stability)")
+        else:
+            walls = "Staircase (voxel) walls with half-way bounce-back"
+        if s.wall_model == "werner-wengle":
+            walls += (f"; boundary layers are not resolved: an equilibrium wall function (Werner-Wengle power law, slip-velocity "
+                      f"form, wall-node relaxation time at least {s.wall_tau_min:g}) supplies the wall shear stress. It assumes "
+                      "attached, equilibrium boundary layers and is approximate near separation.")
+        else:
+            walls += "; boundary layers are not resolved and no wall model is applied."
+        assumptions = [a.format(cs=s.smagorinsky, ma=ma, ma2=ma * ma, lat=lat, ground=gr, walls=walls) for a in ASSUMPTIONS]
+        if self.underbody_gap:
+            meta["underbody_gap_cells"] = self.underbody_gap
+            gap = self.underbody_gap["p10_cells"]
+            if gap < MIN_GAP_CELLS:
+                need = int(np.ceil(s.cells_per_length * MIN_GAP_CELLS / max(gap, 0.5))) if not s.dx else None
+                assumptions.append(
+                    f"The gap between the underbody and the ground is resolved by only about {gap:.0f} cells (10th "
+                    f"percentile; {MIN_GAP_CELLS} or more recommended). Underbody flow, ground effect and lift are unreliable"
+                    + (f"; use at least {need} cells per length." if need else "."))
         if meta["blockage_ratio"] > 0.05:
             assumptions.append(f"Blockage ratio {meta['blockage_ratio']:.1%} exceeds 5%: forces are biased high; enlarge the domain.")
         hist = {"step": self.history["step"][::4], "t": self.history["t"][::4]}
@@ -358,7 +431,7 @@ class LBMSimulation:
             hist[f"{g}.Cd"] = (np.array(self.history[f"{g}.Fx"]) / q_lb)[::4].tolist()
             hist[f"{g}.Cl"] = (np.array(self.history[f"{g}.Fz"]) / q_lb)[::4].tolist()
             hist[f"{g}.Cs"] = (np.array(self.history[f"{g}.Fy"]) / q_lb)[::4].tolist()
-        return LBMResult(groups, hist, meta, assumptions=assumptions, snapshots=self.snapshots)
+        return LBMResult(groups, hist, meta, assumptions=assumptions, snapshots=self.snapshots, totals=totals)
 
     def mean_fields(self) -> dict:
         n = max(self.n_acc, 1)

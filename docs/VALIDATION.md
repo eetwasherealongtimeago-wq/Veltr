@@ -1,0 +1,125 @@
+# Veltr validation record
+
+Every simulation type in Veltr carries a status that is shown next to its results:
+
+| Status | Meaning |
+|---|---|
+| **Validated** | Compared against an analytic solution, published measurements or an independent solver, within the tolerance and conditions listed below. Each comparison is an automated test, so a regression fails the test suite. |
+| **Verified estimate** | A reduced-order model (correlation, ROM) whose implementation is checked against its own analytic limit. The model has wider uncertainty than a field solver, and that uncertainty is stated with the result. |
+| **Experimental** | Runs and produces useful flow pictures or trends, but at least one benchmark fails. Numbers from it are labelled experimental in reports and must not be used for design decisions. |
+
+Validation covers the stated conditions only. No Veltr result is a safety certification: physical testing and
+qualified review remain necessary for anything safety-relevant.
+
+Run the benchmarks with `python -m pytest -m slow` (long) or `python -m pytest -m "not slow"` (quick checks).
+
+---
+
+## Aerodynamics
+
+### OpenFOAM, steady RANS (simpleFoam, k-ω SST): **validated**
+
+| Case | Reference | Result | Test |
+|---|---|---|---|
+| Ahmed body, 25° slant, Re 2.8 × 10⁶ | Cd 0.285 (Ahmed, Ramm & Faltin 1984, SAE 840300) | Cd 0.273 at the Standard preset (178k cells), −4% | example project `ahmed-body` |
+| Plane Couette flow | Exact wall shear | Wall forces exact to round-off, with and without wall functions | `tests/test_cfd_openfoam.py` |
+
+### Vortex-lattice method: **validated** for attached flow
+Lift slope against lifting-surface reference values, elliptic-wing span efficiency, high-aspect-ratio limit,
+cambered zero-lift angle and ground-effect trend (`tests/test_aero_vlm.py`). The VLM is inviscid and does not predict
+drag from separation or stall.
+
+### Lattice Boltzmann (D3Q19, regularised BGK + Smagorinsky): **experimental**
+
+The LBM is the transient, multi-body solver (drafting, dirty air, moving objects). It gives useful flow
+structures and wakes. Its absolute forces on ground vehicles do not pass validation yet.
+
+**Sphere, Re = 100, free stream** (Schiller–Naumann Cd = 1.092, slip walls, 3% blockage):
+
+| Cells per diameter | Staircase walls | Interpolated walls |
+|---|---|---|
+| 10 | 1.363 (+25%) | 1.240 (+14%) |
+| 16 | 1.244 (+14%) | 1.174 (+7.6%) |
+
+Part of the remaining excess is blockage. Tests: `test_sphere_re100_drag`, `test_sphere_re100_drag_interpolated_walls`.
+
+**Sharp-edged cube, free stream, 20 cells per edge**: Cd 0.95 against about 1.05 for a cube face-on at high Reynolds
+number. Edges fix the separation here, so this case checks the core scheme without depending on the near-wall
+treatment.
+
+**Ahmed body, 25° slant, moving ground, 40 m/s (Re 2.8 × 10⁶)**, reference Cd 0.285:
+
+| Cells per body length | No wall treatment | Wall function | Wall function + interpolated walls |
+|---|---|---|---|
+| 32 | 0.86 | 0.57 | 0.51 |
+| 48 | 1.16 | 0.55 | 0.475 |
+| 64 | 1.06 | — | 0.431 (+51%) |
+
+Without a wall treatment the flow separates just behind the nose (roof velocity reverses), the underbody gap flow
+reverses, and Cd is about four times too high. The equilibrium wall function (Werner–Wengle, slip-velocity form)
+keeps the flow attached. Interpolated bounce-back (Bouzidi et al. 2001) places walls at the mesh surface instead of a
+voxel staircase. Both are on by default in the app.
+
+Drag breakdown at 64 cells per length (momentum exchange per streamwise slab, gauge pressure), compared with the
+values in the 1984 measurements:
+
+| Region | LBM | Measured |
+|---|---|---|
+| Forebody (front face and nose radius) | 0.25 | ≈ 0.02 |
+| Skin friction | 0.01 | ≈ 0.03 |
+| Slant | 0.05 | ≈ 0.12 |
+| Base | 0.12 | ≈ 0.09 |
+
+Most of the remaining error is forebody pressure drag. The stagnation pressure on the front face is captured, but the
+suction around the 100 mm nose radius is not, and this does not improve between 48 and 64 cells per length. The
+far-field pressure was checked and shows no spurious streamwise gradient, and the free-air case gives the same
+forebody error (0.19), so the cause is not the ground gap. Likely causes still under investigation: the
+stability floor on the wall-node relaxation time (τ ≥ 0.52, which makes the first fluid layer very viscous on a nose
+only 3–6 cells in radius) and the absence of local grid refinement.
+
+**Gauge forces.** Momentum exchange subtracts the uniform reference state, so forces are relative to the free-stream
+pressure. Before this was done, bodies touching the ground (wheels) carried the absolute lattice pressure on their
+unbalanced contact area, a spurious down-force of the order of Cl ≈ −20 on a car. Regression test:
+`test_body_touching_ground_has_no_reference_pressure_force`.
+
+**Underbody resolution.** Runs report how many cells resolve the gap between the underbody and the ground
+(`underbody_gap_cells`) and warn below 6 cells. On a uniform grid a road car needs several hundred cells per length
+to reach that, beyond a laptop's memory, so car underbody forces from the LBM should be treated as qualitative.
+
+**Use:** wakes, drafting and dirty-air trends, relative comparisons between nearby configurations. Use OpenFOAM for
+drag, downforce and balance numbers.
+
+---
+
+## Structures
+
+| Simulation | Benchmark | Tolerance | Test |
+|---|---|---|---|
+| Static stress (tet10) | Cantilever tip deflection vs Timoshenko beam; bending stress at mid-span; reaction balance | 1% (reaction 1e-6) | `test_cantilever_tip_deflection` |
+| Static stress | Cross-check against CalculiX on the same mesh and loads (skipped when CalculiX is absent) | see test | `test_cross_check_calculix` |
+| Modal | First two cantilever bending modes vs Euler–Bernoulli | 1% | `test_cantilever_modes` |
+| Buckling | Fixed-free Euler column | 1% | `test_euler_buckling` |
+| Thermal stress | Unconstrained expansion: zero stress, exact elongation | < 1 kPa, 1e-6 | `test_free_thermal_expansion_is_stress_free` |
+| Frame (beam elements) | Cantilever deflection and column buckling | see test | `test_frame_cantilever_and_buckling` |
+| Composites | Quasi-isotropic laminate in-plane stiffness | see test | `test_laminate_quasi_isotropic` |
+| Fatigue | Rainflow counting (ASTM E1049 example), Miner's rule at constant amplitude | exact | `test_rainflow_astm_example`, `test_miner_constant_amplitude` |
+
+Example project `beam`: tip deflection 0.383 mm against 0.381 mm by hand calculation (bending plus shear).
+
+## Heat transfer
+
+| Benchmark | Tolerance | Test |
+|---|---|---|
+| Fin with adiabatic tip vs analytic | < 0.1 K | `test_fin_with_adiabatic_tip` |
+| Lumped-capacitance transient vs exponential | < 0.05 K | `test_lumped_capacitance_transient` |
+| Radiation equilibrium with internal generation | 0.2% | `test_radiation_equilibrium_with_generation` |
+| Copper cube cooling by radiation and convection (nonlinear transient) vs ODE | mean 0.5 K, probe 1.5 K | `test_transient_radiative_cooling_matches_ode` |
+
+## Vehicle
+
+| Model | Benchmark | Test |
+|---|---|---|
+| Lap simulation | Steady skidpad vs √(μgR), with and without downforce (exact); braking at ideal bias reaches μg; straight-line acceleration vs ODE | `tests/test_vehicle.py` |
+| Tyre model | Symmetry, cornering stiffness, load sensitivity, combined slip; reading `.tir` files | `tests/test_vehicle.py` |
+| Suspension kinematics | Planar SLA vs analytic four-bar (1e-7°); parallelogram linkage (camber 0, motion ratio 0.5); left/right mirror symmetry | `tests/test_vehicle.py` |
+| Brake and radiator cooling (**verified estimate**) | Implementation vs analytic exponential decay within 0.2%. The convection correlations themselves carry about ±25% | `test_brake_disc_cooling_analytic`, `test_effectiveness_limits_and_radiator_balance` |
