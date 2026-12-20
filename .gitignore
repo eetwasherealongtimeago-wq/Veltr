@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+!veltr/web/dist/
+node_modules/
+frontend/.vite/
+*.log
+.venv/
+venv/
+# user projects / run output
+/projects/
+/runs/
+.DS_Store
+Thumbs.db
