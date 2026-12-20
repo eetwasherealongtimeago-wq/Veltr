@@ -26,7 +26,7 @@ the stated conditions only.
 irm https://github.com/eetwasherealongtimeago-wq/Veltr/releases/latest/download/install.ps1 | iex
 ```
 
-**macOS 12 or later (Apple Silicon or Intel).** Paste into Terminal:
+**macOS 12.3 or later (Apple Silicon or Intel).** Paste into Terminal:
 
 ```sh
 curl -fsSL https://github.com/eetwasherealongtimeago-wq/Veltr/releases/latest/download/install.sh | sh
@@ -162,7 +162,7 @@ python packaging/build.py --self-test                 # Windows also needs NSIS 
 ```
 
 `dist/` then holds `Veltr-<version>-win-x64-setup.exe` or `Veltr-<version>-mac-<arch>.zip`. On macOS, builds meant
-for other Macs should install wheels for macOS 12: set `MACOSX_DEPLOYMENT_TARGET=12.0` and use
+for other Macs should install wheels for macOS 12.3: set `MACOSX_DEPLOYMENT_TARGET=12.3` and use
 `uv pip install --python-platform <arch>-apple-darwin`. `build.py` refuses to package a native file that needs a newer
 macOS than that.
 

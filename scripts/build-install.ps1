@@ -67,7 +67,11 @@ $ProgressPreference = 'SilentlyContinue'   # Windows PowerShell's progress bar m
     Write-Host 'Downloading uv, used only to build Veltr...'
     $name = 'uv-x86_64-pc-windows-msvc.zip'
     $base = 'https://github.com/astral-sh/uv/releases/latest/download'
-    $sum = ((Invoke-WebRequest -UseBasicParsing -Uri "$base/$name.sha256").Content -split '\s+')[0]
+    # Saved to a file and read as text: GitHub serves it as binary, which Invoke-WebRequest returns as bytes.
+    $sumFile = Join-Path $work "$name.sha256"
+    Invoke-WebRequest -UseBasicParsing -Uri "$base/$name.sha256" -OutFile $sumFile
+    $sum = ([IO.File]::ReadAllText($sumFile).Trim() -split '\s+')[0]
+    Remove-Item -LiteralPath $sumFile -Force
     if ($sum -notmatch '^[0-9a-fA-F]{64}$') { Fail "couldn't read the checksum of $name" }
     $uvZip = Join-Path $work $name
     Get-Verified "$base/$name" $uvZip $sum

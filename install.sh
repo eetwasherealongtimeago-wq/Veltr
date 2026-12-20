@@ -65,8 +65,9 @@ case "$(uname -m)" in
     if [ "$(sysctl -in hw.optional.arm64 2>/dev/null || echo 0)" = "1" ]; then ARCH="arm64"; else ARCH="x64"; fi ;;
   *) fail "unsupported processor $(uname -m)" ;;
 esac
-MAJOR="$(sw_vers -productVersion | cut -d. -f1)"
-[ "$MAJOR" -ge 12 ] || fail "Veltr needs macOS 12 or later (this Mac has $(sw_vers -productVersion))."
+OSV="$(sw_vers -productVersion)"
+# macOS 12.3 or later (the oldest version every part of Veltr.app is built for)
+[ "$(printf '%s\n' "$OSV" | awk -F. '{ printf "%d", ($1 * 100) + $2 }')" -ge 1203 ] || fail "Veltr needs macOS 12.3 or later (this Mac has $OSV). Software Update offers it free on every Mac that runs macOS 12."
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/veltr-install.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT INT TERM

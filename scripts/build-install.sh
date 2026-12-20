@@ -38,7 +38,7 @@ main() {
     x86_64) if [ "$(sysctl -in hw.optional.arm64 2>/dev/null || echo 0)" = "1" ]; then UV_ARCH=aarch64; else UV_ARCH=x86_64; fi ;;
     *) fail "unsupported processor $(uname -m)" ;;
   esac
-  [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 12 ] || fail "Veltr needs macOS 12 or later."
+  [ "$(sw_vers -productVersion | awk -F. '{ printf "%d", ($1 * 100) + $2 }')" -ge 1203 ] || fail "Veltr needs macOS 12.3 or later."
   mkdir -p "$WORK"
 
   # Source: this checkout when run from one, otherwise a fresh download.
@@ -79,8 +79,8 @@ main() {
     rm -f "$WORK/$name" "$WORK/$name.sha256"
   fi
   export UV_PYTHON_INSTALL_DIR="$WORK/python" UV_CACHE_DIR="$WORK/uv-cache"
-  # uv's own Python and wheels for macOS 12, the oldest version Veltr.app supports
-  export UV_PYTHON_PREFERENCE=only-managed MACOSX_DEPLOYMENT_TARGET=12.0
+  # uv's own Python and wheels for macOS 12.3, the oldest version Veltr.app supports
+  export UV_PYTHON_PREFERENCE=only-managed MACOSX_DEPLOYMENT_TARGET=12.3
   VENV="$WORK/venv"
   say "Preparing Python 3.12 and Veltr's packages…"
   rm -rf "$VENV"

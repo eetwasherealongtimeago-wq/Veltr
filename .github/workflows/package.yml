@@ -25,10 +25,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
-      # uv's own Python builds, and wheels for macOS 12 (the oldest version Veltr.app supports);
+      # uv's own Python builds, and wheels for macOS 12.3 (the oldest version Veltr.app supports);
       # packaging/build.py checks every native file in the app against that minimum.
       UV_PYTHON_PREFERENCE: only-managed
-      MACOSX_DEPLOYMENT_TARGET: '12.0'
+      MACOSX_DEPLOYMENT_TARGET: '12.3'
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7

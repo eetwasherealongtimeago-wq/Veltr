@@ -73,7 +73,7 @@ jobs:
           ```
           irm https://github.com/${{ github.repository }}/releases/latest/download/install.ps1 | iex
           ```
-          macOS (Apple Silicon or Intel, macOS 12 or later), in Terminal:
+          macOS (Apple Silicon or Intel, macOS 12.3 or later), in Terminal:
           ```
           curl -fsSL https://github.com/${{ github.repository }}/releases/latest/download/install.sh | sh
           ```

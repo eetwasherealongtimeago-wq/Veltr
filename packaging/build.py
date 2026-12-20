@@ -136,10 +136,17 @@ def check_mac_binaries(app: str) -> None:
     if checked < 3:
         sys.exit(f"build failed: found only {checked} native files in {app}")
     if wrong_arch:
-        sys.exit("build failed: not built for " + want_arch + ":\n  " + "\n  ".join(wrong_arch[:40]))
+        sys.exit("build failed: not built for " + want_arch + ":\n  " + "\n  ".join(wrong_arch))
     if too_new:
-        sys.exit(f"build failed: these need a newer macOS than {need}, the app's minimum. Install wheels for macOS {need} "
-                 f"(MACOSX_DEPLOYMENT_TARGET={need} with uv's --python-platform):\n  " + "\n  ".join(too_new[:40]))
+        summary: dict[str, int] = {}
+        for item in too_new:  # "Contents/Frameworks/<package>/...  (macOS x.y)"
+            parts = item.split("/")
+            key = f"{parts[2] if len(parts) > 3 else parts[-1].split(' ')[0]} (macOS {item.rsplit('macOS ', 1)[1]}"
+            summary[key] = summary.get(key, 0) + 1
+        sys.exit(f"build failed: {len(too_new)} native files need a newer macOS than {need}, the app's minimum "
+                 f"(LSMinimumSystemVersion in packaging/veltr.spec). Install wheels for macOS {need} "
+                 f"(MACOSX_DEPLOYMENT_TARGET={need} with uv's --python-platform), or raise the minimum.\n  "
+                 + "\n  ".join(f"{k}: {n} files" for k, n in sorted(summary.items())))
 
 
 def main() -> None:

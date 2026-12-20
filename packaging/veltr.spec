@@ -64,7 +64,7 @@ if sys.platform == "darwin":
             "CFBundleDisplayName": "Veltr",
             "CFBundleShortVersionString": VERSION,
             "CFBundleVersion": VERSION,
-            "LSMinimumSystemVersion": "12.0",
+            "LSMinimumSystemVersion": "12.3",  # SciPy's Apple Silicon build needs 12.3
             "LSApplicationCategoryType": "public.app-category.developer-tools",
             "NSHighResolutionCapable": True,
             "NSRequiresAquaSystemAppearance": False,

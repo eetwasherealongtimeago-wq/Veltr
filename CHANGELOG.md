@@ -24,7 +24,7 @@ First release.
   *Switch back* to the previous version.
 - **Installers:**
   - Windows: per-user, no administrator rights.
-  - macOS 12+: Apple Silicon and Intel, signed ad hoc on install.
+  - macOS 12.3+: Apple Silicon and Intel, signed ad hoc on install.
   - One-line install, update and uninstall commands, plus build-from-source scripts.
 - **Self-test:** `veltr --self-test` runs after every install and update.
 
