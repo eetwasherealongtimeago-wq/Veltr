@@ -29,7 +29,7 @@ def _concept_gt(p: Project) -> None:
     env = p.add("environments", {
         "name": "Open road, 20 °C", "air": {"temperature_c": 20.0, "pressure_pa": 101325.0, "humidity": 0.5},
         "wind": {"speed": 0.0, "from_deg": 0.0}, "ground": {"type": "moving", "surface": "asphalt_dry"},
-        "instances": [{"id": "car", "name": "Concept GT", "model": m["id"], "pose": {"position": [0, 0, 0], "rotation_deg": [0, 0, 0]}}]})
+        "instances": [{"id": "car", "name": "Concept GT", "model": m["id"], "pose": {"position": [0, 0, 0], "roll_deg": 0.0, "pitch_deg": 0.0, "yaw_deg": 0.0}}]})
     vd = Vehicle().to_dict()
     vd.update({"name": "Concept GT", "mass": 1380.0, "wheelbase": 2.70, "track_front": 1.66, "track_rear": 1.66,
                # ventilated iron discs; exposure = share of vehicle speed reaching the disc (front ducted)

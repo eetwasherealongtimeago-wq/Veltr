@@ -13,6 +13,7 @@ dependencies = [
   "scipy>=1.11",
   "fastapi>=0.110",
   "uvicorn>=0.27",
+  "websockets>=12",  # live job progress and project events (uvicorn needs a WebSocket library)
   "python-multipart>=0.0.9",
 ]
 

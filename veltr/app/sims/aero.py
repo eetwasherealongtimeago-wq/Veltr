@@ -201,8 +201,19 @@ def lbm_run(rc) -> RunOutput:
     subject_inst = next((m["instance"] for m in meta if m["subject"]), None)
     subject_name = next((i.get("name") or i["id"] for i in env.get("instances", []) if i["id"] == subject_inst), subject_inst)
     metrics = aero_lbm(res, rc.run["id"], subject_name)
-    first = next(iter(res.groups))
-    conv = _convergence_from_history(res.history, first, res.meta["warmup_steps"] / max(res.meta["steps"], 1))
+    # convergence of the quantity the headline metrics report: the subject total when there are several bodies
+    warm_frac = res.meta["warmup_steps"] / max(res.meta["steps"], 1)
+    members = (res.totals or {}).get("subject", {}).get("members") if len(res.groups) > 1 else None
+    if members:
+        hist = {"step": res.history["step"]}
+        for q in ("Cd", "Cl"):
+            hist[f"subject.{q}"] = np.sum([np.asarray(res.history[f"{g}.{q}"], float) for g in members], axis=0)
+        conv = _convergence_from_history(hist, "subject", warm_frac)
+        conv["group"] = subject_name or "subject"
+    else:
+        first = next(iter(res.groups))
+        conv = _convergence_from_history(res.history, first, warm_frac)
+        conv["group"] = first if len(res.groups) > 1 else None
     charts = {"history": chart("Force coefficients vs flow time", "Flow time (s)", "Coefficient",
                                [{"name": f"{g} {q}", "x": res.history["t"], "y": res.history[f"{g}.{q}"]}
                                 for g in list(res.groups)[:4] for q in ("Cd", "Cl")],

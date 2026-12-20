@@ -74,7 +74,7 @@ def cmd_app(args) -> int:
         except KeyboardInterrupt:
             pass
     else:
-        webview.create_window("Veltr", url, width=1600, height=960, min_size=(1100, 700), background_color="#111214")
+        webview.create_window("Veltr", url, width=1600, height=960, min_size=(1100, 700), background_color="#1d2126")
         webview.start(gui=None, debug=args.debug)
     _stop(server, st)
     return 0

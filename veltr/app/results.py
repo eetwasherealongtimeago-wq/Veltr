@@ -39,7 +39,19 @@ FIELD_INFO = {
     "peak_temperature": {"label": "Peak temperature over time", "unit": "°C", "colormap": "sequential"},
     "fatigue_life": {"label": "Fatigue life, log10(repeats)", "unit": "", "colormap": "sequential"},
     "drag_density": {"label": "Local drag contribution", "unit": "N/m²", "colormap": "diverging", "center": 0.0},
+    "disp_x": {"label": "Displacement x", "unit": "m", "colormap": "diverging", "center": 0.0},
+    "disp_y": {"label": "Displacement y", "unit": "m", "colormap": "diverging", "center": 0.0},
+    "disp_z": {"label": "Displacement z", "unit": "m", "colormap": "diverging", "center": 0.0},
 }
+
+
+def field_info(name: str) -> dict:
+    """Display metadata for a field name, including numbered mode shapes."""
+    if name in FIELD_INFO:
+        return FIELD_INFO[name]
+    if name.startswith("mode") and name.endswith("_magnitude") and name[4:-10].isdigit():
+        return {"label": f"Mode {name[4:-10]} shape (normalised amplitude)", "unit": "", "colormap": "sequential"}
+    return {"label": name, "unit": ""}
 
 
 def b64(a) -> str:
@@ -76,7 +88,7 @@ def write_surface(path: str, parts: list[dict]) -> dict:
             ranges.setdefault(k, []).append(arrays[f"{e_i}_s_{k}"])
     rng = {k: _range(np.concatenate(v)) for k, v in ranges.items()}
     np.savez_compressed(path, **arrays)
-    info = {"parts": meta, "ranges": rng, "fields": {k: FIELD_INFO.get(k, {"label": k, "unit": ""}) for k in rng}}
+    info = {"parts": meta, "ranges": rng, "fields": {k: field_info(k) for k in rng}}
     write_json_atomic(os.path.splitext(path)[0] + ".json", info)
     return info
 

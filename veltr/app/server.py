@@ -189,7 +189,10 @@ def create_app(state: AppState | None = None, require_token: bool = True) -> Fas
                 "history": p.data.get("history", [])}
 
     @app.get("/api/project")
-    def get_project():
+    def get_project(optional: bool = False):
+        # optional=1: "no project open" is an answer (null), not an error, so start-up logs nothing
+        if optional and st.project is None:
+            return J(None)
         return J(project_state(proj()))
 
     @app.post("/api/project/save")
@@ -624,6 +627,8 @@ def create_app(state: AppState | None = None, require_token: bool = True) -> Fas
 
         @app.get("/{path:path}", include_in_schema=False)
         def spa(path: str = ""):
+            if path == "api" or path.startswith("api/"):
+                raise HTTPException(404, "unknown API route")
             fn = os.path.join(WEB_DIST, path)
             if path and os.path.isfile(fn) and os.path.realpath(fn).startswith(os.path.realpath(WEB_DIST)):
                 return FileResponse(fn)

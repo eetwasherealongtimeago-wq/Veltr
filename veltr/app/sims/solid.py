@@ -146,8 +146,10 @@ def _materials(rc, m: SolidMesh):
 def _surface(m: SolidMesh, scalars: dict, vectors: dict | None = None, modes=None) -> list[dict]:
     s = m.surface_trimesh()
     ids = s.meta["node_ids"]
+    # displacement components are named disp_* so they are not confused with flow velocity components
+    rename = {"ux": "disp_x", "uy": "disp_y", "uz": "disp_z"}
     part = {"name": "solid", "vertices": s.vertices, "faces": s.faces,
-            "scalars": {k: np.asarray(v)[ids] for k, v in scalars.items()},
+            "scalars": {rename.get(k, k): np.asarray(v)[ids] for k, v in scalars.items()},
             "vectors": {k: np.asarray(v)[ids] for k, v in (vectors or {}).items()}}
     if modes is not None:
         for i, ph in enumerate(modes):
