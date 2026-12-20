@@ -62,7 +62,18 @@ def aero_rules(metrics: dict, ctx: dict) -> list[Insight]:
     out = []
     conv = ctx.get("convergence") or {}
     state = conv.get("state")
-    if state in ("drifting", "oscillating"):
+    transient = bool(ctx.get("transient"))
+    if transient and state == "drifting":
+        cd = conv.get("Cd", {})
+        out.append(Insight(
+            "aero.convergence", "numerics", "warning", "Averages had not settled by the end of the run",
+            "The time-averaged forces were still trending, so the start-up may not have fully washed out.",
+            f"Cd half-window drift {100 * cd.get('drift', 0):.1f}% exceeds the statistical noise of the window.",
+            [_ev("Cd drift", cd.get("drift")), _ev("Cd window sd", cd.get("std"))],
+            [Suggestion("Increase the start-up and averaging flow passes", "Lets the wake develop fully before averaging.",
+                        "Stable mean forces", ["Longer run time"], "Repeat with 1.5x the passes; the mean should move less than its uncertainty")],
+            impact=0.9))
+    elif state in ("drifting", "oscillating") and not transient:
         sev = "warning" if state == "drifting" else "advisory"
         cd = conv.get("Cd", {})
         out.append(Insight(
@@ -365,9 +376,9 @@ def thermal_rules(metrics: dict, ctx: dict) -> list[Insight]:
     limit = ctx.get("temperature_limit")
     if Tmax is not None and limit is not None and Tmax > limit:
         out.append(Insight(
-            "thermal.limit", "thermal", "critical" if Tmax > limit * 1.1 else "warning", "Temperature exceeds the material limit",
+            "thermal.limit", "thermal", "critical" if Tmax > limit + 50.0 else "warning", "Temperature exceeds the material limit",
             "Part of the component gets hotter than its material is rated for.",
-            f"Peak {Tmax:.0f} vs limit {limit:.0f} (same units as the model).",
+            f"Peak {Tmax - 273.15:.0f} °C vs maximum service temperature {limit - 273.15:.0f} °C (temperatures passed in K).",
             [_ev("max temperature", Tmax), _ev("limit", limit)],
             [Suggestion("Improve heat removal (fins, higher convection, conductive path) or use a higher-temperature material",
                         "Lowers peak temperature or raises the allowable.", "Margin restored", ["Mass/cost"], "Thermal re-run")],

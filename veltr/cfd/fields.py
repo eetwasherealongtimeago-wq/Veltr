@@ -59,21 +59,61 @@ class FieldGrid:
     def sample(self, name: str, points) -> np.ndarray:
         """Trilinear probe of a field at body-frame points (NaN inside solids/outside grid)."""
         a = self.fields[name]
-        g = self.to_grid(np.atleast_2d(points))
+        g = self.to_grid(np.atleast_2d(np.asarray(points, float)))
         out = np.full(len(g), np.nan)
         i0 = np.floor(g).astype(int)
-        f = g - i0
         inside = np.all((i0 >= 0) & (i0 < np.array(self.shape) - 1), axis=1)
-        for n in np.flatnonzero(inside):
-            i, j, k = i0[n]
-            c = a[i:i + 2, j:j + 2, k:k + 2]
-            if np.isnan(c).any():
-                continue
-            fx, fy, fz = f[n]
-            cx = c[0] * (1 - fx) + c[1] * fx
-            cy = cx[0] * (1 - fy) + cx[1] * fy
-            out[n] = cy[0] * (1 - fz) + cy[1] * fz
+        if not inside.any():
+            return out
+        i, j, k = i0[inside].T
+        fx, fy, fz = (g[inside] - i0[inside]).T
+        val = np.zeros(len(i))
+        for di in (0, 1):
+            wx = fx if di else 1 - fx
+            for dj in (0, 1):
+                wy = fy if dj else 1 - fy
+                for dk in (0, 1):
+                    wz = fz if dk else 1 - fz
+                    val += wx * wy * wz * a[i + di, j + dj, k + dk]  # NaN corner (solid) -> NaN result
+        out[inside] = val
         return out
+
+    def field_range(self, name: str, robust: bool = True) -> tuple[float, float]:
+        a = self.fields[name]
+        v = a[np.isfinite(a)]
+        if v.size == 0:
+            return 0.0, 1.0
+        if robust:
+            return float(np.percentile(v, 0.5)), float(np.percentile(v, 99.5))
+        return float(v.min()), float(v.max())
+
+    def volume(self, name: str, max_dim: int = 128) -> dict:
+        """Block-averaged copy for volume rendering / iso-surfaces (NaN = solid, ignored in averages)."""
+        a = self.fields[name]
+        f = max(1, int(np.ceil(max(self.shape) / max_dim)))
+        n = [s // f for s in self.shape]
+        b = a[:n[0] * f, :n[1] * f, :n[2] * f].reshape(n[0], f, n[1], f, n[2], f)
+        with np.errstate(invalid="ignore"):
+            v = np.nanmean(b, axis=(1, 3, 5)) if f > 1 else b.reshape(n)
+        return {"name": name, "shape": n, "dx": self.dx * f, "origin": (self.origin + 0.5 * (f - 1) * self.dx).tolist(),
+                "data": v.astype(np.float32), "T": self.T.tolist()}
+
+    def save(self, path: str, dtype=np.float32) -> None:
+        """Compressed .npz; ``dtype=np.float16`` halves the size (3 significant digits - fine for display/probes)."""
+        arrays = {f"f_{k}": np.asarray(v, dtype) for k, v in self.fields.items()}
+        np.savez_compressed(path, origin=np.asarray(self.origin, float), dx=self.dx, shape=np.asarray(self.shape),
+                            solid=np.packbits(self.solid.ravel()), L=self.L, speed=self.speed, T=self.T,
+                            source=np.array(self.source), notes=np.array("\n".join(self.notes)), **arrays)
+
+    @classmethod
+    def load(cls, path: str) -> "FieldGrid":
+        d = np.load(path, allow_pickle=False)
+        shape = tuple(int(v) for v in d["shape"])
+        solid = np.unpackbits(d["solid"])[:int(np.prod(shape))].astype(bool).reshape(shape)
+        fields = {k[2:]: d[k].astype(np.float32) for k in d.files if k.startswith("f_")}
+        notes = str(d["notes"])
+        return cls(origin=d["origin"], dx=float(d["dx"]), shape=shape, fields=fields, solid=solid, L=float(d["L"]),
+                   speed=float(d["speed"]), T=d["T"], source=str(d["source"]), notes=notes.split("\n") if notes else [])
 
     def slice(self, axis: int, position: float, names=None) -> dict:
         """Planar slice normal to a grid axis at a grid-frame coordinate."""

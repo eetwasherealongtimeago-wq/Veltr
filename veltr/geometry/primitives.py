@@ -295,8 +295,9 @@ def concept_car(length: float = 4.50, width: float = 1.95, height: float = 1.18,
     x_f = 0.80
     x_r = x_f + wheelbase
     ww = 0.255
-    for nm, x, y in (("wheel_FL", x_f, track / 2), ("wheel_FR", x_f, -track / 2),
-                     ("wheel_RL", x_r, track / 2), ("wheel_RR", x_r, -track / 2)):
+    # vehicle frame: x rearward, y to the driver's right, z up -> left wheels at y < 0
+    for nm, x, y in (("wheel_FL", x_f, -track / 2), ("wheel_FR", x_f, track / 2),
+                     ("wheel_RL", x_r, -track / 2), ("wheel_RR", x_r, track / 2)):
         parts.append(wheel(wheel_radius, ww, center=(x, y, wheel_radius), name=nm))
     if rear_wing:
         span = width * 0.82

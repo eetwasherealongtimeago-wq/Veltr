@@ -1,0 +1,633 @@
+"""Local HTTP/WebSocket API for the Veltr workstation UI.
+
+Security model (single user, local machine):
+* binds to 127.0.0.1 only;
+* every /api request needs the per-launch session token (header ``X-Veltr-Token``,
+  the ``veltr_token`` cookie set when the launcher opens the UI, or ``?token=``);
+* the Host header must name localhost, which defeats DNS-rebinding attacks from web pages.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import queue
+import shutil
+import tempfile
+from typing import Any
+
+import numpy as np
+from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+
+from .. import __version__
+from ..analytics import compare
+from . import paths, results, sims, system
+from .jobs import JobManager
+from .paths import jsonable
+from .project import KINDS
+from .state import AppState
+
+WEB_DIST = os.path.join(os.path.dirname(os.path.dirname(__file__)), "web", "dist")
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
+
+
+def J(obj, status: int = 200) -> JSONResponse:
+    return JSONResponse(jsonable(obj), status_code=status)
+
+
+def create_app(state: AppState | None = None, require_token: bool = True) -> FastAPI:
+    st = state or AppState()
+    app = FastAPI(title="Veltr", version=__version__, docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.veltr = st
+
+    # ---------------------------------------------------------------- security
+    @app.middleware("http")
+    async def guard(request: Request, call_next):
+        host = (request.headers.get("host") or "").rsplit(":", 1)[0]
+        if host not in LOCAL_HOSTS and host != "testserver":
+            return JSONResponse({"detail": "forbidden host"}, status_code=403)
+        path = request.url.path
+        if require_token and path.startswith("/api/") and path != "/api/health":
+            tok = request.headers.get("x-veltr-token") or request.cookies.get("veltr_token") or request.query_params.get("token")
+            if tok != st.token:
+                return JSONResponse({"detail": "missing or invalid session token"}, status_code=401)
+        resp = await call_next(request)
+        if path == "/" and request.query_params.get("token") == st.token:
+            resp.set_cookie("veltr_token", st.token, httponly=True, samesite="strict")
+        return resp
+
+    @app.exception_handler(LookupError)
+    async def _lookup(_, e):
+        return J({"detail": str(e).strip("'\"")}, 404)
+
+    @app.exception_handler(ValueError)
+    async def _value(_, e):
+        return J({"detail": str(e)}, 400)
+
+    @app.exception_handler(MemoryError)
+    async def _mem(_, e):
+        return J({"detail": str(e), "code": "resources"}, 409)
+
+    @app.exception_handler(RuntimeError)
+    async def _rt(_, e):
+        return J({"detail": str(e)}, 409)
+
+    @app.exception_handler(FileExistsError)
+    async def _exists(_, e):
+        return J({"detail": str(e)}, 409)
+
+    @app.exception_handler(FileNotFoundError)
+    async def _nf(_, e):
+        return J({"detail": str(e)}, 404)
+
+    def proj():
+        return st.require_project()
+
+    # ---------------------------------------------------------------- system
+    @app.get("/api/health")
+    def health():
+        return {"ok": True, "version": __version__, "project": st.project.name if st.project else None}
+
+    @app.get("/api/system")
+    def system_info(refresh: bool = False):
+        return J({**system.info(refresh), "cache": st.cache.usage(), "veltr": __version__})
+
+    @app.get("/api/settings")
+    def get_settings():
+        return J(st.settings)
+
+    @app.patch("/api/settings")
+    def patch_settings(patch: dict = Body(...)):
+        return J(st.update_settings(patch))
+
+    @app.post("/api/cache/clear")
+    def clear_cache():
+        st.cache.clear()
+        return J(st.cache.usage())
+
+    @app.get("/api/sim-types")
+    def sim_types():
+        return J(sims.all_types())
+
+    @app.get("/api/materials")
+    def materials():
+        from ..materials import all_materials, fluids
+        extra = st.project.data["materials"] if st.project else {}
+        return J({"solids": all_materials(extra), "fluids": fluids()})
+
+    @app.post("/api/materials/library")
+    def save_library_material(mat: dict = Body(...)):
+        from ..materials import save_user_material
+        save_user_material(mat)
+        return J({"ok": True})
+
+    @app.get("/api/tracks/builtin")
+    def builtin_tracks():
+        from ..vehicle.lapsim import TRACKS
+        out = {}
+        for k, f in TRACKS.items():
+            t = f()
+            step = max(1, len(t.x) // 800)
+            out[k] = {"name": t.name, "length_m": t.length, "x": t.x[::step], "y": t.y[::step], "closed": t.closed, "width": t.width}
+        return J(out)
+
+    # ---------------------------------------------------------------- projects
+    @app.get("/api/projects/recent")
+    def recent():
+        rec = [r for r in paths.load_settings().get("recent_projects", []) if os.path.exists(os.path.join(r["path"], "project.json"))]
+        return J({"recent": rec, "projects_dir": st.settings.get("projects_dir") or paths.default_projects_dir()})
+
+    @app.post("/api/projects")
+    def create_project(body: dict = Body(...)):
+        p = st.create_project(body["name"], body.get("folder"), body.get("description", ""))
+        return J(project_state(p))
+
+    @app.post("/api/projects/open")
+    def open_project(body: dict = Body(...)):
+        p = st.open_project(body["path"], force=bool(body.get("force")))
+        return J(project_state(p))
+
+    @app.post("/api/projects/close")
+    def close_project():
+        st.close_project()
+        return J({"ok": True})
+
+    @app.post("/api/projects/import")
+    def import_archive(file: UploadFile = File(...), folder: str = Form("")):
+        from .project import Project
+        with tempfile.TemporaryDirectory() as td:
+            fn = os.path.join(td, "in.veltrz")
+            with open(fn, "wb") as f:
+                shutil.copyfileobj(file.file, f)
+            path = Project.import_archive(fn, folder or st.settings.get("projects_dir") or paths.default_projects_dir())
+        return J(project_state(st.open_project(path)))
+
+    @app.get("/api/examples")
+    def examples():
+        from ..examples import EXAMPLES
+        return J([{"id": k, **{kk: v for kk, v in e.items() if kk != "build"}} for k, e in EXAMPLES.items()])
+
+    @app.post("/api/examples/{eid}")
+    def create_example(eid: str, body: dict = Body(default={})):
+        from ..examples import create_example as mk
+        folder = body.get("folder") or st.settings.get("projects_dir") or paths.default_projects_dir()
+        path = mk(eid, folder)
+        return J(project_state(st.open_project(path)))
+
+    def project_state(p):
+        return {"overview": p.overview(), **{k: p.data.get(k, {}) for k in KINDS}, "runs": p.data["runs"],
+                "history": p.data.get("history", [])}
+
+    @app.get("/api/project")
+    def get_project():
+        return J(project_state(proj()))
+
+    @app.post("/api/project/save")
+    def save_project(body: dict = Body(default={})):
+        p = proj()
+        if body.get("message"):
+            return J(p.commit(body["message"]))
+        p.save()
+        return J({"saved": True})
+
+    @app.patch("/api/project")
+    def patch_project(body: dict = Body(...)):
+        p = proj()
+        with p.lock:
+            for k in ("name", "description"):
+                if k in body:
+                    p.data[k] = body[k]
+            if "settings" in body:
+                p.data.setdefault("settings", {}).update(body["settings"])
+            p.touch({"type": "project.updated"})
+        return J(p.overview())
+
+    @app.get("/api/project/backups")
+    def backups():
+        return J(proj().list_backups())
+
+    @app.get("/api/project/diff")
+    def diff(a: int, b: int | None = None):
+        return J(proj().diff_revisions(a, b))
+
+    @app.post("/api/project/restore")
+    def restore(body: dict = Body(...)):
+        return J(proj().restore(rev=body.get("revision"), backup_file=body.get("backup")))
+
+    @app.get("/api/project/export")
+    def export(include_results: bool = True):
+        p = proj()
+        td = tempfile.mkdtemp(prefix="veltr_export_")
+        fn = os.path.join(td, f"{os.path.basename(p.path).removesuffix('.veltr')}.veltrz")
+        p.export_archive(fn, include_results)
+        return FileResponse(fn, filename=os.path.basename(fn), media_type="application/zip")
+
+    # ---------------------------------------------------------------- entities
+    def _kind(kind):
+        if kind not in KINDS or kind == "models":
+            raise HTTPException(404, f"unknown entity collection '{kind}'")
+        return kind
+
+    @app.post("/api/entities/{kind}")
+    def add_entity(kind: str, body: dict = Body(...)):
+        if kind == "setups":
+            sims.get_type(body.get("type", ""))
+        return J(proj().add(_kind(kind), body))
+
+    @app.patch("/api/entities/{kind}/{eid}")
+    def patch_entity(kind: str, eid: str, body: dict = Body(...)):
+        k = kind if kind == "models" else _kind(kind)
+        return J(proj().update(k, eid, body))
+
+    @app.put("/api/entities/{kind}/{eid}")
+    def put_entity(kind: str, eid: str, body: dict = Body(...)):
+        return J(proj().update(_kind(kind), eid, body, replace=True))
+
+    @app.delete("/api/entities/{kind}/{eid}")
+    def delete_entity(kind: str, eid: str):
+        k = kind if kind == "models" else _kind(kind)
+        proj().remove(k, eid)
+        return J({"ok": True})
+
+    @app.post("/api/entities/{kind}/{eid}/duplicate")
+    def duplicate_entity(kind: str, eid: str, body: dict = Body(default={})):
+        return J(proj().duplicate(_kind(kind), eid, body.get("name")))
+
+    # ---------------------------------------------------------------- models
+    def _import_job(src, name, unit, model_id, cleanup: str | None):
+        p = proj()
+
+        def job(ctx):
+            ctx.progress(0.05, f"Reading {os.path.basename(src)}")
+            try:
+                m = p.import_model(src, name=name or None, unit=unit or None, model_id=model_id or None)
+            finally:
+                if cleanup:
+                    shutil.rmtree(cleanup, ignore_errors=True)
+            ctx.progress(1.0, "Imported")
+            return {"model": m["id"], "revision": m["revision"]}
+        j = st.jobs.submit(job, f"Import {os.path.basename(src)}", kind="import", resource="light", meta={"project": p.path})
+        return J({"job": j.to_dict()})
+
+    @app.post("/api/models/import")
+    async def import_upload(file: UploadFile = File(...), name: str = Form(""), unit: str = Form(""), model_id: str = Form("")):
+        td = tempfile.mkdtemp(prefix="veltr_import_")
+        fn = os.path.join(td, os.path.basename(file.filename or "model.stl"))
+        with open(fn, "wb") as f:
+            while chunk := await file.read(1 << 20):
+                f.write(chunk)
+        return _import_job(fn, name, unit, model_id, td)
+
+    @app.post("/api/models/import-path")
+    def import_path(body: dict = Body(...)):
+        if not os.path.isfile(body["path"]):
+            raise HTTPException(404, "file not found")
+        return _import_job(body["path"], body.get("name"), body.get("unit"), body.get("model_id"), None)
+
+    @app.get("/api/models/{mid}/geometry")
+    def model_geometry(mid: str, transformed: bool = True, max_faces: int = 0):
+        from ..geometry.analysis import decimate
+        p = proj()
+        out = []
+        for c, m in p.model_meshes(mid, transformed=transformed):
+            if max_faces and m.n_faces > max_faces:
+                m = decimate(m, max_faces)
+            out.append({"key": c["key"], "name": c["name"], "role": c.get("role"), "material": c.get("material"),
+                        "visible": c.get("visible", True), "color": c.get("color"), **m.to_payload()})
+        return J({"model": mid, "revision": p.get("models", mid)["revision"], "components": out})
+
+    @app.get("/api/models/{mid}/inspect")
+    def model_inspect(mid: str):
+        from ..geometry.repair import inspect
+        from ..materials import get as get_mat
+        p = proj()
+        model = p.get("models", mid)
+        with open(os.path.join(p.model_dir(mid), "import.json"), encoding="utf-8") as f:
+            imp = json.load(f)
+        comps = []
+        tot_mass, cg_acc, lo, hi = 0.0, np.zeros(3), np.full(3, np.inf), np.full(3, -np.inf)
+        for c, m in p.model_meshes(mid):
+            rep = inspect(m)
+            mat = None
+            try:
+                mat = (p.data["materials"].get(c["material"]) or get_mat(c["material"])) if c.get("material") else None
+            except KeyError:
+                pass
+            mp = m.mass_properties(mat["density"] if mat else 1.0).to_dict() if rep.get("watertight") else None
+            if mp and mat:
+                tot_mass += mp["mass"]
+                cg_acc += mp["mass"] * np.asarray(mp["center_of_mass"])
+            lo, hi = np.minimum(lo, m.bounds[0]), np.maximum(hi, m.bounds[1])
+            comps.append({"key": c["key"], "name": c["name"], "topology": rep, "mass_properties": mp,
+                          "density_from": mat["name"] if mat else None, "bounds": m.bounds, "area": m.area})
+        return J({"model": model, "import": imp, "components": comps, "bounds": [lo, hi], "extents": hi - lo,
+                  "total_mass": tot_mass or None, "center_of_mass": (cg_acc / tot_mass) if tot_mass else None})
+
+    @app.post("/api/models/{mid}/section")
+    def model_section(mid: str, body: dict = Body(...)):
+        from ..geometry.analysis import section, section_properties
+        p = proj()
+        out = []
+        for c, m in p.model_meshes(mid):
+            lines = section(m, body["origin"], body["normal"])
+            if lines:
+                out.append({"key": c["key"], "lines": [l.tolist() for l in lines], "properties": section_properties(lines, body["origin"], body["normal"])})
+        return J({"sections": out})
+
+    @app.post("/api/models/{mid}/clearance")
+    def model_clearance(mid: str, body: dict = Body(...)):
+        from ..geometry.analysis import clearance, interference
+        p = proj()
+        meshes = {c["key"]: m for c, m in p.model_meshes(mid)}
+        a, b = meshes[body["a"]], meshes[body["b"]]
+        out = {"clearance": clearance(a, b)}
+        if body.get("interference"):
+            out["interference"] = interference(a, b)
+        return J(out)
+
+    @app.post("/api/environments/{eid}/interference")
+    def env_interference(eid: str):
+        """Pairwise minimum distance between all instances of an environment (contact/collision check)."""
+        from ..geometry.analysis import clearance
+        from ..geometry.mesh import merge_meshes
+        p = proj()
+        env = p.get("environments", eid)
+        per = {}
+        for inst, c, m in p.instance_meshes(env):
+            per.setdefault(inst["id"], []).append(m)
+        ids = list(per)
+        merged = {i: merge_meshes(per[i]) for i in ids}
+        pairs = []
+        for i in range(len(ids)):
+            for k in range(i + 1, len(ids)):
+                r = clearance(merged[ids[i]], merged[ids[k]], max_samples=50000)
+                pairs.append({"a": ids[i], "b": ids[k], **r})
+        return J({"pairs": pairs})
+
+    # ---------------------------------------------------------------- setups / solid meshes
+    @app.get("/api/setups/{sid}/estimate")
+    def setup_estimate(sid: str):
+        p = proj()
+        s = p.get("setups", sid)
+        est = sims.estimate(p, s)
+        return J({"estimate": est, "warning": st.check_resources(est) if "error" not in est else None,
+                  "params": sims.resolve_params(sims.get_type(s["type"]), s) if "error" not in est else None})
+
+    @app.post("/api/setups/{sid}/run")
+    def setup_run(sid: str, body: dict = Body(default={})):
+        return J(st.submit_setup(sid, force=bool(body.get("force")), label=body.get("label", ""), priority=int(body.get("priority", 0))))
+
+    @app.post("/api/setups/{sid}/mesh")
+    def setup_mesh(sid: str):
+        """Volume-mesh a structural/thermal setup (job); the result lists selectable surface patches."""
+        from .sims.solid import patch_table, prepare_mesh
+        p = proj()
+        s = p.get("setups", sid)
+        params = sims.resolve_params(sims.get_type(s["type"]), s)
+
+        def job(ctx):
+            m, info = prepare_mesh(p, s, params, progress=lambda f, msg: ctx.progress(0.9 * f, msg))
+            surf = m.surface_trimesh()
+            ids = surf.meta["node_ids"]
+            tri_patch = m.boundary_face_region.astype(np.float32)
+            fn = os.path.join(p.model_dir(s["model"]), "meshes", f"surface-{info['key']}.npz")
+            np.savez_compressed(fn, v=surf.vertices.astype(np.float32), f=surf.faces.astype(np.uint32), patch=tri_patch,
+                                node_ids=ids)
+            q = m.quality()
+            q.pop("per_element", None)
+            return {"key": info["key"], "patches": patch_table(m), "summary": m.summary(), "quality": q, "surface": fn}
+        j = st.jobs.submit(job, f"Mesh {s.get('name', sid)}", kind="mesh", resource="heavy", meta={"setup": sid, "project": p.path})
+        return J({"job": j.to_dict()})
+
+    @app.get("/api/setups/{sid}/mesh-surface")
+    def setup_mesh_surface(sid: str, key: str):
+        p = proj()
+        s = p.get("setups", sid)
+        fn = os.path.join(p.model_dir(s["model"]), "meshes", f"surface-{os.path.basename(key)}.npz")
+        d = np.load(fn)
+        return J({"positions": results.b64(d["v"]), "indices": results.b64(d["f"]), "face_patch": results.b64(d["patch"]),
+                  "n_faces": int(len(d["f"]))})
+
+    # ---------------------------------------------------------------- runs
+    def _run_file(rid, name):
+        p = proj()
+        fn = os.path.join(p.run_dir(rid), name)
+        if not os.path.exists(fn):
+            raise HTTPException(404, f"run {rid} has no {name}")
+        return fn
+
+    @app.get("/api/runs/{rid}")
+    def run_get(rid: str):
+        return J(proj().run_record(rid))
+
+    @app.patch("/api/runs/{rid}")
+    def run_patch(rid: str, body: dict = Body(...)):
+        p = proj()
+        return J(p.update_run(rid, **{k: v for k, v in body.items() if k in ("label", "notes", "pinned")}))
+
+    @app.delete("/api/runs/{rid}")
+    def run_delete(rid: str):
+        proj().delete_run(rid)
+        return J({"ok": True})
+
+    @app.post("/api/runs/{rid}/resume")
+    def run_resume(rid: str):
+        p = proj()
+        run = p.data["runs"][rid]
+        if run.get("status") != "interrupted":
+            raise HTTPException(409, "only interrupted runs can be resumed")
+        setup = run.get("setup_snapshot") or p.get("setups", run["setup"])
+        st_ = sims.get_type(setup["type"])
+        p.update_run(rid, status="queued")
+
+        def job(ctx):
+            return sims.execute(p, setup, p.data["runs"][rid], ctx, st.settings, st.cache)
+        j = st.jobs.submit(job, f"Resume {setup.get('name', rid)}", kind=setup["type"], resource=st_.resource,
+                           meta={"run": rid, "project": p.path})
+        return J({"job": j.to_dict()})
+
+    @app.get("/api/runs/{rid}/surface")
+    def run_surface(rid: str, fields: str | None = None):
+        return J(results.surface_payload(_run_file(rid, "surface.npz"), fields.split(",") if fields else None))
+
+    @app.get("/api/runs/{rid}/field")
+    def run_field(rid: str):
+        return J(results.grid_info(st.grid(rid)))
+
+    @app.get("/api/runs/{rid}/slice")
+    def run_slice(rid: str, axis: int = 1, position: float = 0.0, fields: str = "speed,cp"):
+        g = st.grid(rid)
+        return J(results.slice_payload(g, axis, position, [f for f in fields.split(",") if f in g.fields]))
+
+    @app.post("/api/runs/{rid}/probe")
+    def run_probe(rid: str, body: dict = Body(...)):
+        g = st.grid(rid)
+        pts = np.asarray(body["points"], float)
+        names = body.get("fields") or list(g.fields)
+        return J({"points": pts, "values": {n: g.sample(n, pts) for n in names if n in g.fields}})
+
+    @app.get("/api/runs/{rid}/streamlines")
+    def run_streamlines(rid: str):
+        return J(results.streamlines_payload(_run_file(rid, "streamlines.npz")))
+
+    @app.post("/api/runs/{rid}/streamlines")
+    def run_streamlines_custom(rid: str, body: dict = Body(...)):
+        g = st.grid(rid)
+        if "seeds" in body:
+            seeds = np.asarray(body["seeds"], float)
+        else:
+            r = body["rake"]  # {"a": [x,y,z], "b": [x,y,z], "n": 20} line rake or {"lo","hi","ny","nz"} plane rake
+            if "a" in r:
+                seeds = np.linspace(r["a"], r["b"], int(r.get("n", 20)))
+            else:
+                seeds = g.seed_rake(r["lo"], r["hi"], int(r.get("ny", 14)), int(r.get("nz", 9)), r.get("upstream", 0.3))
+        return J(results.streamlines_payload(g.streamlines(seeds, body.get("step_cells", 0.5), int(body.get("max_points", 2000)))))
+
+    @app.get("/api/runs/{rid}/volume")
+    def run_volume(rid: str, field: str = "speed", max_dim: int = 128):
+        return J(results.volume_payload(st.grid(rid), field, min(max_dim, 256)))
+
+    @app.get("/api/runs/{rid}/series")
+    def run_series(rid: str):
+        return FileResponse(_run_file(rid, "series.json"), media_type="application/json")
+
+    @app.get("/api/runs/{rid}/frames")
+    def run_frames(rid: str):
+        d = np.load(_run_file(rid, "frames.npz"))
+        T = d["T"].astype(np.float32)
+        return J({"times": d["times"], "n_frames": int(T.shape[0]), "n_vertices": int(T.shape[1]), "data": results.b64(T.ravel()),
+                  "range": [float(np.nanmin(T)), float(np.nanmax(T))]})
+
+    @app.get("/api/runs/{rid}/report")
+    def run_report(rid: str, compare_to: str | None = None, level: str = "beginner", download: bool = False):
+        from .reporting import run_report as build
+        html = build(proj(), rid, compare_to, level)
+        headers = {"Content-Disposition": f'attachment; filename="veltr-report-{rid}.html"'} if download else {}
+        return HTMLResponse(html, headers=headers)
+
+    @app.get("/api/runs/{rid}/log")
+    def run_log(rid: str, tail: int = 500):
+        p = proj()
+        jid = p.data["runs"].get(rid, {}).get("job")
+        if jid and jid in st.jobs.jobs:
+            return J({"log": list(st.jobs.jobs[jid].log)[-tail:]})
+        return J({"log": []})
+
+    @app.get("/api/compare")
+    def compare_runs(a: str, b: str):
+        p = proj()
+        ra, rb = p.run_record(a), p.run_record(b)
+        rows = compare.compare_metrics(ra.get("metrics", {}), rb.get("metrics", {}))
+        out = {"a": {k: ra.get(k) for k in ("id", "setup_name", "type", "finished", "label")},
+               "b": {k: rb.get(k) for k in ("id", "setup_name", "type", "finished", "label")},
+               "rows": rows, "headline": compare.headline(rows)}
+        if ra.get("type") != rb.get("type"):
+            out["warning"] = "Different simulation types: compare like with like where possible."
+        if (ra.get("preset") or "standard") != (rb.get("preset") or "standard"):
+            out["warning"] = ("Runs used different quality presets; part of the difference may be numerical, "
+                              "not a design change.")
+        return J(out)
+
+    @app.get("/api/compare/surface")
+    def compare_surface(a: str, b: str, field: str = "cp"):
+        """Pointwise difference when both runs share the surface mesh (same model revision)."""
+        pa = results.surface_payload(_run_file(a, "surface.npz"), [field])
+        pb = results.surface_payload(_run_file(b, "surface.npz"), [field])
+        if [x["n_vertices"] for x in pa["parts"]] != [x["n_vertices"] for x in pb["parts"]]:
+            raise HTTPException(409, "the two runs used different geometry; surface differences need the same mesh")
+        import base64
+        parts = []
+        for xa, xb in zip(pa["parts"], pb["parts"]):
+            va = np.frombuffer(base64.b64decode(xa["scalars"][field]), np.float32)
+            vb = np.frombuffer(base64.b64decode(xb["scalars"][field]), np.float32)
+            d = compare.compare_fields(va, vb)
+            parts.append({**xb, "scalars": {f"delta_{field}": results.b64(d["delta"].astype(np.float32))},
+                          "stats": {k: v for k, v in d.items() if k != "delta"}})
+        return J({"parts": parts, "field": f"delta_{field}"})
+
+    # ---------------------------------------------------------------- studies
+    @app.post("/api/studies/{sid}/run")
+    def study_run(sid: str):
+        return J(st.submit_study(sid))
+
+    @app.post("/api/studies/{sid}/apply/{record}")
+    def study_apply(sid: str, record: int):
+        return J(st.apply_study_design(sid, record))
+
+    # ---------------------------------------------------------------- jobs
+    @app.get("/api/jobs")
+    def jobs_list():
+        return J(st.jobs.list())
+
+    @app.get("/api/jobs/{jid}")
+    def job_get(jid: str, log: int = 200):
+        j = st.jobs.jobs.get(jid)
+        if not j:
+            raise HTTPException(404, "job not found")
+        d = j.to_dict(log)
+        if j.status == "done" and isinstance(j.result, dict) and "metrics" not in j.result:
+            d["result"] = j.result
+        return J(d)
+
+    @app.post("/api/jobs/{jid}/cancel")
+    def job_cancel(jid: str):
+        return J({"cancelled": st.jobs.cancel(jid)})
+
+    # ---------------------------------------------------------------- events
+    @app.websocket("/api/events")
+    async def events(ws: WebSocket):
+        host = (ws.headers.get("host") or "").rsplit(":", 1)[0]
+        tok = ws.query_params.get("token") or ws.cookies.get("veltr_token")
+        if (require_token and tok != st.token) or (host not in LOCAL_HOSTS and host != "testserver"):
+            await ws.close(code=4401)
+            return
+        await ws.accept()
+        q = st.jobs.subscribe()
+        try:
+            await ws.send_text(json.dumps(jsonable({"type": "hello", "jobs": st.jobs.list(),
+                                                    "project": st.project.overview() if st.project else None})))
+            loop = asyncio.get_running_loop()
+            while True:
+                try:
+                    ev = await loop.run_in_executor(None, _get, q, 1.0)
+                except queue.Empty:
+                    await ws.send_text('{"type":"ping"}')
+                    continue
+                batch = [ev]
+                while len(batch) < 200:
+                    try:
+                        batch.append(q.get_nowait())
+                    except queue.Empty:
+                        break
+                await ws.send_text(json.dumps(jsonable({"type": "batch", "events": batch})))
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+        finally:
+            st.jobs.unsubscribe(q)
+
+    # ---------------------------------------------------------------- UI
+    if os.path.isdir(WEB_DIST) and os.path.exists(os.path.join(WEB_DIST, "index.html")):
+        assets = os.path.join(WEB_DIST, "assets")
+        if os.path.isdir(assets):
+            app.mount("/assets", StaticFiles(directory=assets), name="assets")
+
+        @app.get("/{path:path}", include_in_schema=False)
+        def spa(path: str = ""):
+            fn = os.path.join(WEB_DIST, path)
+            if path and os.path.isfile(fn) and os.path.realpath(fn).startswith(os.path.realpath(WEB_DIST)):
+                return FileResponse(fn)
+            return FileResponse(os.path.join(WEB_DIST, "index.html"), headers={"Cache-Control": "no-store"})
+    else:
+        @app.get("/", include_in_schema=False)
+        def placeholder():
+            return HTMLResponse("<!doctype html><title>Veltr</title><body style='font-family:system-ui;background:#111;color:#ddd;"
+                                "padding:40px'><h1 style='font-weight:600'>Veltr API is running</h1><p>The web UI has not been built. "
+                                "Run <code>npm install && npm run build</code> in <code>frontend/</code>.</p></body>")
+
+    return app
+
+
+def _get(q: queue.Queue, timeout: float):
+    return q.get(timeout=timeout)

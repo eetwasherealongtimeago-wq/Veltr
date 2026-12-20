@@ -3,7 +3,8 @@
 The upright is a rigid body whose pose (translation + rotation vector) is
 solved from the linkage constraints with Newton's method, continued step by
 step over wheel travel and steering rack travel. Geometry is in the vehicle
-frame (x rearward from the nose, y left, z up, ground at z = 0), metres.
+frame (x rearward from the nose, y to the driver's right, z up, ground at z = 0), metres.
+The modelled corner has y > 0; ``Hardpoints.mirrored()`` gives the opposite side.
 
 Outputs per state: camber, toe, caster, kingpin inclination, scrub radius,
 mechanical trail, track change, wheel-centre path, spring length (motion
@@ -43,7 +44,7 @@ def _rot_about_axis(p, a, b, ang):
 
 @dataclass
 class Hardpoints:
-    """Corner hardpoints (metres, vehicle frame). Left-side corner by default (y > 0)."""
+    """Corner hardpoints (metres, vehicle frame: x rearward, y right, z up). Right-hand corner by default (y > 0)."""
     kind: str = "double_wishbone"  # double_wishbone | macpherson
     lca_front: tuple = (-0.10, 0.35, 0.18)
     lca_rear: tuple = (0.20, 0.35, 0.18)
@@ -333,11 +334,15 @@ def anti_squat_percent(side_angle_deg: float, wheelbase: float, cg_height: float
     return float(-np.tan(np.radians(side_angle_deg)) * wheelbase / cg_height * 100.0)
 
 
-def ackermann_percent(states_left: list, states_right: list, wheelbase: float, track: float) -> list[dict]:
-    """Ackermann percentage for matching rack positions of left and right corners."""
+def ackermann_percent(states_ypos: list, states_yneg: list, wheelbase: float, track: float) -> list[dict]:
+    """Ackermann percentage for matching rack positions of the y > 0 corner and its mirror (y < 0).
+
+    Steer angles are taken from the toe change; positive rack turns toward +y,
+    which makes the y > 0 corner the inner wheel.
+    """
     out = []
-    for sl, sr in zip(states_left, states_right):
-        dl, dr = -sl.toe_deg, sr.toe_deg  # steer angle (positive = turning left) from toe change
+    for sl, sr in zip(states_ypos, states_yneg):
+        dl, dr = -sl.toe_deg, sr.toe_deg  # steer angle (positive = turning toward +y) from toe change
         inner, outer = (dl, dr) if sl.rack > 0 else (dr, dl)
         if abs(outer) < 0.5:
             continue
