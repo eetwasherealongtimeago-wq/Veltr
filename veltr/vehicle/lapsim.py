@@ -1,0 +1,286 @@
+"""Quasi-steady-state (QSS) lap-time simulation.
+
+The car is treated as a sequence of steady states along the racing line.
+1. Cornering limit: the speed at which the vehicle's lateral capacity
+   (per-wheel Magic Formula peaks with load transfer and speed-dependent
+   downforce) equals v^2 * curvature.
+2. Forward pass: traction-, power- and gear-limited acceleration, with the
+   tyre capacity left over after the lateral demand (friction ellipse).
+3. Backward pass: braking limit with fixed brake bias, friction ellipse.
+4. The speed profile is the minimum of the three.
+
+Limitations, also reported with every result: no transient vehicle dynamics
+(yaw inertia, suspension motion, tyre relaxation), a fixed racing line
+(centreline unless one is given), and a friction ellipse instead of the full
+combined-slip model. QSS is the standard tool for sensitivity studies. Use the
+Virtual Proving Ground for transient behaviour.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from .model import G, Vehicle
+
+
+@dataclass
+class Track:
+    name: str
+    x: np.ndarray
+    y: np.ndarray
+    z: np.ndarray | None = None
+    bank: np.ndarray | None = None  # rad, positive raises the outside of a left turn
+    width: float = 12.0
+    closed: bool = True
+    meta: dict = field(default_factory=dict)
+
+    @classmethod
+    def from_segments(cls, name: str, segments: list, ds: float = 1.0, closed: bool = True, width: float = 12.0) -> "Track":
+        """Build a centreline from ("straight", length) and ("corner", radius, angle_deg) segments.
+
+        Positive corner angle turns left.
+        """
+        x, y, h = [0.0], [0.0], 0.0
+        for seg in segments:
+            if seg[0] == "straight":
+                n = max(int(np.ceil(seg[1] / ds)), 1)
+                for _ in range(n):
+                    x.append(x[-1] + seg[1] / n * np.cos(h))
+                    y.append(y[-1] + seg[1] / n * np.sin(h))
+            else:
+                R, ang = float(seg[1]), np.radians(seg[2])
+                length = R * abs(ang)
+                n = max(int(np.ceil(length / ds)), 1)
+                dh = ang / n
+                for _ in range(n):
+                    h += dh / 2
+                    step = 2 * R * np.sin(abs(dh) / 2)
+                    x.append(x[-1] + step * np.cos(h))
+                    y.append(y[-1] + step * np.sin(h))
+                    h += dh / 2
+        x, y = np.array(x), np.array(y)
+        if closed and np.hypot(x[-1] - x[0], y[-1] - y[0]) < ds * 0.6:
+            x, y = x[:-1], y[:-1]
+        return cls(name, x, y, closed=closed, width=width, meta={"segments": segments})
+
+    def resampled(self, ds: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Arc length, curvature, grade, banking and (x, y) at a uniform spacing."""
+        x, y = self.x, self.y
+        z = self.z if self.z is not None else np.zeros_like(x)
+        b = self.bank if self.bank is not None else np.zeros_like(x)
+        if self.closed:
+            x, y, z, b = (np.append(a, a[0]) for a in (x, y, z, b))
+        seg = np.hypot(np.diff(x), np.diff(y))
+        s = np.concatenate([[0.0], np.cumsum(seg)])
+        L = s[-1]
+        n = max(int(round(L / ds)), 8)
+        su = np.linspace(0.0, L, n + (0 if self.closed else 1), endpoint=not self.closed)
+        xu, yu, zu, bu = (np.interp(su, s, a) for a in (x, y, z, b))
+        # curvature from a periodic/central-difference of heading, lightly smoothed
+        if self.closed:
+            dx = (np.roll(xu, -1) - np.roll(xu, 1)) / 2
+            dy = (np.roll(yu, -1) - np.roll(yu, 1)) / 2
+            hd = np.unwrap(np.arctan2(dy, dx))
+            dh = (np.roll(hd, -1) - np.roll(hd, 1))
+            dh = (dh + np.pi) % (2 * np.pi) - np.pi
+            kappa = dh / (2 * (L / len(su)))
+            k = np.ones(3) / 3
+            kappa = np.convolve(np.concatenate([kappa[-1:], kappa, kappa[:1]]), k, "valid")
+            grade = (np.roll(zu, -1) - np.roll(zu, 1)) / (2 * (L / len(su)))
+        else:
+            hd = np.unwrap(np.arctan2(np.gradient(yu), np.gradient(xu)))
+            kappa = np.gradient(hd, su)
+            grade = np.gradient(zu, su)
+        return su, kappa, grade, bu, np.stack([xu, yu], 1)
+
+    @property
+    def length(self) -> float:
+        x, y = (np.append(self.x, self.x[0]), np.append(self.y, self.y[0])) if self.closed else (self.x, self.y)
+        return float(np.hypot(np.diff(x), np.diff(y)).sum())
+
+    def to_dict(self) -> dict:
+        return {"name": self.name, "x": self.x.tolist(), "y": self.y.tolist(),
+                "z": None if self.z is None else self.z.tolist(), "bank": None if self.bank is None else self.bank.tolist(),
+                "width": self.width, "closed": self.closed, "meta": self.meta}
+
+
+def skidpad(radius: float = 30.0) -> Track:
+    return Track.from_segments(f"Skidpad R{radius:g}", [("corner", radius, 360.0)], ds=0.5)
+
+
+def oval(straight: float = 400.0, radius: float = 120.0) -> Track:
+    return Track.from_segments("Oval", [("straight", straight), ("corner", radius, 180), ("straight", straight), ("corner", radius, 180)])
+
+
+def closed_circuit(name: str, segments: list, free: tuple = (0, 2), ds: float = 1.0) -> Track:
+    """Close a segment list exactly by solving the lengths of two non-parallel straights.
+
+    Corner angles must sum to +/-360 degrees. ``free`` are indices of the two
+    straights whose lengths are adjusted.
+    """
+    total = sum(sg[2] for sg in segments if sg[0] == "corner")
+    if abs(abs(total) - 360.0) > 1e-6:
+        raise ValueError(f"corner angles sum to {total} deg; a closed circuit needs +/-360")
+    segs = [list(sg) for sg in segments]
+
+    def end_point(sg_list):
+        t = Track.from_segments("tmp", [tuple(x) for x in sg_list], ds=ds, closed=False)
+        return np.array([t.x[-1], t.y[-1]])
+
+    for sg in (segs[free[0]], segs[free[1]]):
+        if sg[0] != "straight":
+            raise ValueError("free segments must be straights")
+    # the end point is affine in the two free lengths: solve the 2x2 system exactly
+    base = [list(sg) for sg in segs]
+    base[free[0]][1] = base[free[1]][1] = 0.0
+    p0 = end_point(base)
+    cols = []
+    for f in free:
+        b = [list(sg) for sg in base]
+        b[f][1] = 100.0
+        cols.append((end_point(b) - p0) / 100.0)
+    L = np.linalg.solve(np.array(cols).T, -p0)
+    if np.any(L < 5.0):
+        raise ValueError(f"closure needs straights of {L.round(1)} m; choose other free segments")
+    segs[free[0]][1], segs[free[1]][1] = float(L[0]), float(L[1])
+    t = Track.from_segments(name, [tuple(x) for x in segs], ds=ds, closed=True)
+    t.meta["closure_error_m"] = float(np.hypot(*end_point(segs)))
+    return t
+
+
+def handling_circuit() -> Track:
+    """A generic handling circuit built from standard segments (an original layout)."""
+    segs = [("straight", 500), ("corner", 35, 90), ("straight", 150), ("corner", 80, 60), ("corner", 80, -60),
+            ("straight", 220), ("corner", 25, 120), ("straight", 120), ("corner", 150, 45), ("straight", 260),
+            ("corner", 45, 90), ("straight", 90), ("corner", 60, -45), ("corner", 40, 60), ("straight", 80)]
+    return closed_circuit("Veltr handling circuit", segs, free=(2, 7))
+
+
+TRACKS = {"skidpad": skidpad, "oval": oval, "handling": handling_circuit}
+
+
+@dataclass
+class LapResult:
+    lap_time: float
+    s: np.ndarray
+    v: np.ndarray
+    ax: np.ndarray
+    ay: np.ndarray
+    gear: np.ndarray
+    throttle: np.ndarray
+    brake: np.ndarray
+    xy: np.ndarray
+    limit: np.ndarray  # 0 corner, 1 traction/power, 2 braking
+    summary: dict
+    assumptions: list
+
+    def to_dict(self, every: int = 1) -> dict:
+        sl = slice(None, None, every)
+        return {"lap_time": self.lap_time, "s": self.s[sl].tolist(), "v": self.v[sl].tolist(), "ax": self.ax[sl].tolist(),
+                "ay": self.ay[sl].tolist(), "gear": self.gear[sl].tolist(), "throttle": self.throttle[sl].tolist(),
+                "brake": self.brake[sl].tolist(), "xy": self.xy[sl].tolist(), "limit": self.limit[sl].tolist(),
+                "summary": self.summary, "assumptions": self.assumptions}
+
+
+def _ggv(vehicle: Vehicle, vmax: float, rho: float, n: int = 40) -> dict:
+    v = np.linspace(1.0, vmax, n)
+    ay = np.array([vehicle.max_lateral_accel(x, rho) for x in v])
+    ax_t = np.array([vehicle.max_longitudinal_accel(x, False, rho) for x in v])
+    ax_b = np.array([vehicle.max_longitudinal_accel(x, True, rho) for x in v])
+    Rw = vehicle.wheel_radius()
+    env = vehicle.powertrain.wheel_force_envelope(v, Rw)
+    res = np.array([vehicle.resistive_force(x, rho) for x in v])
+    return {"v": v, "ay": ay, "ax_traction": ax_t, "ax_brake": ax_b, "F_drive": env["max_force"], "gear": env["gear"],
+            "F_resist": res}
+
+
+def simulate_lap(vehicle: Vehicle, track: Track, ds: float = 2.0, rho: float = 1.204, v_start: float | None = None,
+                 vmax: float = 110.0) -> LapResult:
+    s, kappa, grade, bank, xy = track.resampled(ds)
+    n = len(s)
+    step = s[1] - s[0]
+    vmax = min(vmax, vehicle.powertrain.top_speed_by_gearing(vehicle.wheel_radius()) * 1.02)
+    T = _ggv(vehicle, vmax, rho)
+    m = vehicle.mass
+
+    def gg(v, key):
+        return np.interp(v, T["v"], T[key])
+
+    # 1) cornering limit (banking adds g*sin(bank) to the available lateral acceleration)
+    vc = np.full(n, vmax)
+    ak = np.abs(kappa)
+    for i in range(n):
+        if ak[i] < 1e-5:
+            continue
+        lo, hi = 0.5, vmax
+        for _ in range(40):
+            mid = 0.5 * (lo + hi)
+            cap = gg(mid, "ay") + G * np.sin(bank[i]) * np.sign(kappa[i])
+            lo, hi = (mid, hi) if mid * mid * ak[i] <= cap else (lo, mid)
+        vc[i] = lo
+
+    def ell(v, i):
+        ay_need = v * v * ak[i]
+        r = np.clip(ay_need / max(gg(v, "ay"), 1e-6), 0.0, 1.0)
+        return np.sqrt(1.0 - r * r)
+
+    def accel(v, i):
+        f_tire = m * gg(v, "ax_traction") * ell(v, i)
+        f = min(f_tire, gg(v, "F_drive"))
+        return (f - gg(v, "F_resist") - m * G * np.sin(np.arctan(grade[i]))) / m
+
+    def decel(v, i):
+        return (m * gg(v, "ax_brake") * ell(v, i) + gg(v, "F_resist") + m * G * np.sin(np.arctan(grade[i]))) / m
+
+    # 2) forward / 3) backward passes; closed tracks start at the slowest apex and wrap twice
+    i0 = int(np.argmin(vc)) if track.closed else 0
+    order = (np.arange(n) + i0) % n if track.closed else np.arange(n)
+    vf = vc.copy()
+    v = vc[i0] if v_start is None or track.closed else v_start
+    reps = 2 if track.closed else 1
+    for rep in range(reps):  # the second lap removes the dependence on the start condition
+        for i in order:
+            v = min(v, vc[i])
+            vf[i] = v
+            v = np.sqrt(max(v * v + 2 * accel(v, i) * step, 0.25))
+    vb = vf.copy()
+    v = vb[order[-1]]
+    for rep in range(reps):
+        for i in order[::-1]:
+            v = min(v, vf[i])
+            vb[i] = v
+            d = decel(v, i)
+            v = np.sqrt(v * v + 2 * d * step)
+    vel = np.minimum(vf, vb)
+    # 4) derived channels
+    vn = np.roll(vel, -1) if track.closed else np.append(vel[1:], vel[-1])
+    ax = (vn * vn - vel * vel) / (2 * step)
+    ay = vel * vel * kappa
+    dt = 2 * step / (vel + vn)
+    if not track.closed:
+        dt[-1] = 0.0
+    lap_time = float(dt.sum())
+    gear = np.interp(vel, T["v"], T["gear"]).round().astype(int)
+    drive = np.array([gg(vel[i], "F_drive") for i in range(n)])
+    need = m * np.maximum(ax, 0) + np.array([gg(vel[i], "F_resist") for i in range(n)])
+    throttle = np.clip(need / np.maximum(drive, 1.0), 0, 1) * (ax > -0.05)
+    brake = (ax < -0.05 - np.array([gg(vel[i], "F_resist") for i in range(n)]) / m).astype(float)
+    limit = np.where(np.isclose(vel, vc, rtol=1e-3), 0, np.where(ax >= 0, 1, 2))
+    P_drive = np.clip(need, 0, None) * vel * (ax >= 0)
+    energy = float((P_drive * dt).sum())
+    summary = {
+        "lap_time": lap_time, "length": float(s[-1] + (step if track.closed else 0)), "v_max": float(vel.max()),
+        "v_min": float(vel.min()), "v_mean": float((s[-1] + step) / lap_time) if lap_time > 0 else None,
+        "ay_max_g": float(np.abs(ay).max() / G), "ax_max_g": float(ax.max() / G), "ax_min_g": float(ax.min() / G),
+        "full_throttle_fraction": float((dt * (throttle > 0.98)).sum() / lap_time),
+        "braking_fraction": float((dt * brake).sum() / lap_time), "drive_energy_kJ": energy / 1e3,
+        "ggv": {k: np.asarray(v).tolist() for k, v in T.items()},
+    }
+    assumptions = [
+        "Quasi-steady state: no yaw/roll transients, tyre relaxation or suspension dynamics.",
+        "Racing line = track centreline as given.",
+        "Friction ellipse between lateral and longitudinal axle capacity (not the full combined-slip model).",
+        "Fixed brake bias; aero coefficients at nominal ride height.",
+    ]
+    return LapResult(lap_time, s, vel, ax, ay, gear, throttle, brake, xy, limit, summary, assumptions)
