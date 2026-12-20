@@ -1,11 +1,14 @@
 """Structural benchmarks against closed-form solutions (and CalculiX if present)."""
+import os
+import time
+
 import numpy as np
 import pytest
 
 from veltr import materials as M
 from veltr.meshing.tet import box_mesh
 from veltr.structural import fatigue as F
-from veltr.structural.calculix import find_ccx, solve_with_ccx
+from veltr.structural.calculix import find_ccx, parse_frd, run_ccx, solve_with_ccx, write_inp
 from veltr.structural.frame import Frame
 from veltr.structural.solid import SolidModel
 
@@ -69,13 +72,106 @@ def test_free_thermal_expansion_is_stress_free():
 @pytest.mark.external
 @pytest.mark.skipif(find_ccx() is None, reason="CalculiX not installed")
 def test_cross_check_calculix():
+    """Same C3D10 mesh, supports and loads solved by Veltr (SuperLU) and CalculiX.
+
+    The two answers differ only by ccx's output rounding. The bridge makes ccx use
+    serial SPOOLES, a direct solver with no convergence tolerance to account for.
+    But ccx writes .frd results as E12.5 (6 significant digits), so each component
+    is off by up to 5e-6 of its own size (up to 5e-6 of max|U| in absolute terms).
+    Measured: the largest field difference, 1.26e-6 of max|U|, equals the rounding
+    bound of the printed values (1.25e-6). The tolerances follow from that:
+    - displacement, rel=1e-5: twice the 5e-6 worst case. The max-|U| node's bound is
+      1.25e-6 (observed 2.3e-7). The whole field is checked too: a broken solve
+      can corrupt a region while leaving the maximum untouched.
+    - max von Mises, rel=1e-4 (unchanged): combines six rounded stress
+      components. Bound at the max node is 4.3e-6 (observed 2.7e-6).
+    Do not loosen these to absorb failures under CPU load. Those came from ccx's
+    multithreaded SPOOLES returning wrong solutions (see run_ccx): max |U| off by
+    at least 2.6e-4, or max von Mises 13-67x too high. No tolerance should accept
+    those.
+    """
     m = box_mesh((L, B, H), (20, 2, 4))
     model = SolidModel(m, [STEEL])
     loads = [{"type": "force", "selection": TIP, "value": [0, 0, -1000.0]}]
     r = model.solve_static(FIX, loads)
     c = solve_with_ccx(model, FIX, loads)
     assert c["max_displacement"] == pytest.approx(r.summary["max_displacement"], rel=1e-5)
+    assert np.abs(c["displacement"] - r.displacement).max() <= 1e-5 * r.summary["max_displacement"]
     assert c["max_von_mises"] == pytest.approx(r.summary["max_von_mises"], rel=1e-4)
+
+
+def test_ccx_deck_requests_direct_solver(tmp_path):
+    write_inp(str(tmp_path / "job.inp"), box_mesh((L, B, H), (2, 1, 1)), [STEEL], step="static")
+    assert "*STATIC, SOLVER=SPOOLES\n" in (tmp_path / "job.inp").read_text()
+
+
+# Stand-in for ccx (called as `ccx -i job`): it reports its solver thread count,
+# then succeeds, fails, exits 0 without finishing, or hangs, depending on FAKE_CCX_MODE.
+FAKE_CCX = """#!/bin/sh
+echo "CCX_NPROC_EQUATION_SOLVER=$CCX_NPROC_EQUATION_SOLVER"
+case "$FAKE_CCX_MODE" in
+  ok) printf ' 9999\\n' > "$2.frd"; echo ' Job finished' ;;
+  error) echo ' *ERROR reading *STATIC'; exit 201 ;;
+  silent) exit 0 ;;
+  hang) sleep 60 ;;
+esac
+"""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses a shell script as a stand-in for ccx")
+@pytest.mark.parametrize("mode, error", [("ok", None), ("error", "exit code 201"), ("silent", "exit code 0"),
+                                         ("hang", "timed out")])
+def test_run_ccx_waits_and_checks_completion(tmp_path, monkeypatch, mode, error):
+    fake = tmp_path / "ccx"
+    fake.write_text(FAKE_CCX)
+    fake.chmod(0o755)
+    monkeypatch.setenv("VELTR_CCX", str(fake))
+    monkeypatch.setenv("FAKE_CCX_MODE", mode)
+    (tmp_path / "job.frd").write_text(" -4  DISP        4    1\n")  # stale output of an earlier run
+    t0 = time.monotonic()
+    if error is None:
+        run = run_ccx(str(tmp_path), timeout=30)
+        assert "CCX_NPROC_EQUATION_SOLVER=1" in run["log"]
+        assert parse_frd(run["frd"]) == []  # this run's file, not the stale one
+    else:
+        with pytest.raises(RuntimeError, match=error):
+            run_ccx(str(tmp_path), timeout=1)
+        assert not (tmp_path / "job.frd").exists()
+    assert time.monotonic() - t0 < 20  # the hanging stand-in (and its sleep child) was killed
+
+
+FRD = """    1C
+    2C                             2                                     1
+ -1         1 0.00000E+00 0.00000E+00 0.00000E+00
+ -1         2 1.00000E+00 0.00000E+00 0.00000E+00
+ -3
+    1PSTEP                         1           1           1
+  100CL  101 1.000000000           2                     0    1           1
+ -4  DISP        4    1
+ -5  D1          1    2    1    0
+ -5  D2          1    2    2    0
+ -5  D3          1    2    3    0
+ -5  ALL         1    2    0    0    1ALL
+ -1         1 0.00000E+00 0.00000E+00 0.00000E+00
+ -1         2 1.25000E-05 0.00000E+00-4.01006E-04
+ -3
+ 9999
+"""
+
+
+def test_parse_frd_rejects_incomplete_file(tmp_path):
+    p = tmp_path / "job.frd"
+    p.write_text(FRD)
+    disp = parse_frd(str(p))[0]
+    assert disp["name"] == "DISP" and disp["values"][2] == [1.25e-5, 0.0, -4.01006e-4]
+    lines = FRD.splitlines(keepends=True)
+    for cut in (len(lines) - 1, len(lines) - 2, len(lines) - 3):  # no 9999; no " -3"; mid-block
+        p.write_text("".join(lines[:cut]))
+        with pytest.raises(ValueError, match="incomplete"):
+            parse_frd(str(p))
+    p.write_text(FRD[:FRD.index("-4.01006E-04") + 5])  # cut inside a value
+    with pytest.raises(ValueError):
+        parse_frd(str(p))
 
 
 def _tube_frame(n=20, length=2.0):

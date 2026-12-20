@@ -3,14 +3,26 @@
 CalculiX is used as the high-fidelity / cross-check path. On Windows Veltr
 looks for ``ccx.exe`` (e.g. from the CalculiX Launcher or bConverged builds)
 on PATH or in VELTR_CCX, and falls back to WSL (``wsl ccx``) if available.
+
+Determinism: decks request ``SOLVER=SPOOLES`` explicitly and ``run_ccx`` runs the
+equation solver on one thread. Without ``SOLVER=`` ccx picks the first solver it
+was built with (SGI, PaStiX, PARDISO, SPOOLES, TAUCS, else the iterative solver,
+which stops once the largest residual entry is below 0.5% of the mean non-zero
+load entry), so the same deck could give different answers on different
+installations. With more than one
+thread, ccx's SPOOLES path (``factor_MT``/``FrontMtx_MT_solve``) gives slightly
+different answers from run to run. Under CPU contention it sometimes returns a
+wrong one without any error (ccx 2.21; see ``run_ccx``).
 """
 from __future__ import annotations
 
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
+import threading
 
 import numpy as np
 
@@ -41,12 +53,15 @@ def find_ccx() -> list[str] | None:
 
 def write_inp(path: str, mesh: SolidMesh, materials: list[dict], step: str = "static", supports_dofs=None,
               nodal_forces: np.ndarray | None = None, n_modes: int = 10, thermal: dict | None = None,
-              title: str = "Veltr export") -> None:
+              title: str = "Veltr export", solver: str | None = "SPOOLES") -> None:
     """Write an Abaqus/CalculiX input deck.
 
     supports_dofs: (dof_indices, values) in Veltr numbering (3*node + d).
     nodal_forces: full load vector (3N), written as *CLOAD on non-zero entries.
     step: static | frequency | buckle | heat
+    solver: written as SOLVER= on the step card. The default, SPOOLES (a direct
+        solver), gives the same answer on every ccx build, and a build without it
+        stops with an error. None leaves the choice to ccx's build-dependent default.
     """
     order2 = mesh.order == 2
     etype = "C3D10" if order2 else "C3D4"
@@ -82,14 +97,15 @@ def write_inp(path: str, mesh: SolidMesh, materials: list[dict], step: str = "st
         lines.append("*BOUNDARY\n")
         lines.append("".join(f"{d // 3 + 1}, {d % 3 + 1}, {d % 3 + 1}, {v:.10e}\n" for d, v in zip(cd, cv)))
     lines.append("*STEP\n")
+    sv = f", SOLVER={solver}" if solver else ""
     if step == "static":
-        lines.append("*STATIC\n")
+        lines.append(f"*STATIC{sv}\n")
     elif step == "frequency":
-        lines.append(f"*FREQUENCY\n{n_modes}\n")
+        lines.append(f"*FREQUENCY{sv}\n{n_modes}\n")
     elif step == "buckle":
-        lines.append(f"*BUCKLE\n{n_modes}\n")
+        lines.append(f"*BUCKLE{sv}\n{n_modes}\n")
     elif step == "heat":
-        lines.append("*HEAT TRANSFER, STEADY STATE\n1.0, 1.0\n")
+        lines.append(f"*HEAT TRANSFER, STEADY STATE{sv}\n1.0, 1.0\n")
         th = thermal or {}
         if th.get("fixed"):
             lines.append("*BOUNDARY\n")
@@ -117,45 +133,115 @@ def write_inp(path: str, mesh: SolidMesh, materials: list[dict], step: str = "st
         fh.writelines(lines)
 
 
-def run_ccx(job_dir: str, job: str = "job", threads: int | None = None, timeout: float | None = None, log_cb=None) -> dict:
+def run_ccx(job_dir: str, job: str = "job", threads: int | None = None, timeout: float | None = None, log_cb=None,
+            solver_threads: int = 1) -> dict:
+    """Run ``ccx -i job`` in ``job_dir`` and wait for it to exit.
+
+    threads: OpenMP threads for ccx's matrix assembly and stress recovery
+        (default: all cores). For a fixed thread count these give the same result
+        on every run.
+    solver_threads: CCX_NPROC_EQUATION_SOLVER. Leave it at 1. With more threads,
+        ccx 2.21's multithreaded SPOOLES gives a slightly different result on every
+        run, and under CPU contention it sometimes returns a wrong solution with no
+        error. In the cantilever cross-check on 4 busy cores this hit about 1 run in
+        150, with parts of the displacement field off by up to 99%. Serial SPOOLES was
+        bit-identical over 600 loaded runs. PARDISO and PaStiX also read this
+        variable, so raise it only for a deck that selects one of them.
+    timeout: seconds; ccx is killed and RuntimeError raised if it runs longer.
+
+    Results from an earlier run in ``job_dir`` are deleted first. RuntimeError is
+    raised unless ccx exits with code 0, prints no ``*ERROR`` and reports
+    "Job finished". Only then are the returned result files complete.
+    """
     cmd = find_ccx()
     if not cmd:
         raise RuntimeError("CalculiX (ccx) not found. Install it or set VELTR_CCX to the ccx executable.")
+    for ext in (".frd", ".dat"):
+        stale = os.path.join(job_dir, job + ext)
+        if os.path.exists(stale):
+            os.remove(stale)
     env = dict(os.environ)
     env["OMP_NUM_THREADS"] = str(threads or os.cpu_count() or 1)
-    env["CCX_NPROC_EQUATION_SOLVER"] = env["OMP_NUM_THREADS"]
+    env["CCX_NPROC_EQUATION_SOLVER"] = str(solver_threads)
     if cmd[0] == "wsl":
-        p = subprocess.Popen(cmd + ["-i", job], cwd=job_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    else:
-        p = subprocess.Popen(cmd + ["-i", job], cwd=job_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+        # Windows environment variables reach the Linux side only if WSLENV lists them.
+        env["WSLENV"] = ":".join(v for v in (env.get("WSLENV"), "OMP_NUM_THREADS", "CCX_NPROC_EQUATION_SOLVER") if v)
+    posix = os.name == "posix"
+    # Own process group on POSIX, so a kill also reaches ccx when VELTR_CCX is a wrapper script.
+    p = subprocess.Popen(cmd + ["-i", job], cwd=job_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         text=True, errors="replace", env=env, **({"start_new_session": True} if posix else {}))
+    timed_out = threading.Event()
+
+    def _kill_all():
+        if posix:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        else:
+            p.kill()
+
+    def _kill():
+        if p.returncode is None:  # not reaped yet, so p.pid still names this process group
+            timed_out.set()
+            _kill_all()
+
+    # The timer also covers the time spent reading output, not only the final wait.
+    timer = threading.Timer(timeout, _kill) if timeout else None
     out = []
-    for line in p.stdout:
-        out.append(line)
-        if log_cb:
-            log_cb(line.rstrip())
-    p.wait(timeout=timeout)
+    try:
+        if timer:
+            timer.start()
+        for line in p.stdout:
+            out.append(line)
+            if log_cb:
+                log_cb(line.rstrip())
+        p.wait()
+    finally:
+        if timer:
+            timer.cancel()
+        if p.poll() is None:  # log_cb raised or KeyboardInterrupt: do not leave ccx running
+            _kill_all()
+            p.wait()
+        p.stdout.close()
     log = "".join(out)
-    if p.returncode != 0 or "*ERROR" in log:
-        raise RuntimeError(f"CalculiX failed:\n{log[-3000:]}")
+    if timed_out.is_set():
+        raise RuntimeError(f"CalculiX timed out after {timeout} s and was killed:\n{log[-3000:]}")
+    if p.returncode != 0 or "*ERROR" in log or "Job finished" not in log:
+        raise RuntimeError(f"CalculiX failed (exit code {p.returncode}):\n{log[-3000:]}")
     return {"log": log, "frd": os.path.join(job_dir, f"{job}.frd"), "dat": os.path.join(job_dir, f"{job}.dat")}
 
 
 def parse_frd(path: str) -> list[dict]:
-    """Parse ASCII .frd result blocks: [{"name": "DISP", "step": k, "values": {node: [...]}}]."""
+    """Parse ASCII .frd result blocks: [{"name": "DISP", "step": k, "values": {node: [...]}}].
+
+    Raises ValueError for an incomplete file: a result block not closed by a
+    `` -3`` record, a malformed record, or a last record other than `` 9999``.
+    ccx appends `` 9999`` as its last write to the file, after all steps.
+    """
     blocks = []
     cur = None
+    last = ""
     with open(path, "r", errors="replace") as fh:
-        for line in fh:
+        for lineno, line in enumerate(fh, 1):
+            if line.strip():
+                last = line.rstrip()
             if line.startswith(" -4"):
                 name = line[5:13].strip()
                 cur = {"name": name, "values": {}, "step": len(blocks)}
                 blocks.append(cur)
             elif line.startswith(" -1") and cur is not None:
-                node = int(line[3:13])
-                vals = [float(line[13 + 12 * k:25 + 12 * k]) for k in range((len(line.rstrip()) - 13) // 12)]
+                try:
+                    node = int(line[3:13])
+                    vals = [float(line[13 + 12 * k:25 + 12 * k]) for k in range((len(line.rstrip()) - 13) // 12)]
+                except ValueError as e:
+                    raise ValueError(f"{path}:{lineno}: malformed result record {line.rstrip()!r}") from e
                 cur["values"].setdefault(node, []).extend(vals)
             elif line.startswith(" -3"):
                 cur = None
+    if cur is not None or last != " 9999":
+        raise ValueError(f"{path}: incomplete CalculiX result file "
+                         f"({'unterminated ' + cur['name'] + ' block' if cur else 'no 9999 end record'})")
     return blocks
 
 
@@ -173,18 +259,22 @@ def parse_dat_eigen(path: str) -> dict:
     return out
 
 
-def solve_with_ccx(model, supports, loads, step="static", n_modes=6, workdir=None, log_cb=None) -> dict:
+def solve_with_ccx(model, supports, loads, step="static", n_modes=6, workdir=None, log_cb=None,
+                   solver: str | None = "SPOOLES") -> dict:
     """Run the same SolidModel case through CalculiX and return comparable results."""
     wd = workdir or tempfile.mkdtemp(prefix="veltr_ccx_")
     f = model.load_vector(loads) if loads else None
     cd, cv = model.constrained_dofs(supports) if supports else (np.array([], int), np.array([]))
     write_inp(os.path.join(wd, "job.inp"), model.mesh, model.mats, step=step, supports_dofs=(cd, cv),
-              nodal_forces=f, n_modes=n_modes)
+              nodal_forces=f, n_modes=n_modes, solver=solver)
     run = run_ccx(wd, "job", log_cb=log_cb)
     res = {"workdir": wd}
     if step == "static":
         blocks = parse_frd(run["frd"])
         disp = next(b for b in blocks if b["name"].startswith("DISP"))
+        missing = np.setdiff1d(np.unique(model.mesh.elements) + 1, np.fromiter(disp["values"], int))
+        if len(missing):
+            raise RuntimeError(f"CalculiX result {run['frd']} has no displacement for {len(missing)} nodes")
         U = np.zeros((model.mesh.n_nodes, 3))
         for n, v in disp["values"].items():
             U[n - 1] = v[:3]
