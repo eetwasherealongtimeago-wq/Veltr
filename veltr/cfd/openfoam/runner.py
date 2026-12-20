@@ -1,0 +1,274 @@
+"""Locate and drive an OpenFOAM installation (native Linux, or WSL2 on Windows).
+
+Windows setup (one-time, free): install WSL2 Ubuntu, then inside it either
+the openfoam.com (ESI) packages (recommended, e.g. ``openfoam2406-default``)
+or Ubuntu's own ``sudo apt install openfoam`` (v1912, used by Veltr's tests).
+Veltr translates Windows paths to /mnt/<drive>/... and runs every stage
+through ``wsl bash -lc``.
+
+Supported: ESI OpenFOAM v1912 and later. The Foundation fork (openfoam.org,
+versions 8-12) uses different solvers and dictionaries and is detected and
+reported instead of failing half-way.
+
+Ubuntu's 1912 package cannot run *any* function object (the solver aborts
+with ``error in IOstream "sha1"``). The runner detects this, disables
+``system/veltrFunctions`` and reruns; Veltr's own post-processor
+(``post.py``) computes forces, y+ and fields directly from the result files,
+so nothing is lost except per-iteration force history.
+"""
+from __future__ import annotations
+
+import glob
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+
+BASHRC_CANDIDATES = [
+    "/usr/share/openfoam/etc/bashrc",
+    "/usr/lib/openfoam/openfoam*/etc/bashrc",
+    "/opt/openfoam*/etc/bashrc",
+    "/opt/OpenFOAM-*/etc/bashrc",
+    "$HOME/OpenFOAM/OpenFOAM-*/etc/bashrc",
+]
+
+
+class OpenFOAMEnv:
+    def __init__(self, mode: str, bashrc: str | None):
+        self.mode = mode  # native | wsl
+        self.bashrc = bashrc
+
+    def describe(self) -> dict:
+        return {"mode": self.mode, "bashrc": self.bashrc, "version": self.version()}
+
+    def path(self, p: str) -> str:
+        if self.mode != "wsl":
+            return p
+        p = os.path.abspath(p)
+        drive, rest = os.path.splitdrive(p)
+        return f"/mnt/{drive[0].lower()}{rest.replace(os.sep, '/')}"
+
+    def command(self, cmd: str, cwd: str) -> list[str]:
+        src = f"source {self.bashrc} >/dev/null 2>&1; " if self.bashrc else ""
+        # harmless for normal users; needed when the container/WSL user is root
+        src = "export OMPI_ALLOW_RUN_AS_ROOT=1 OMPI_ALLOW_RUN_AS_ROOT_CONFIRM=1 OMPI_MCA_btl_vader_single_copy_mechanism=none; " + src
+        full = f"{src}cd '{self.path(cwd)}' && {cmd}"
+        if self.mode == "wsl":
+            return ["wsl", "bash", "-lc", full]
+        return ["bash", "-c", full]
+
+    def version(self) -> str | None:
+        if hasattr(self, "_version"):
+            return self._version
+        try:
+            r = subprocess.run(self.command("echo $WM_PROJECT_VERSION", os.getcwd()), capture_output=True, text=True, timeout=60)
+            v = r.stdout.strip().splitlines()
+            self._version = v[-1] if v else None
+        except Exception:
+            self._version = None
+        return self._version
+
+    def fork(self) -> str:
+        """'esi' (openfoam.com, versions like v2312 or 1912) or 'foundation' (openfoam.org, 8..12)."""
+        v = (self.version() or "").lstrip("v")
+        try:
+            return "foundation" if int(v.split(".")[0]) < 100 else "esi"
+        except ValueError:
+            return "foundation" if v.startswith("dev") else "esi"
+
+
+def find_openfoam() -> OpenFOAMEnv | None:
+    env = os.environ.get("VELTR_OPENFOAM_BASHRC")
+    if os.name != "nt":
+        if env and os.path.exists(env):
+            return OpenFOAMEnv("native", env)
+        if shutil.which("simpleFoam") and os.environ.get("WM_PROJECT_DIR"):
+            return OpenFOAMEnv("native", None)
+        for pat in BASHRC_CANDIDATES:
+            for p in sorted(glob.glob(os.path.expandvars(pat)), reverse=True):
+                if os.path.exists(p):
+                    return OpenFOAMEnv("native", p)
+        return None
+    if not shutil.which("wsl"):
+        return None
+    try:
+        probe = " ".join(f"ls -d {p} 2>/dev/null;" for p in BASHRC_CANDIDATES)
+        r = subprocess.run(["wsl", "bash", "-lc", probe], capture_output=True, text=True, timeout=60)
+        lines = [l.strip() for l in r.stdout.splitlines() if l.strip()]
+        if env:
+            return OpenFOAMEnv("wsl", env)
+        if lines:
+            return OpenFOAMEnv("wsl", lines[0])
+    except Exception:
+        return None
+    return None
+
+
+def _time_dirs(case_dir: str) -> list[float]:
+    base = os.path.join(case_dir, "processor0") if os.path.isdir(os.path.join(case_dir, "processor0")) else case_dir
+    out = []
+    try:
+        for n in os.listdir(base):
+            try:
+                t = float(n)
+            except ValueError:
+                continue
+            if t > 0 and os.path.exists(os.path.join(base, n, "U")):
+                out.append(t)
+    except FileNotFoundError:
+        pass
+    return sorted(out)
+
+
+def _fmt_time(t: float) -> str:
+    return str(int(t)) if float(t).is_integer() else repr(t)
+
+
+class _WriteWatcher(threading.Thread):
+    """Polls for new result times and hands completed ones to a callback."""
+
+    def __init__(self, case_dir: str, callback, interval: float = 2.0):
+        super().__init__(daemon=True)
+        self.case_dir, self.callback, self.interval = case_dir, callback, interval
+        self.done = set(_time_dirs(case_dir))  # results from earlier runs were already processed
+        self.stop_evt = threading.Event()
+        self.errors: list[str] = []
+        self.lock = threading.Lock()
+
+    def _process(self, times):
+        for t in times:
+            with self.lock:
+                if t in self.done:
+                    continue
+                self.done.add(t)
+            try:
+                self.callback(_fmt_time(t))
+            except Exception as exc:  # post-processing must never kill the solver run
+                self.errors.append(f"post-processing of time {_fmt_time(t)} failed: {exc}")
+
+    def run(self):
+        while not self.stop_evt.wait(self.interval):
+            ts = _time_dirs(self.case_dir)
+            self._process([t for t in ts[:-1] if t not in self.done])  # the newest may still be writing
+
+    def finish(self, success: bool):
+        self.stop_evt.set()
+        self.join(timeout=60)
+        if success:
+            self._process([t for t in _time_dirs(self.case_dir) if t not in self.done])
+
+
+_RES = re.compile(r"Solving for (\w+), Initial residual = ([0-9.eE+-]+)")
+_TIME = re.compile(r"^Time = ([0-9.eE+-]+)")
+_CD = re.compile(r"Cd\s*[:=]\s*([-0-9.eE+]+)")
+_CL = re.compile(r"Cl\s*[:=]\s*([-0-9.eE+]+)")
+
+
+def run_case(case_dir: str, env: OpenFOAMEnv, nprocs: int = 4, iterations: int | None = None, progress=None,
+             cancel=None, log_cb=None, stages: list[str] | None = None, reconstruct: bool = False,
+             on_write=None) -> dict:
+    """Run the meshing + solving pipeline. Returns stage timings and monitors.
+
+    Results stay decomposed unless ``reconstruct``; ``post.py`` reads processor
+    directories directly (ParaView opens decomposed cases too).
+
+    ``on_write(time)`` is called for each solver result time once it is
+    complete on disk (when the next write appears, and for the last write when
+    the solver ends). The job layer uses it to keep the full force history
+    while purgeWrite bounds disk use.
+    """
+    if env.fork() == "foundation":
+        raise RuntimeError(f"OpenFOAM {env.version()} is the Foundation (openfoam.org) fork, which Veltr does not drive yet. "
+                           "Install the ESI release (openfoam.com, e.g. openfoam2406-default) or Ubuntu's 'openfoam' package.")
+    par = nprocs > 1
+    mpirun = f"mpirun --oversubscribe -np {nprocs} " if par else ""
+    pflag = " -parallel" if par else ""
+    all_stages = [
+        ("blockMesh", "blockMesh", 0.02),
+        ("features", "surfaceFeatureExtract", 0.03),
+        ("decompose", "decomposePar -force" if par else "true", 0.04),
+        ("snappy", f"{mpirun}snappyHexMesh -overwrite{pflag}", 0.25),
+        ("checkMesh", f"{mpirun}checkMesh -latestTime{pflag}", 0.27),
+        ("fields", ('for d in processor*; do rm -rf "$d/0"; cp -r 0.orig "$d/0"; done' if par else "rm -rf 0 && cp -r 0.orig 0"), 0.28),
+        ("topoSet", f"{mpirun}topoSet{pflag}" if os.path.exists(os.path.join(case_dir, "system", "topoSetDict")) else "true", 0.29),
+        # flux initialisation only: '-writep' gives an Euler pressure field that stalls SIMPLE's first iterations
+        ("potentialFoam", f"{mpirun}potentialFoam -writephi{pflag}", 0.30),
+        ("simpleFoam", f"{mpirun}simpleFoam{pflag}", 0.98 if reconstruct else 1.0),
+    ]
+    if reconstruct and par:
+        all_stages.append(("reconstruct", "reconstructParMesh -constant && reconstructPar -latestTime", 1.0))
+    if stages:
+        all_stages = [s for s in all_stages if s[0] in stages]
+    monitors = {"iteration": [], "residuals": {}, "Cd": [], "Cl": []}
+    timings = {}
+    prev = 0.0
+    notes = []
+    queue = list(all_stages)
+    while queue:
+        name, cmd, frac = queue.pop(0)
+        if cancel and cancel():
+            return {"status": "cancelled", "timings": timings, "monitors": monitors, "notes": notes}
+        t0 = time.time()
+        log_path = os.path.join(case_dir, f"log.{name}")
+        p = subprocess.Popen(env.command(cmd, case_dir), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        watcher = None
+        if on_write and name == "simpleFoam":
+            watcher = _WriteWatcher(case_dir, on_write)
+            watcher.start()
+        killer = None
+        if cancel:
+            def watch():
+                while p.poll() is None:
+                    if cancel():
+                        p.terminate()
+                        return
+                    time.sleep(0.5)
+            killer = threading.Thread(target=watch, daemon=True)
+            killer.start()
+        with open(log_path, "w") as log:
+            it = 0
+            for line in p.stdout:
+                log.write(line)
+                if log_cb:
+                    log_cb(name, line.rstrip())
+                if name == "simpleFoam":
+                    m = _TIME.match(line)
+                    if m:
+                        it = float(m.group(1))
+                        monitors["iteration"].append(it)
+                        if progress and iterations:
+                            progress(prev + (frac - prev) * min(it / iterations, 1.0), f"simpleFoam iteration {int(it)}/{iterations}",
+                                     {"Cd": monitors["Cd"][-1:], "Cl": monitors["Cl"][-1:]})
+                    m = _RES.search(line)
+                    if m:
+                        monitors["residuals"].setdefault(m.group(1), []).append(float(m.group(2)))
+                    m = _CD.search(line)
+                    if m and "Cd" in line and "Cd(f)" not in line:
+                        monitors["Cd"].append(float(m.group(1)))
+                    m = _CL.search(line)
+                    if m and "Cl(f)" not in line and "Cl(r)" not in line:
+                        monitors["Cl"].append(float(m.group(1)))
+        p.wait()
+        if watcher:
+            watcher.finish(p.returncode == 0)
+            notes.extend(watcher.errors)
+        timings[name] = time.time() - t0
+        if p.returncode != 0:
+            text = open(log_path).read()
+            fo = os.path.join(case_dir, "system", "veltrFunctions")
+            if name == "simpleFoam" and 'IOstream "sha1"' in text and os.path.exists(fo):
+                # this build cannot digest function-object dictionaries: disable them and rerun
+                os.replace(fo, fo + ".disabled")
+                os.replace(log_path, log_path + ".functionObjects")
+                notes.append("This OpenFOAM build cannot run function objects; Veltr disabled them and computed "
+                             "forces from the result fields (no per-iteration force history).")
+                queue.insert(0, (name, cmd, frac))
+                continue
+            raise RuntimeError(f"OpenFOAM stage '{name}' failed (exit {p.returncode}). See {log_path}\n{text[-4000:]}")
+        prev = frac
+        if progress:
+            progress(frac, f"{name} done in {timings[name]:.0f}s")
+    return {"status": "completed", "timings": timings, "monitors": monitors, "notes": notes,
+            "function_objects": os.path.exists(os.path.join(case_dir, "system", "veltrFunctions"))}
