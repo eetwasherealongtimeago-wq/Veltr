@@ -1,0 +1,562 @@
+"""Linear solid mechanics on tet10/tet4 meshes.
+
+Analyses
+  * linear static (mechanical + thermal loads, gravity / acceleration)
+  * modal (natural frequencies, mode shapes, effective modal mass)
+  * linear buckling (eigenvalue, from a reference static stress state)
+
+Assumptions (reported with every result): small displacements and strains,
+linear elastic (isotropic or orthotropic) materials, no contact, perfectly
+bonded regions sharing nodes. For plasticity, contact or large deformation,
+export the same model to CalculiX (see ``calculix.py``).
+"""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+
+import numpy as np
+import scipy.sparse as sp
+import scipy.sparse.linalg as spla
+
+from .. import materials as matlib
+from ..meshing.tet import SolidMesh
+from .element import (B_matrices, assemble, chunks, dof_indices, grad_N, jacobians, mass_rule, stiffness_rule,
+                      tet_shape, tri_quadrature, tri_shape, NODE_NATURAL)
+
+ASSUMPTIONS = [
+    "Linear elastic material response (no plasticity, no damage).",
+    "Small displacements and rotations (geometrically linear).",
+    "No contact: touching parts only interact where they share nodes.",
+    "Straight-sided second-order tetrahedra; curved surfaces are faceted at the surface mesh size.",
+]
+
+
+# -------------------------------------------------------------- selections
+def select_faces(mesh: SolidMesh, sel: dict) -> np.ndarray:
+    """Boundary-face indices for a selection dict.
+
+    kinds: patch (ids), region (ids), plane (point, normal, tol), box (min,max),
+    sphere (center, radius), cylinder (point, axis, radius, tol), all.
+    Geometric selections test face centroids.
+    """
+    k = sel.get("kind", "patch")
+    F = mesh.boundary_faces
+    if k == "all":
+        return np.arange(len(F))
+    if k == "patch":
+        return np.flatnonzero(np.isin(mesh.boundary_face_region, sel["ids"]))
+    if k == "region":
+        return np.flatnonzero(np.isin(mesh.element_region[mesh.boundary_face_element], sel["ids"]))
+    c = mesh.nodes[F[:, :3]].mean(axis=1)
+    if k == "plane":
+        n = np.asarray(sel["normal"], float)
+        n /= np.linalg.norm(n)
+        d = (c - np.asarray(sel["point"], float)) @ n
+        tol = sel.get("tol", 1e-6 * _diag(mesh))
+        return np.flatnonzero(np.abs(d) <= tol)
+    if k == "box":
+        lo, hi = np.asarray(sel["min"], float), np.asarray(sel["max"], float)
+        return np.flatnonzero(np.all((c >= lo) & (c <= hi), axis=1))
+    if k == "sphere":
+        return np.flatnonzero(np.linalg.norm(c - np.asarray(sel["center"], float), axis=1) <= sel["radius"])
+    if k == "cylinder":
+        p = np.asarray(sel["point"], float)
+        a = np.asarray(sel["axis"], float)
+        a /= np.linalg.norm(a)
+        r = c - p
+        rad = np.linalg.norm(r - np.outer(r @ a, a), axis=1)
+        return np.flatnonzero(np.abs(rad - sel["radius"]) <= sel.get("tol", 0.02 * sel["radius"]))
+    raise ValueError(f"unknown selection kind {k}")
+
+
+def select_nodes(mesh: SolidMesh, sel: dict) -> np.ndarray:
+    if sel.get("kind") == "nodes":
+        return np.asarray(sel["ids"], np.int64)
+    if sel.get("kind") == "node_box":
+        lo, hi = np.asarray(sel["min"], float), np.asarray(sel["max"], float)
+        return np.flatnonzero(np.all((mesh.nodes >= lo) & (mesh.nodes <= hi), axis=1))
+    f = select_faces(mesh, sel)
+    return np.unique(mesh.boundary_faces[f].ravel())
+
+
+def _diag(mesh):
+    return float(np.linalg.norm(mesh.nodes.max(0) - mesh.nodes.min(0)))
+
+
+# ------------------------------------------------------------------ results
+@dataclass
+class StaticResult:
+    displacement: np.ndarray
+    stress: np.ndarray  # nodal (N,6)
+    von_mises: np.ndarray
+    principal: np.ndarray  # (N,3) descending
+    safety_factor: np.ndarray
+    reactions: dict
+    summary: dict
+    stress_q: np.ndarray | None = None  # (E,Q,6) at stiffness quadrature points (for buckling)
+    assumptions: list = field(default_factory=lambda: list(ASSUMPTIONS))
+
+    def fields(self) -> dict:
+        return {"displacement_magnitude": np.linalg.norm(self.displacement, axis=1), "von_mises": self.von_mises,
+                "max_principal": self.principal[:, 0], "min_principal": self.principal[:, 2],
+                "safety_factor": self.safety_factor, "ux": self.displacement[:, 0], "uy": self.displacement[:, 1],
+                "uz": self.displacement[:, 2]}
+
+
+@dataclass
+class ModalResult:
+    frequencies: np.ndarray
+    shapes: np.ndarray  # (n_modes, N, 3) mass-normalised
+    participation: list
+    summary: dict
+    assumptions: list = field(default_factory=lambda: list(ASSUMPTIONS))
+
+
+@dataclass
+class BucklingResult:
+    load_factors: np.ndarray
+    shapes: np.ndarray
+    summary: dict
+    assumptions: list = field(default_factory=lambda: list(ASSUMPTIONS) + [
+        "Linear (eigenvalue) buckling: imperfections and pre-buckling nonlinearity are ignored; real collapse "
+        "loads are typically lower. Apply a knock-down factor for shells and slender members."])
+
+
+# -------------------------------------------------------------------- model
+class SolidModel:
+    def __init__(self, mesh: SolidMesh, region_materials: list[dict], orientations: list | None = None):
+        self.mesh = mesh
+        self.mats = region_materials
+        nreg = int(mesh.element_region.max()) + 1
+        if len(region_materials) < nreg:
+            raise ValueError(f"mesh has {nreg} regions but {len(region_materials)} materials were given")
+        ors = orientations or [None] * len(region_materials)
+        self.D = np.array([matlib.D_matrix(m, o) for m, o in zip(region_materials, ors)])
+        self.alpha_v = np.array([matlib.thermal_strain_vector(m, o) for m, o in zip(region_materials, ors)])
+        self.rho = np.array([m["density"] for m in region_materials])
+        self.order = mesh.order
+        self.nn = mesh.n_nodes
+        self.ndof = 3 * self.nn
+        self.J, self.invJ, self.detJ = jacobians(mesh.nodes, mesh.elements)
+        if (self.detJ <= 0).any():
+            raise ValueError(f"{int((self.detJ <= 0).sum())} inverted elements in mesh")
+        self.idx = dof_indices(mesh.elements, 3)
+        self.qp, self.qw = stiffness_rule(self.order)
+        _, self.dNq = tet_shape(self.qp, self.order)
+        self._K = None
+        self._M = None
+
+    # --------------------------------------------------------------- matrices
+    def element_B(self, sl: slice) -> np.ndarray:
+        G = grad_N(self.dNq, self.invJ[sl])
+        return B_matrices(G)
+
+    def stiffness(self) -> sp.csr_matrix:
+        if self._K is not None:
+            return self._K
+        K = None
+        reg = self.mesh.element_region
+        for sl in chunks(self.mesh.n_elements, 8000):
+            B = self.element_B(sl)
+            D = self.D[reg[sl]]
+            w = self.qw[None, :] * self.detJ[sl, None]
+            Ke = np.einsum("eq,eqai,eab,eqbj->eij", w, B, D, B, optimize=True)
+            part = assemble(self.idx[sl], Ke, self.ndof)
+            K = part if K is None else K + part
+        self._K = K
+        return K
+
+    def mass(self) -> sp.csr_matrix:
+        if self._M is not None:
+            return self._M
+        p, w = mass_rule(self.order)
+        N, _ = tet_shape(p, self.order)
+        Mref = np.einsum("q,qa,qb->ab", w, N, N)  # scalar reference mass (unit det)
+        n = N.shape[1]
+        rho = self.rho[self.mesh.element_region]
+        Me_s = (rho * self.detJ)[:, None, None] * Mref[None]
+        # expand to 3 dof per node
+        Me = np.zeros((len(Me_s), 3 * n, 3 * n))
+        for d in range(3):
+            Me[:, d::3, d::3] = Me_s
+        self._M = assemble(self.idx, Me, self.ndof)
+        return self._M
+
+    def total_mass(self) -> float:
+        p, w = mass_rule(self.order)
+        rho = self.rho[self.mesh.element_region]
+        return float((rho * self.detJ).sum() * w.sum())
+
+    def geometric_stiffness(self, stress_q: np.ndarray) -> sp.csr_matrix:
+        """Initial-stress stiffness from quadrature-point stresses (E,Q,6)."""
+        Kg = None
+        n = self.mesh.elements.shape[1]
+        for sl in chunks(self.mesh.n_elements, 8000):
+            G = grad_N(self.dNq, self.invJ[sl])  # (e,q,n,3)
+            s = stress_q[sl]
+            S = np.zeros(s.shape[:2] + (3, 3))
+            S[..., 0, 0], S[..., 1, 1], S[..., 2, 2] = s[..., 0], s[..., 1], s[..., 2]
+            S[..., 0, 1] = S[..., 1, 0] = s[..., 3]
+            S[..., 1, 2] = S[..., 2, 1] = s[..., 4]
+            S[..., 0, 2] = S[..., 2, 0] = s[..., 5]
+            w = self.qw[None, :] * self.detJ[sl, None]
+            H = np.einsum("eq,eqai,eqij,eqbj->eab", w, G, S, G, optimize=True)
+            Ke = np.zeros((H.shape[0], 3 * n, 3 * n))
+            for d in range(3):
+                Ke[:, d::3, d::3] = H
+            part = assemble(self.idx[sl], Ke, self.ndof)
+            Kg = part if Kg is None else Kg + part
+        return Kg
+
+    # ------------------------------------------------------------------ loads
+    def face_integrals(self, faces: np.ndarray):
+        """For boundary faces (F,6|3): nodal weights int(N dA) (F,n), unit normals, areas."""
+        X = self.mesh.nodes[faces[:, :3]]
+        cr = np.cross(X[:, 1] - X[:, 0], X[:, 2] - X[:, 0])
+        area = 0.5 * np.linalg.norm(cr, axis=1)
+        nrm = cr / np.maximum(2 * area, 1e-300)[:, None]
+        p, w = tri_quadrature(3)
+        N = tri_shape(p, self.order)
+        wN = (w[:, None] * N).sum(0) * 2  # integral over unit triangle times 2 -> fraction of area
+        return area[:, None] * wN[None, :], nrm, area
+
+    def load_vector(self, loads: list[dict], temperature: np.ndarray | None = None, t_ref: float = 293.15) -> np.ndarray:
+        f = np.zeros(self.ndof)
+        m = self.mesh
+        for ld in loads:
+            t = ld["type"]
+            if t in ("force", "pressure", "traction", "moment", "remote_force"):
+                fi = select_faces(m, ld["selection"])
+                if len(fi) == 0:
+                    raise ValueError(f"load '{ld.get('name', t)}' selects no faces")
+                faces = m.boundary_faces[fi]
+                W, nrm, area = self.face_integrals(faces)
+                if t == "pressure":
+                    # positive pressure pushes into the surface
+                    vec = -ld["value"] * nrm  # (F,3)
+                    for d in range(3):
+                        np.add.at(f, faces * 3 + d, W * vec[:, d:d + 1])
+                elif t in ("force", "traction"):
+                    F = np.asarray(ld["value"], float)
+                    tr = F / area.sum() if t == "force" else F
+                    for d in range(3):
+                        np.add.at(f, faces * 3 + d, W * tr[d])
+                else:
+                    # moment / remote force: rigid-like distribution over the face set
+                    nodes_w = np.zeros(m.n_nodes)
+                    np.add.at(nodes_w, faces.ravel(), W.ravel())
+                    ids = np.flatnonzero(nodes_w > 0)
+                    wts = nodes_w[ids]
+                    c = (m.nodes[ids] * wts[:, None]).sum(0) / wts.sum()
+                    Mvec = np.zeros(3)
+                    if t == "moment":
+                        Mvec = np.asarray(ld["value"], float)
+                    else:
+                        F = np.asarray(ld["value"], float)
+                        pt = np.asarray(ld["point"], float)
+                        Mvec = np.cross(pt - c, F)
+                        fn = wts[:, None] * F[None, :] / wts.sum()
+                        for d in range(3):
+                            np.add.at(f, ids * 3 + d, fn[:, d])
+                    if np.linalg.norm(Mvec) > 0:
+                        r = m.nodes[ids] - c
+                        Iw = (wts[:, None, None] * ((r * r).sum(1)[:, None, None] * np.eye(3) - r[:, :, None] * r[:, None, :])).sum(0)
+                        alpha = np.linalg.pinv(Iw) @ Mvec
+                        fn = wts[:, None] * np.cross(alpha[None, :], r)
+                        for d in range(3):
+                            np.add.at(f, ids * 3 + d, fn[:, d])
+            elif t == "nodal_force":
+                ids = select_nodes(m, ld["selection"])
+                F = np.asarray(ld["value"], float) / len(ids)
+                for d in range(3):
+                    np.add.at(f, ids * 3 + d, F[d])
+            elif t == "acceleration":
+                # body force = -rho * a for an accelerating frame; "gravity" uses g vector directly
+                a = np.asarray(ld["value"], float)
+                p, w = mass_rule(self.order)
+                N, _ = tet_shape(p, self.order)
+                intN = (w[:, None] * N).sum(0)  # (n,)
+                rho = self.rho[m.element_region]
+                fe = (rho * self.detJ)[:, None] * intN[None, :]
+                for d in range(3):
+                    np.add.at(f, m.elements * 3 + d, fe * a[d])
+            elif t == "temperature":
+                pass  # handled through the temperature argument
+            else:
+                raise ValueError(f"unknown load type {t}")
+        if temperature is not None:
+            f += self.thermal_load(temperature, t_ref)
+        return f
+
+    def _dT_q(self, temperature, t_ref, sl):
+        N, _ = tet_shape(self.qp, self.order)
+        Te = temperature[self.mesh.elements[sl]]
+        return Te @ N.T - t_ref  # (e,q)
+
+    def thermal_load(self, temperature: np.ndarray, t_ref: float) -> np.ndarray:
+        f = np.zeros(self.ndof)
+        reg = self.mesh.element_region
+        for sl in chunks(self.mesh.n_elements, 8000):
+            B = self.element_B(sl)
+            dT = self._dT_q(temperature, t_ref, sl)
+            eps = self.alpha_v[reg[sl]][:, None, :] * dT[:, :, None]  # (e,q,6)
+            sig = np.einsum("eab,eqb->eqa", self.D[reg[sl]], eps)
+            w = self.qw[None, :] * self.detJ[sl, None]
+            fe = np.einsum("eq,eqai,eqa->ei", w, B, sig)
+            np.add.at(f, self.idx[sl], fe)
+        return f
+
+    # -------------------------------------------------------- constraints
+    def constrained_dofs(self, supports: list[dict]) -> tuple[np.ndarray, np.ndarray]:
+        fixed = {}
+        for s in supports:
+            ids = select_nodes(self.mesh, s["selection"])
+            if len(ids) == 0:
+                raise ValueError(f"support '{s.get('name', '')}' selects no nodes")
+            dofs = s.get("dofs", [1, 1, 1])
+            val = s.get("value", [0, 0, 0])
+            for d in range(3):
+                if dofs[d]:
+                    for i in ids:
+                        fixed[3 * i + d] = val[d]
+        keys = np.array(sorted(fixed), np.int64)
+        vals = np.array([fixed[k] for k in keys], float)
+        return keys, vals
+
+    # ---------------------------------------------------------------- solves
+    def solve_static(self, supports: list[dict], loads: list[dict], temperature: np.ndarray | None = None,
+                     t_ref: float = 293.15, solver: str = "auto", progress=None) -> StaticResult:
+        t0 = time.time()
+        if progress:
+            progress(0.05, "Assembling stiffness")
+        K = self.stiffness()
+        f = self.load_vector(loads, temperature, t_ref)
+        cd, cv = self.constrained_dofs(supports)
+        if len(cd) < 6:
+            raise ValueError("Model is under-constrained: add supports that remove all rigid-body motion.")
+        free = np.setdiff1d(np.arange(self.ndof), cd)
+        u = np.zeros(self.ndof)
+        u[cd] = cv
+        rhs = f[free] - K[free][:, cd] @ cv
+        Kff = K[free][:, free]
+        if progress:
+            progress(0.25, f"Solving {len(free):,} equations")
+        uf, info = linear_solve(Kff, rhs, method=solver, coords=self.mesh.nodes, free=free)
+        u[free] = uf
+        if progress:
+            progress(0.8, "Recovering stresses")
+        react = K @ u - f
+        R = react.reshape(-1, 3)
+        res_nodes = np.unique(cd // 3)
+        stress_q = self.stress_at_quadrature(u, temperature, t_ref)
+        nodal = self.nodal_stress(u, temperature, t_ref)
+        vm = von_mises(nodal)
+        pr = principal(nodal)
+        sf = self.safety_factor(vm, pr)
+        disp = u.reshape(-1, 3)
+        dmag = np.linalg.norm(disp, axis=1)
+        imax = int(np.argmax(dmag))
+        ivm = int(np.argmax(vm))
+        energy = 0.5 * float(u @ (K @ u))
+        summary = {
+            "max_displacement": float(dmag[imax]), "max_displacement_at": self.mesh.nodes[imax].tolist(),
+            "max_von_mises": float(vm[ivm]), "max_von_mises_at": self.mesh.nodes[ivm].tolist(),
+            "min_safety_factor": float(np.nanmin(sf)) if np.isfinite(sf).any() else None,
+            "min_safety_factor_at": self.mesh.nodes[int(np.nanargmin(np.where(np.isfinite(sf), sf, np.inf)))].tolist()
+            if np.isfinite(sf).any() else None,
+            "reaction_force": R[res_nodes].sum(0).tolist(),
+            "applied_force": f.reshape(-1, 3).sum(0).tolist(),
+            "strain_energy": energy,
+            "mass": self.total_mass(),
+            "dofs": int(self.ndof), "free_dofs": int(len(free)), "elements": int(self.mesh.n_elements),
+            "solver": info, "solve_time_s": time.time() - t0,
+        }
+        if progress:
+            progress(1.0, "Done")
+        return StaticResult(disp, nodal, vm, pr, sf, {"nodes": res_nodes, "forces": R[res_nodes]}, summary, stress_q)
+
+    def stress_at_quadrature(self, u, temperature=None, t_ref=293.15) -> np.ndarray:
+        reg = self.mesh.element_region
+        out = np.zeros((self.mesh.n_elements, len(self.qw), 6))
+        for sl in chunks(self.mesh.n_elements, 8000):
+            B = self.element_B(sl)
+            ue = u[self.idx[sl]]
+            eps = np.einsum("eqai,ei->eqa", B, ue)
+            if temperature is not None:
+                eps = eps - self.alpha_v[reg[sl]][:, None, :] * self._dT_q(temperature, t_ref, sl)[:, :, None]
+            out[sl] = np.einsum("eab,eqb->eqa", self.D[reg[sl]], eps)
+        return out
+
+    def nodal_stress(self, u, temperature=None, t_ref=293.15) -> np.ndarray:
+        """Volume-weighted average of element stresses evaluated at element nodes."""
+        n = self.mesh.elements.shape[1]
+        _, dNn = tet_shape(NODE_NATURAL[:n], self.order)
+        Nn, _ = tet_shape(NODE_NATURAL[:n], self.order)
+        acc = np.zeros((self.nn, 6))
+        wsum = np.zeros(self.nn)
+        reg = self.mesh.element_region
+        for sl in chunks(self.mesh.n_elements, 8000):
+            G = grad_N(dNn, self.invJ[sl])
+            B = B_matrices(G)  # (e,n,6,3n)
+            ue = u[self.idx[sl]]
+            eps = np.einsum("eqai,ei->eqa", B, ue)
+            if temperature is not None:
+                Te = temperature[self.mesh.elements[sl]]
+                dT = Te @ Nn.T - t_ref
+                eps = eps - self.alpha_v[reg[sl]][:, None, :] * dT[:, :, None]
+            sig = np.einsum("eab,eqb->eqa", self.D[reg[sl]], eps)
+            w = np.abs(self.detJ[sl])[:, None] * np.ones((1, n))
+            el = self.mesh.elements[sl]
+            for d in range(6):
+                np.add.at(acc[:, d], el, sig[:, :, d] * w)
+            np.add.at(wsum, el, w)
+        return acc / np.maximum(wsum, 1e-300)[:, None]
+
+    def safety_factor(self, vm, pr) -> np.ndarray:
+        """Nodal safety factor: yield/von Mises for ductile, UTS/max principal for brittle regions."""
+        sf = np.full(self.nn, np.inf)
+        for r, m in enumerate(self.mats):
+            ids = np.unique(self.mesh.elements[self.mesh.element_region == r].ravel())
+            if m.get("yield") and not m.get("brittle"):
+                sf[ids] = np.minimum(sf[ids], m["yield"] / np.maximum(vm[ids], 1e-9))
+            elif m.get("uts"):
+                sf[ids] = np.minimum(sf[ids], m["uts"] / np.maximum(pr[ids, 0], 1e-9))
+        return sf
+
+    def solve_modal(self, supports: list[dict], n_modes: int = 10, progress=None) -> ModalResult:
+        t0 = time.time()
+        if progress:
+            progress(0.05, "Assembling stiffness and mass")
+        K = self.stiffness()
+        M = self.mass()
+        cd, _ = self.constrained_dofs(supports) if supports else (np.array([], np.int64), None)
+        free = np.setdiff1d(np.arange(self.ndof), cd)
+        Kff, Mff = K[free][:, free], M[free][:, free]
+        if progress:
+            progress(0.3, "Solving eigenproblem")
+        k = min(n_modes + (6 if len(cd) == 0 else 0), len(free) - 2)
+        lam, vec = spla.eigsh(Kff.tocsc(), k=k, M=Mff.tocsc(), sigma=-1.0, which="LM")
+        order = np.argsort(lam)
+        lam, vec = lam[order], vec[:, order]
+        rigid = lam < 1e-3 * max(lam.max(), 1.0) * 1e-4 if len(cd) == 0 else np.zeros_like(lam, bool)
+        if len(cd) == 0:
+            rigid = np.abs(lam) < 1.0  # < ~0.16 Hz treated as rigid body motion
+        lam, vec = lam[~rigid][:n_modes], vec[:, ~rigid][:, :n_modes]
+        freqs = np.sqrt(np.maximum(lam, 0)) / (2 * np.pi)
+        shapes = np.zeros((len(freqs), self.ndof))
+        shapes[:, free] = vec.T
+        # effective modal mass (translations)
+        part = []
+        total = self.total_mass()
+        for i in range(len(freqs)):
+            phi = shapes[i]
+            Mphi = M @ phi
+            gm = float(phi @ Mphi)
+            row = {"mode": i + 1, "frequency": float(freqs[i])}
+            for d, ax in enumerate("xyz"):
+                r = np.zeros(self.ndof)
+                r[d::3] = 1.0
+                L = float(r @ Mphi)
+                row[f"meff_{ax}"] = L * L / gm / total if total > 0 else 0.0
+            part.append(row)
+        summary = {"frequencies": freqs.tolist(), "mass": total, "solve_time_s": time.time() - t0,
+                   "free_dofs": int(len(free)), "constrained": bool(len(cd))}
+        if progress:
+            progress(1.0, "Done")
+        return ModalResult(freqs, shapes.reshape(len(freqs), -1, 3), part, summary)
+
+    def solve_buckling(self, supports: list[dict], loads: list[dict], n_modes: int = 4, progress=None) -> BucklingResult:
+        t0 = time.time()
+        st = self.solve_static(supports, loads, progress=None)
+        if progress:
+            progress(0.4, "Assembling geometric stiffness")
+        Kg = self.geometric_stiffness(st.stress_q)
+        K = self.stiffness()
+        cd, _ = self.constrained_dofs(supports)
+        free = np.setdiff1d(np.arange(self.ndof), cd)
+        Kff = K[free][:, free].tocsc()
+        Gff = (-Kg[free][:, free]).tocsc()
+        if progress:
+            progress(0.6, "Solving buckling eigenproblem")
+        # (-Kg) phi = mu K phi ; load factor = 1/mu for the largest positive mu
+        k = min(n_modes * 2 + 2, len(free) - 2)
+        lu = spla.splu(Kff)
+        Kinv = spla.LinearOperator(Kff.shape, matvec=lu.solve, dtype=float)
+        mu, vec = spla.eigsh(Gff, k=k, M=Kff, Minv=Kinv, which="LA")
+        pos = mu > 1e-12
+        mu, vec = mu[pos], vec[:, pos]
+        order = np.argsort(-mu)[:n_modes]
+        lf = 1.0 / mu[order]
+        vec = vec[:, order]
+        shapes = np.zeros((len(lf), self.ndof))
+        shapes[:, free] = vec.T
+        for i in range(len(lf)):
+            shapes[i] /= np.abs(shapes[i]).max() or 1.0
+        summary = {"load_factors": lf.tolist(), "critical_load_factor": float(lf[0]) if len(lf) else None,
+                   "solve_time_s": time.time() - t0}
+        if progress:
+            progress(1.0, "Done")
+        return BucklingResult(lf, shapes.reshape(len(lf), -1, 3), summary)
+
+
+# ------------------------------------------------------------------ helpers
+def von_mises(s: np.ndarray) -> np.ndarray:
+    sx, sy, sz, txy, tyz, tzx = s.T
+    return np.sqrt(0.5 * ((sx - sy) ** 2 + (sy - sz) ** 2 + (sz - sx) ** 2) + 3 * (txy ** 2 + tyz ** 2 + tzx ** 2))
+
+
+def principal(s: np.ndarray) -> np.ndarray:
+    T = np.zeros((len(s), 3, 3))
+    T[:, 0, 0], T[:, 1, 1], T[:, 2, 2] = s[:, 0], s[:, 1], s[:, 2]
+    T[:, 0, 1] = T[:, 1, 0] = s[:, 3]
+    T[:, 1, 2] = T[:, 2, 1] = s[:, 4]
+    T[:, 0, 2] = T[:, 2, 0] = s[:, 5]
+    return np.linalg.eigvalsh(T)[:, ::-1]
+
+
+def rigid_body_modes(coords: np.ndarray) -> np.ndarray:
+    n = len(coords)
+    c = coords - coords.mean(0)
+    B = np.zeros((3 * n, 6))
+    for d in range(3):
+        B[d::3, d] = 1
+    x, y, z = c.T
+    B[0::3, 3], B[1::3, 3] = -y, x
+    B[1::3, 4], B[2::3, 4] = -z, y
+    B[0::3, 5], B[2::3, 5] = z, -x
+    return B
+
+
+def linear_solve(A, b, method: str = "auto", coords=None, free=None, tol: float = 1e-9):
+    """Solve SPD system. auto: direct below ~150k dofs, AMG-CG above (if pyamg installed)."""
+    n = A.shape[0]
+    if method == "auto":
+        method = "direct" if n < 150_000 else "amg"
+    if method == "amg":
+        try:
+            import pyamg
+
+            Bm = None
+            if coords is not None and free is not None:
+                Bfull = rigid_body_modes(coords)
+                Bm = Bfull[free]
+            ml = pyamg.smoothed_aggregation_solver(A.tocsr(), B=Bm, max_coarse=500)
+            res = []
+            x = ml.solve(b, tol=tol, accel="cg", maxiter=400, residuals=res)
+            return x, {"method": "pyamg SA-AMG + CG", "iterations": len(res), "residual": float(res[-1] / max(res[0], 1e-300))}
+        except ImportError:
+            method = "cg"
+    if method == "cg":
+        d = A.diagonal()
+        Mi = spla.LinearOperator(A.shape, matvec=lambda v: v / d)
+        x, info = spla.cg(A, b, M=Mi, rtol=tol, maxiter=20000)
+        return x, {"method": "Jacobi-PCG", "info": int(info)}
+    try:
+        import pypardiso  # type: ignore
+
+        return pypardiso.spsolve(A.tocsr(), b), {"method": "PARDISO (MKL)"}
+    except ImportError:
+        pass
+    x = spla.spsolve(A.tocsc(), b)
+    return x, {"method": "SuperLU direct"}
