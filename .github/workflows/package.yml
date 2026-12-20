@@ -125,7 +125,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "veltr-cli --uninstall exited with $LASTEXITCODE" }
           $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Veltr'
           for ($i = 0; $i -lt 240 -and ((Test-Path $dir) -or (Test-Path $env:VELTR_HOME) -or (Test-Path $key)); $i++) { Start-Sleep -Milliseconds 500 }
-          if ($out -match 'Log: (.+)$') { $log = $Matches[1].Trim(); if (Test-Path $log) { Write-Host '--- helper log'; Get-Content $log } }
+          if ($out -match 'Log: (.+)$') {
+            $log = $Matches[1].Trim()
+            if (Test-Path $log) { Write-Host '--- helper log'; Get-Content $log }
+            if (Test-Path "$log.out") { Write-Host '--- helper output'; Get-Content "$log.out" }
+          }
+          if ((Test-Path $dir) -or (Test-Path $env:VELTR_HOME)) {
+            Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'powershell|veltr|uninstall|Au_' } | Format-Table ProcessId, Name, CommandLine -AutoSize | Out-String -Width 400 | Write-Host
+          }
           if (Test-Path $dir) { Get-ChildItem -Recurse $dir | Select-Object -First 20 FullName | Out-String | Write-Host; throw "$dir is still there" }
           if (Test-Path $env:VELTR_HOME) { throw "$env:VELTR_HOME is still there" }
           if (Test-Path $key) { throw "the uninstall registry key is still there" }

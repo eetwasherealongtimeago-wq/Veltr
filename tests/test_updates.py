@@ -58,6 +58,8 @@ def release_server(monkeypatch, tmp_path):
     monkeypatch.setattr(U, "API", base)
     name = "Veltr-9.9.9-win-x64-setup.exe"
     monkeypatch.setattr(U, "asset_name", lambda v: f"Veltr-{v}-win-x64-setup.exe")
+    # On a Mac the download is unpacked and signed straight away; that step has its own test below.
+    monkeypatch.setattr(U, "prepare_mac_bundle", lambda zip_path, dest: os.path.join(dest, "Veltr.app"))
     payload = os.urandom(300_000)
     _Release.files = {name: payload, "SHA256SUMS.txt": f"{hashlib.sha256(payload).hexdigest()}  {name}\n".encode()}
     _Release.release = {"tag_name": "v9.9.9", "body": "- notes", "published_at": "2026-12-01T00:00:00Z", "html_url": base,
@@ -73,7 +75,7 @@ def test_check_and_verified_download(release_server):
     assert st["available"] and st["latest"]["version"] == "9.9.9" and st["latest"]["asset"]["name"] == name
     m.download(background=False)
     ready = m.state["ready"]
-    assert m.state["phase"] == "ready" and ready["version"] == "9.9.9"
+    assert m.state["phase"] == "ready" and ready["version"] == "9.9.9", m.state["error"]
     assert open(ready["file"], "rb").read() == payload and ready["sha256"] == hashlib.sha256(payload).hexdigest()
 
 
@@ -112,6 +114,27 @@ def test_restored_notice_after_failed_update(monkeypatch, tmp_path):
     m = U.UpdateManager()
     assert m.notice["kind"] == "restored" and "put back" in m.notice["text"]
     assert not (d / "failed.txt").exists()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="uses macOS's ditto and codesign")
+def test_prepare_mac_bundle(tmp_path):
+    """A downloaded zip is unpacked with ditto and the app signed ad hoc, as install.sh does."""
+    import plistlib
+    app = tmp_path / "src" / "Veltr.app"
+    (app / "Contents" / "MacOS").mkdir(parents=True)
+    shutil.copy("/usr/bin/true", app / "Contents" / "MacOS" / "Veltr")
+    (app / "Contents" / "Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleExecutable": "Veltr", "CFBundleIdentifier": "app.veltr.test", "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": "9.9.9"}))
+    z = tmp_path / "Veltr-9.9.9-mac.zip"
+    subprocess.run(["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(app), str(z)], check=True)
+    out = U.prepare_mac_bundle(str(z), str(tmp_path / "incoming"))
+    assert out == str(tmp_path / "incoming" / "Veltr.app")
+    subprocess.run(["codesign", "--verify", "--deep", "--strict", out], check=True)
+    assert U.installed_version(out) == "9.9.9"
+    with pytest.raises(RuntimeError):
+        (tmp_path / "bad.zip").write_bytes(os.urandom(1000))
+        U.prepare_mac_bundle(str(tmp_path / "bad.zip"), str(tmp_path / "incoming2"))
 
 
 # ----------------------------------------------------------------- macOS helper, with fake bundles
@@ -308,3 +331,46 @@ def test_windows_helper_uninstall(tmp_path, purge):
     assert "uninstalled" in r.stdout
     assert not inst.exists() and not prev.exists() and projects.exists()
     assert data.exists() != purge
+
+
+# ----------------------------------------------------------------- the real hand-over: detached helper, as the app starts it
+@pytest.mark.skipif(sys.platform not in ("win32", "darwin"), reason="the installed app's helpers run on Windows and macOS")
+@pytest.mark.parametrize("purge", [False, True])
+def test_uninstall_hand_over_runs_detached(monkeypatch, tmp_path, purge):
+    """UpdateManager.uninstall starts the helper detached, exactly as the installed app does, and the helper
+    removes the app and the kept previous version (and with purge, the data folder) once Veltr has quit."""
+    import time
+    home = tmp_path / "home"
+    monkeypatch.setenv("VELTR_HOME", str(home))
+    if sys.platform == "win32":
+        app = tmp_path / "Programs" / "Veltr"
+        prev = tmp_path / "Programs" / "Veltr.previous"
+        (app / "_internal").mkdir(parents=True)
+        (app / "Veltr.exe").write_bytes(b"MZ")
+        kind = "windows"
+    else:
+        app = tmp_path / "Applications" / "Veltr.app"
+        prev = home / "previous" / "Veltr.app"
+        (app / "Contents" / "MacOS").mkdir(parents=True)
+        kind = "mac"
+    (prev / "x").mkdir(parents=True)
+    monkeypatch.setattr(U, "installation", lambda: {"frozen": True, "kind": kind, "app_path": str(app), "can_install": True,
+                                                    "reason": None, "previous_path": str(prev)})
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    monkeypatch.setattr(U.os, "getpid", lambda: dead.pid)  # the helper waits for "Veltr" (this pid) to quit
+    m = U.UpdateManager()
+    res = m.uninstall(purge=purge)
+    monkeypatch.undo()
+    for _ in range(240):
+        if not app.exists() and not prev.exists() and home.exists() != purge:
+            break
+        time.sleep(0.5)
+    time.sleep(0.5)
+    log = open(res["log"], encoding="utf-8-sig").read() if os.path.exists(res["log"]) else "(no log)"
+    extra = res["log"] + ".out"
+    log += ("\n--- process output\n" + open(extra, encoding="utf-8", errors="replace").read()) if os.path.exists(extra) else ""
+    assert not app.exists(), log
+    assert not prev.exists(), log
+    assert home.exists() != purge, log
+    assert "uninstalled" in log, log

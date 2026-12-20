@@ -216,15 +216,24 @@ def expected_sha256(sums_text: str, name: str) -> str | None:
 # --------------------------------------------------------------------------- helper scripts
 WIN_HELPER = r"""param([string]$Mode, [int]$AppPid, [string]$InstallDir, [string]$Previous, [string]$Installer,
       [string]$Marker, [string]$Failed, [int]$Timeout, [string]$OldVersion, [string]$NewVersion, [string]$DataDir, [int]$Purge,
-      [string]$RegKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Veltr')
+      [string]$Log, [string]$RegKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Veltr')
 # Veltr update helper (written by Veltr, run after it quits). Modes: install, swap, uninstall.
 $ErrorActionPreference = 'Continue'
 $exe = Join-Path $InstallDir 'Veltr.exe'
 $key = $RegKey
 $inside = $InstallDir.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
-# Messages go straight to stdout: a bare string inside a function would become part of its return value.
-function Say($m) { [Console]::Out.WriteLine($m) }
-Say "$(Get-Date -Format s) mode=$Mode installDir=$InstallDir previous=$Previous"
+# Messages go to stdout and the log file. (A bare string inside a function would become part of its return value.)
+function Say($m) {
+  [Console]::Out.WriteLine($m)
+  if ($Log) { Add-Content -LiteralPath $Log -Value $m -Encoding UTF8 -ErrorAction SilentlyContinue }
+}
+trap { Say "error: $_ (line $($_.InvocationInfo.ScriptLineNumber))"; continue }
+Say "$(Get-Date -Format s) mode=$Mode installDir=$InstallDir previous=$Previous pid=$PID"
+# The uninstall entry is only changed if it belongs to this install folder, as the uninstaller does.
+function Own-Key {
+  try { $loc = (Get-ItemProperty -LiteralPath $key -ErrorAction Stop).InstallLocation } catch { return $false }
+  return [bool]($loc -and ($loc.TrimEnd('\') -ieq $InstallDir.TrimEnd('\')))
+}
 
 function Wait-Quit {
   if ($AppPid) { Wait-Process -Id $AppPid -Timeout 120 -ErrorAction SilentlyContinue }
@@ -241,7 +250,7 @@ function Move-Retry($from, $to) {
   }
   Say "could not move $from to $to"; return $false
 }
-function Set-Version($v) { if ($v) { Set-ItemProperty -Path $key -Name DisplayVersion -Value $v -ErrorAction SilentlyContinue } }
+function Set-Version($v) { if ($v -and (Own-Key)) { Set-ItemProperty -LiteralPath $key -Name DisplayVersion -Value $v -ErrorAction SilentlyContinue } }
 function Wait-Healthy {
   Start-Process -FilePath $exe
   for ($t = 0; $t -lt $Timeout; $t++) { if (Test-Path -LiteralPath $Marker) { return $true }; Start-Sleep -Seconds 1 }
@@ -256,9 +265,13 @@ Remove-Item -LiteralPath $Marker, $Failed -ErrorAction SilentlyContinue
 
 if ($Mode -eq 'uninstall') {
   $un = Join-Path $InstallDir 'Uninstall Veltr.exe'
-  if (Test-Path -LiteralPath $un) { Start-Process -FilePath $un -ArgumentList '/S', "_?=$InstallDir" -Wait | Out-Null }
+  $ownKey = Own-Key
+  if (Test-Path -LiteralPath $un) {
+    $u = Start-Process -FilePath $un -ArgumentList '/S', "_?=$InstallDir" -Wait -PassThru
+    Say "uninstaller exit code $($u.ExitCode)"
+  }
   Remove-Item -LiteralPath $InstallDir, $Previous -Recurse -Force -ErrorAction SilentlyContinue
-  Remove-Item -LiteralPath $key -Recurse -Force -ErrorAction SilentlyContinue
+  if ($ownKey) { Remove-Item -LiteralPath $key -Recurse -Force -ErrorAction SilentlyContinue }
   if ($Purge -and $DataDir) { Remove-Item -LiteralPath $DataDir -Recurse -Force -ErrorAction SilentlyContinue }
   Say 'uninstalled'; exit 0
 }
@@ -354,16 +367,23 @@ open "$bundle"; exit 1
 
 
 def _spawn_detached(argv: list[str], log_path: str, cwd: str) -> None:
-    log = open(log_path, "a", encoding="utf-8")
-    kw: dict = {"stdout": log, "stderr": subprocess.STDOUT, "stdin": subprocess.DEVNULL, "cwd": cwd, "close_fds": True}
+    """Start the helper so it outlives Veltr. Its own messages go to log_path (the Windows helper writes the
+    file itself); anything else the process prints goes to log_path + ".out" on Windows."""
     if sys.platform == "win32":
-        flags = 0x00000008 | 0x00000200 | 0x08000000  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        out = open(log_path + ".out", "a", encoding="utf-8")
+        kw: dict = {"stdout": out, "stderr": subprocess.STDOUT, "stdin": subprocess.DEVNULL, "cwd": cwd, "close_fds": True}
+        # A hidden console of its own (CREATE_NO_WINDOW), not none: without a console PowerShell makes one
+        # and its output no longer reaches the redirected handles. New process group: Ctrl+C in Veltr's
+        # console doesn't reach it. Breakaway: it isn't ended with Veltr's job object, where that's allowed.
+        flags = 0x08000000 | 0x00000200  # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
         try:
             subprocess.Popen(argv, creationflags=flags | 0x01000000, **kw)  # + CREATE_BREAKAWAY_FROM_JOB
         except OSError:
             subprocess.Popen(argv, creationflags=flags, **kw)
     else:
-        subprocess.Popen(argv, start_new_session=True, **kw)
+        log = open(log_path, "a", encoding="utf-8")
+        subprocess.Popen(argv, start_new_session=True, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                         cwd=cwd, close_fds=True)
 
 
 # --------------------------------------------------------------------------- manager
@@ -582,7 +602,7 @@ class UpdateManager:
                     "-File", script, "-Mode", mode, "-AppPid", str(os.getpid()), "-InstallDir", inst["app_path"],
                     "-Previous", inst["previous_path"], "-Installer", installer or "", "-Marker", self.marker,
                     "-Failed", self.failed, "-Timeout", str(HEALTH_TIMEOUT_S), "-OldVersion", __version__,
-                    "-NewVersion", new_version, "-DataDir", paths.data_dir(), "-Purge", "1" if purge else "0"]
+                    "-NewVersion", new_version, "-DataDir", paths.data_dir(), "-Purge", "1" if purge else "0", "-Log", log]
         elif sys.platform == "darwin":
             script = os.path.join(work, "veltr-update-helper.sh")
             with open(script, "w", encoding="utf-8") as f:

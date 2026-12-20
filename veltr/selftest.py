@@ -158,20 +158,22 @@ def _server():
 
 
 def _window():
-    """The toolkit behind the desktop window. Missing pieces make Veltr open in the browser instead."""
-    import webview  # noqa: F401
+    """The parts of the desktop window that ship inside the app: pywebview and, per platform, the bridge to
+    the system's web view. A frozen app missing any of these was packaged wrongly."""
+    import webview
     out = {"pywebview": getattr(webview, "__version__", "?")}
     if sys.platform == "win32":
-        import clr_loader  # noqa: F401 - pythonnet's loader: the WinForms host of WebView2
-        v = webview2_version()
-        if not v:
-            raise RuntimeError("Microsoft Edge WebView2 Runtime not found: Veltr will open in your web browser. "
-                               "Install it from microsoft.com/edge/webview2 for the app window.")
-        out["webview2"] = v
+        import clr_loader  # noqa: F401 - pythonnet's loader for .NET
+        import pythonnet  # noqa: F401
+        lib = os.path.join(os.path.dirname(webview.__file__), "lib")
+        missing = [n for n in ("Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.WinForms.dll", "WebBrowserInterop.x64.dll")
+                   if not os.path.exists(os.path.join(lib, n))]
+        if missing:
+            raise RuntimeError(f"pywebview's WebView2 libraries are missing: {', '.join(missing)}")
+        out["webview2 bridge"] = "ok"
     elif sys.platform == "darwin":
-        import AppKit  # noqa: F401
-        import WebKit  # noqa: F401
-        out["webkit"] = "ok"
+        import webview.platforms.cocoa  # noqa: F401 - AppKit and WebKit through PyObjC, as the window loads them
+        out["toolkit"] = "cocoa"
     else:
         try:
             import gi  # noqa: F401
@@ -180,6 +182,17 @@ def _window():
             import qtpy  # noqa: F401
             out["qt"] = "ok"
     return out
+
+
+def _windows_runtime():
+    """What the window needs from Windows itself: .NET Framework with WinForms, and the Edge WebView2 Runtime.
+    Without them Veltr still works, in the web browser."""
+    v = webview2_version()
+    if not v:
+        raise RuntimeError("Microsoft Edge WebView2 Runtime not found: Veltr will open in your web browser. "
+                           "Install it from microsoft.com/edge/webview2 for the app window.")
+    import webview.platforms.winforms  # noqa: F401 - loads .NET, WinForms and the WebView2 control, as the window does
+    return {"webview2": v, "toolkit": "winforms"}
 
 
 def webview2_version() -> str | None:
@@ -221,7 +234,9 @@ def main() -> int:
     rep.run("gmsh (CAD import and meshing)", _gmsh, required=frozen)
     rep.run("web UI files", _web_ui)
     rep.run("local server and WebSocket", _server)
-    rep.run("desktop window toolkit", _window, required=frozen and sys.platform == "darwin")
+    rep.run("desktop window toolkit", _window, required=frozen and sys.platform in ("win32", "darwin"))
+    if sys.platform == "win32":
+        rep.run("app window on this PC (.NET, WebView2)", _windows_runtime, required=False)
     rep.run("external solvers", _solvers, required=False)
     out = {
         "ok": not rep.failures, "version": __version__, "frozen": frozen, "platform": platform.platform(),
