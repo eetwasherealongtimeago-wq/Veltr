@@ -70,7 +70,9 @@ DEFAULT_SETTINGS = {
         "cache_max_gb": 20,
     },
     "openfoam": {"mode": "auto", "bashrc": None, "nprocs": 0},
-    "ui": {"theme": "dark", "level": "beginner", "units": "SI", "visual_quality": "high", "layout": None},
+    "calculix": {"path": None},  # None: look for ccx on PATH (and in WSL on Windows)
+    "updates": {"channel": "stable", "auto_check": True, "last_check": None},
+    "ui": {"theme": "dark", "level": "beginner", "units": "SI", "visual_quality": "medium", "layout": None},
 }
 
 

@@ -30,7 +30,7 @@ interface AnUi {
   tab: "results" | "insights" | "details";
   set: (p: Partial<AnUi>) => void;
 }
-const useAn = create<AnUi>((set) => ({
+export const useAn = create<AnUi>((set) => ({
   field: null, deform: 1, trueScale: false, mode: 1, animate: true, streamlines: false, particles: true, slice: null,
   frame: 0, playing: false, level: "beginner", tab: "results",
   set: (p) => set(p),

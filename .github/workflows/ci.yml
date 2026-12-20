@@ -1,0 +1,59 @@
+name: ci
+on:
+  push:
+    branches: ['**']
+    tags-ignore: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: tests, web UI and self-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: astral-sh/setup-uv@v7
+      - name: System libraries for gmsh
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libglu1-mesa libxcursor1 libxft2 libxinerama1 libxrender1
+      - name: Python 3.12 and Veltr's packages
+        run: |
+          uv venv --python 3.12 .venv
+          uv pip install --python .venv/bin/python ".[all,dev]" certifi
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+
+      # PowerShell 7 is on the runner, so the Windows update helper's tests run here too.
+      - name: Tests
+        run: python -m pytest -q -m "not slow and not external"
+
+      - name: Web UI typecheck and build
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+      - name: The committed web UI build is current
+        run: |
+          if [ -n "$(git status --porcelain -- veltr/web/dist)" ]; then
+            git status --short -- veltr/web/dist
+            echo "::error::veltr/web/dist differs from a fresh build of frontend/. Run 'npm run build' in frontend/ and commit veltr/web/dist."
+            exit 1
+          fi
+
+      - name: Self-test from source
+        run: python -m veltr --self-test
+
+  package:
+    needs: test
+    uses: ./.github/workflows/package.yml

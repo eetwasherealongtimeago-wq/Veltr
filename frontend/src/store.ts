@@ -24,6 +24,28 @@ interface Selection {
 
 interface Toast { id: number; text: string; kind: "info" | "error" }
 
+export interface UpdateStatus {
+  phase: "idle" | "checking" | "downloading" | "verifying" | "preparing" | "ready" | "installing" | "error";
+  progress: number | null;
+  message: string | null;
+  error: string | null;
+  available: boolean;
+  current: string;
+  channel: "stable" | "beta";
+  auto_check: boolean;
+  last_check: number | null;
+  repo: string;
+  platform_supported: boolean;
+  latest: {
+    version: string; name: string; notes: string; published_at: string | null; url: string; prerelease: boolean;
+    asset: { name: string; url: string; size: number | null } | null; asset_expected: string | null;
+  } | null;
+  ready: { version: string } | null;
+  install: { frozen: boolean; kind: string; app_path: string | null; can_install: boolean; reason: string | null };
+  previous: { version: string } | null;
+  notice: { kind: "updated" | "restored"; text: string } | null;
+}
+
 interface State {
   conn: "connecting" | "online" | "offline";
   project: ProjectState | null;
@@ -35,6 +57,11 @@ interface State {
   quality: Quality;
   toasts: Toast[];
   loadError: string | null;
+  settingsOpen: string | null;
+  updates: UpdateStatus | null;
+  openSettings: (section?: string) => void;
+  closeSettings: () => void;
+  setUpdates: (u: UpdateStatus | null) => void;
   setWorkspace: (w: Workspace) => void;
   select: (s: Partial<Selection>) => void;
   setLayout: (l: Partial<Layout>) => void;
@@ -69,7 +96,12 @@ export const useStore = create<State>((set, get) => ({
   quality: (localStorage.getItem("veltr.quality") as Quality) || "medium",
   toasts: [],
   loadError: null,
-  setWorkspace: (w) => set({ workspace: w }),
+  settingsOpen: null,
+  updates: null,
+  openSettings: (section = "general") => set({ settingsOpen: section }),
+  closeSettings: () => set({ settingsOpen: null }),
+  setUpdates: (u) => set({ updates: u }),
+  setWorkspace: (w) => set({ workspace: w, settingsOpen: null }),
   select: (s) => set({ sel: { ...get().sel, ...s } }),
   setLayout: (l) => {
     const layout = { ...get().layout, ...l };
@@ -79,6 +111,7 @@ export const useStore = create<State>((set, get) => ({
   setQuality: (q) => {
     localStorage.setItem("veltr.quality", q);
     set({ quality: q });
+    api.patch("/settings", { ui: { visual_quality: q } }).catch(() => {});
   },
   toast: (text, kind = "info") => {
     const id = ++toastId;

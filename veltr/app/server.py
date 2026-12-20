@@ -14,17 +14,15 @@ import os
 import queue
 import shutil
 import tempfile
-from typing import Any
 
 import numpy as np
-from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi import Body, FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .. import __version__
 from ..analytics import compare
 from . import paths, results, sims, system
-from .jobs import JobManager
 from .paths import jsonable
 from .project import KINDS
 from .state import AppState
@@ -114,6 +112,95 @@ def create_app(state: AppState | None = None, require_token: bool = True) -> Fas
     def clear_cache():
         st.cache.clear()
         return J(st.cache.usage())
+
+    # ---------------------------------------------------------------- app: folders, updates, uninstall
+    def _folders() -> dict:
+        from .updates import installation
+        inst = installation()
+        return {"data": paths.data_dir(), "cache": paths.cache_dir(), "logs": paths.logs_dir(),
+                "projects": st.settings.get("projects_dir") or paths.default_projects_dir(),
+                "app": inst.get("app_path"), "settings_file": paths.settings_path()}
+
+    @app.get("/api/app/folders")
+    def app_folders():
+        return J(_folders())
+
+    @app.post("/api/app/reveal")
+    def app_reveal(body: dict = Body(...)):
+        """Open one of Veltr's own folders in the file manager (only these, never an arbitrary path)."""
+        import subprocess
+        import sys as _sys
+        target = _folders().get(body.get("folder", ""))
+        if not target or not os.path.exists(target):
+            raise HTTPException(404, "unknown folder")
+        if _sys.platform == "win32":
+            os.startfile(target)  # noqa: S606 - a folder Veltr owns
+        elif _sys.platform == "darwin":
+            subprocess.Popen(["open", target])
+        else:
+            subprocess.Popen(["xdg-open", target])
+        return J({"ok": True})
+
+    @app.post("/api/app/ready")
+    def app_ready():
+        """The UI has loaded: a waiting update helper may now consider this version healthy."""
+        return J({"notice": st.updates.mark_ready()})
+
+    @app.post("/api/app/quit")
+    def app_quit():
+        import threading as _th
+        _th.Timer(0.3, st.request_quit).start()
+        return J({"ok": True})
+
+    @app.post("/api/app/uninstall")
+    def app_uninstall(body: dict = Body(default={})):
+        try:
+            return J(st.updates.uninstall(purge=bool(body.get("purge"))))
+        except RuntimeError as e:
+            raise HTTPException(409, str(e))
+
+    @app.get("/api/updates")
+    def updates_status(auto: bool = False):
+        if auto:
+            st.updates.auto_check()
+        return J(st.updates.status())
+
+    @app.post("/api/updates/check")
+    def updates_check(body: dict = Body(default={})):
+        if body.get("channel") in ("stable", "beta"):
+            st.update_settings({"updates": {"channel": body["channel"]}})
+        return J(st.updates.check(body.get("channel")))
+
+    @app.post("/api/updates/download")
+    def updates_download():
+        try:
+            return J(st.updates.download())
+        except RuntimeError as e:
+            raise HTTPException(409, str(e))
+
+    @app.post("/api/updates/cancel")
+    def updates_cancel():
+        st.updates.cancel()
+        return J(st.updates.status())
+
+    @app.post("/api/updates/install")
+    def updates_install():
+        try:
+            return J(st.updates.install())
+        except RuntimeError as e:
+            raise HTTPException(409, str(e))
+
+    @app.post("/api/updates/switch-back")
+    def updates_switch_back():
+        try:
+            return J(st.updates.switch_back())
+        except RuntimeError as e:
+            raise HTTPException(409, str(e))
+
+    @app.post("/api/updates/dismiss")
+    def updates_dismiss():
+        st.updates.notice = None
+        return J(st.updates.status())
 
     @app.get("/api/sim-types")
     def sim_types():

@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- Veltr app icon: the logo mark (a streamline lifting over a ground line) on graphite.
+       The body sits on the macOS icon grid (824 px with a 100 px margin); packaging/make_icons.py
+       renders it, and a full-bleed variant for Windows, to PNG, ICO and ICNS. -->
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="#242a30"/>
+  <rect x="101.5" y="101.5" width="821" height="821" rx="183.5" fill="none" stroke="#3a424b" stroke-width="3"/>
+  <g transform="translate(152 132) scale(40)" fill="none" stroke-linecap="round">
+    <path d="M1.5 13.5h15" stroke="#9ba4ae" stroke-width="1.05"/>
+    <path d="M1.5 10.5c3 0 4-5 8-5s5 2.5 7 2.5" stroke="#c9b48f" stroke-width="1.45"/>
+  </g>
+</svg>

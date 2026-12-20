@@ -121,6 +121,12 @@ _solver_cache: dict = {}
 _solver_lock = threading.Lock()
 
 
+def forget_solvers() -> None:
+    """Detect solvers again on the next request (after their settings change)."""
+    with _solver_lock:
+        _solver_cache.clear()
+
+
 def solvers(refresh: bool = False) -> dict:
     """External solver and optional library availability (OpenFOAM detection can take seconds, so it is cached)."""
     with _solver_lock:

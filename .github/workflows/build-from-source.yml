@@ -1,0 +1,63 @@
+# Runs the build-from-source one-liners exactly as the README gives them (piped from
+# raw.githubusercontent.com, for this commit) on clean macOS and Windows runners with no Python or
+# Node.js set up, then checks that the installed app passes its self-test and the build folder is gone.
+name: build from source
+on:
+  push:
+    paths:
+      - scripts/build-install.*
+      - install.sh
+      - install.ps1
+      - pyproject.toml
+      - packaging/**
+      - .github/workflows/build-from-source.yml
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-from-source-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Build and install with the one-liner
+        env:
+          VELTR_REPO: ${{ github.repository }}
+          VELTR_REF: ${{ github.sha }}
+          VELTR_INSTALL_DIR: ${{ runner.temp }}/Applications
+          VELTR_NO_OPEN: '1'
+        run: curl -fsSL "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/scripts/build-install.sh" | sh
+      - name: Check the installed app
+        run: |
+          app="$RUNNER_TEMP/Applications/Veltr.app"
+          codesign --verify --deep --strict "$app"
+          VELTR_SELF_TEST_OUT="$PWD/selftest.json" "$app/Contents/MacOS/veltr-cli" --self-test || { cat selftest.json; exit 1; }
+          cat selftest.json
+          test ! -e "$HOME/Library/Caches/Veltr/build/src" || { echo "::error::the build folder was not cleaned up"; exit 1; }
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Build and install with the one-liner
+        shell: powershell
+        env:
+          VELTR_REPO: ${{ github.repository }}
+          VELTR_REF: ${{ github.sha }}
+          VELTR_NO_OPEN: '1'
+        run: irm "https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/scripts/build-install.ps1" | iex
+      - name: Check the installed app
+        shell: powershell
+        run: |
+          $exe = Join-Path $env:LOCALAPPDATA 'Programs\Veltr\Veltr.exe'
+          if (-not (Test-Path $exe)) { throw "$exe is missing" }
+          $env:VELTR_SELF_TEST_OUT = Join-Path $env:RUNNER_TEMP 'selftest.json'
+          $p = Start-Process -FilePath $exe -ArgumentList '--self-test' -Wait -PassThru
+          Get-Content $env:VELTR_SELF_TEST_OUT
+          if ($p.ExitCode -ne 0) { throw "self-test failed ($($p.ExitCode))" }
+          if (Test-Path (Join-Path $env:LOCALAPPDATA 'Veltr\build\src')) { throw 'the build folder was not cleaned up' }

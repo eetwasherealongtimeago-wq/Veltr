@@ -1,0 +1,143 @@
+# Builds the installable Veltr packages for each platform, installs them with the real install
+# scripts, runs the installed app's self-test, and removes them again with the app's own
+# uninstaller. Called by ci.yml and release.yml.
+name: package
+on:
+  workflow_call:
+    inputs:
+      retention-days:
+        type: number
+        default: 7
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, target: mac-arm64, platform: aarch64-apple-darwin }
+          - { os: macos-15-intel, target: mac-x64, platform: x86_64-apple-darwin }
+          - { os: windows-latest, target: win-x64, platform: x86_64-pc-windows-msvc }
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      # uv's own Python builds, and wheels for macOS 12 (the oldest version Veltr.app supports);
+      # packaging/build.py checks every native file in the app against that minimum.
+      UV_PYTHON_PREFERENCE: only-managed
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: astral-sh/setup-uv@v7
+      - name: Python 3.12 and Veltr's packages
+        shell: bash
+        run: |
+          uv venv --python 3.12 .venv
+          if [ "$RUNNER_OS" = Windows ]; then py=.venv/Scripts/python.exe; else py=.venv/bin/python; fi
+          uv pip install --python "$py" --python-platform '${{ matrix.platform }}' ".[all,dev]" pyinstaller certifi
+          echo "PY=$PWD/$py" >> "$GITHUB_ENV"
+
+      - name: Update helper tests on this OS (install, switch back, restore, uninstall)
+        shell: bash
+        run: '"$PY" -m pytest -q tests/test_updates.py'
+
+      - name: NSIS (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $found = Get-Command makensis -ErrorAction SilentlyContinue
+          if (-not $found) { $found = Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe" }
+          if (-not $found) { choco install nsis --no-progress -y }
+
+      - name: Build, self-test and package
+        shell: bash
+        run: '"$PY" packaging/build.py --require-frontend --self-test'
+
+      - name: Install with install.sh, self-test (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          zip=$(ls dist/Veltr-*-mac-*.zip)
+          echo "Installing $zip"
+          VELTR_ZIP="$zip" VELTR_ZIP_SHA256="$(shasum -a 256 "$zip" | awk '{print $1}')" \
+            VELTR_INSTALL_DIR="$RUNNER_TEMP/Applications" VELTR_NO_OPEN=1 sh install.sh
+          app="$RUNNER_TEMP/Applications/Veltr.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          VELTR_SELF_TEST_OUT="$PWD/selftest.json" "$app/Contents/MacOS/veltr-cli" --self-test || { cat selftest.json; exit 1; }
+          cat selftest.json
+
+      - name: Uninstall with veltr-cli --uninstall --purge (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          app="$RUNNER_TEMP/Applications/Veltr.app"
+          export VELTR_HOME="$RUNNER_TEMP/veltr-data"
+          mkdir -p "$VELTR_HOME" && echo '{}' > "$VELTR_HOME/settings.json"
+          out=$("$app/Contents/MacOS/veltr-cli" --uninstall --purge)
+          echo "$out"
+          for _ in $(seq 1 150); do [ -e "$app" ] || [ -e "$VELTR_HOME" ] || break; sleep 0.2; done
+          log="${out##*Log: }"
+          [ ! -f "$log" ] || { echo "--- helper log"; cat "$log"; }
+          [ ! -e "$app" ] || { echo "::error::$app is still there"; exit 1; }
+          [ ! -e "$VELTR_HOME" ] || { echo "::error::$VELTR_HOME is still there"; exit 1; }
+          echo "Removed the app and its data"
+
+      - name: Install with install.ps1, self-test (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $setup = (Get-ChildItem dist\Veltr-*-win-x64-setup.exe).FullName
+          Write-Host "Installing $setup"
+          $env:VELTR_INSTALLER = $setup
+          $env:VELTR_INSTALLER_SHA256 = (Get-FileHash $setup -Algorithm SHA256).Hash
+          $env:VELTR_NO_OPEN = '1'
+          .\install.ps1
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\Veltr'
+          if (-not (Test-Path (Join-Path $dir 'Veltr.exe'))) { throw 'Veltr.exe was not installed' }
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Veltr'
+          $reg = Get-ItemProperty $key
+          Write-Host "Registered: $($reg.DisplayName) $($reg.DisplayVersion) in $($reg.InstallLocation)"
+          if ($reg.InstallLocation -ne $dir) { throw "InstallLocation is $($reg.InstallLocation)" }
+          $env:VELTR_SELF_TEST_OUT = Join-Path $env:RUNNER_TEMP 'selftest.json'
+          # The windowed Veltr.exe, as install.ps1 and the updater run it
+          $p = Start-Process -FilePath (Join-Path $dir 'Veltr.exe') -ArgumentList '--self-test' -Wait -PassThru
+          Get-Content $env:VELTR_SELF_TEST_OUT
+          if ($p.ExitCode -ne 0) { throw "self-test failed ($($p.ExitCode))" }
+
+      - name: Uninstall with veltr-cli --uninstall --purge (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\Veltr'
+          $env:VELTR_HOME = Join-Path $env:RUNNER_TEMP 'veltr-data'
+          New-Item -ItemType Directory -Force $env:VELTR_HOME | Out-Null
+          Set-Content (Join-Path $env:VELTR_HOME 'settings.json') '{}'
+          $out = (& (Join-Path $dir 'veltr-cli.exe') --uninstall --purge | Out-String).Trim()
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) { throw "veltr-cli --uninstall exited with $LASTEXITCODE" }
+          $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Veltr'
+          for ($i = 0; $i -lt 240 -and ((Test-Path $dir) -or (Test-Path $env:VELTR_HOME) -or (Test-Path $key)); $i++) { Start-Sleep -Milliseconds 500 }
+          if ($out -match 'Log: (.+)$') { $log = $Matches[1].Trim(); if (Test-Path $log) { Write-Host '--- helper log'; Get-Content $log } }
+          if (Test-Path $dir) { Get-ChildItem -Recurse $dir | Select-Object -First 20 FullName | Out-String | Write-Host; throw "$dir is still there" }
+          if (Test-Path $env:VELTR_HOME) { throw "$env:VELTR_HOME is still there" }
+          if (Test-Path $key) { throw "the uninstall registry key is still there" }
+          $lnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'Veltr.lnk'
+          if (Test-Path $lnk) { throw "the Start menu shortcut is still there" }
+          Write-Host 'Removed the app, its registry entry, shortcuts and data'
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: veltr-${{ matrix.target }}
+          path: |
+            dist/Veltr-*.zip
+            dist/Veltr-*-setup.exe
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention-days }}

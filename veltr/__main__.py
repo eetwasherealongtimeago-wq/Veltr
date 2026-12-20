@@ -6,6 +6,8 @@
     veltr report PROJECT RUN   write an HTML report for a run
     veltr examples             list example projects;  veltr example ID [--folder DIR] creates one
     veltr info                 hardware, solvers and settings
+    veltr --self-test          start-up check used by the installers (JSON report, exit code 0 = healthy)
+    veltr --uninstall [--purge] remove the installed app; --purge also deletes settings, caches and logs
 
 The server only listens on 127.0.0.1 and every API call needs the per-launch
 session token, so other programs and web pages cannot drive it.
@@ -16,16 +18,108 @@ import argparse
 import json
 import os
 import socket
+import subprocess
 import sys
 import threading
 import time
 import webbrowser
 
 
+APP_PORT = 47615  # the window's preferred port: a stable origin keeps the UI's layout and preferences between launches
+
+
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def _port_free(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+
+def frozen_setup() -> None:
+    """Settings for the packaged app (PyInstaller), applied before numba or the app modules load."""
+    if not getattr(sys, "frozen", False):
+        return
+    sys.dont_write_bytecode = True  # never write into the installed (and on macOS, signed) app
+    from .app import paths
+    os.environ.setdefault("NUMBA_CACHE_DIR", os.path.join(paths.cache_dir(), "numba"))
+    if sys.stdout is None or sys.stderr is None:  # the windowed Windows app has no console
+        log = open(os.path.join(paths.logs_dir(), "veltr.log"), "a", encoding="utf-8", buffering=1)
+        sys.stdout = sys.stdout or log
+        sys.stderr = sys.stderr or log
+
+
+def _instance_marker():
+    """Windows: a named mutex while the app runs, so the installer and uninstaller can tell it's open."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        return ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\VeltrAppRunning")
+    except Exception:
+        return None
+
+
+def _app_running(inst: dict) -> bool:
+    """Whether the installed app's window process is running (not counting this process)."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            h = ctypes.windll.kernel32.OpenMutexW(0x00100000, False, "Local\\VeltrAppRunning")  # SYNCHRONIZE
+            if h:
+                ctypes.windll.kernel32.CloseHandle(h)
+                return True
+        except Exception:
+            pass
+        return False
+    exe = os.path.join(inst.get("app_path") or "", "Contents", "MacOS", "Veltr")
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,comm="], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    for line in out.splitlines():
+        pid, _, comm = line.strip().partition(" ")
+        if comm.strip() == exe and pid != str(os.getpid()):
+            return True
+    return False
+
+
+def cmd_uninstall(args) -> int:
+    """Remove the installed app, the kept previous version and (with --purge) settings, caches and logs."""
+    from .app.updates import UpdateManager, installation
+    inst = installation()
+    if not inst["frozen"]:
+        print("This copy of Veltr runs from source or pip. Remove it with: pip uninstall veltr", file=sys.stderr)
+        return 2
+    if inst["kind"] not in ("windows", "mac") or not inst.get("app_path"):
+        print(f"To remove this copy of Veltr, delete {inst.get('app_path') or 'its folder'}.", file=sys.stderr)
+        return 2
+    if _app_running(inst):
+        print("Veltr is open. Quit it, then run this again.", file=sys.stderr)
+        return 1
+    res = UpdateManager().uninstall(purge=args.purge)
+    print(f"Removing Veltr from {inst['app_path']}" + (" with its settings, caches and logs" if args.purge else "")
+          + f". Your projects are kept. Log: {res['log']}")
+    return 0
+
+
+def _webview_usable() -> tuple[object | None, str | None]:
+    try:
+        import webview  # pywebview: Edge WebView2 on Windows, WebKit on macOS
+    except ImportError:
+        return None, "pywebview is not installed"
+    if sys.platform == "win32":
+        from .selftest import webview2_version
+        if not webview2_version():
+            return None, "the Microsoft Edge WebView2 Runtime is not installed"
+    return webview, None
 
 
 def start_server(port: int = 0, state=None):
@@ -59,23 +153,36 @@ def _stop(server, st) -> None:
         pass
 
 
-def cmd_app(args) -> int:
-    server, url, st = start_server(args.port)
+def _wait_until_quit(st) -> None:
+    quit_ev = threading.Event()
+    st.quit_handlers.append(quit_ev.set)
     try:
-        import webview  # pywebview: Edge WebView2 on Windows
-    except ImportError:
-        webview = None
-    if webview is None or args.browser:
-        print(f"Veltr is running at {url}\nPress Ctrl+C to quit.")
-        webbrowser.open(url)
-        try:
-            while True:
-                time.sleep(1)
-        except KeyboardInterrupt:
+        while not quit_ev.wait(0.5):
             pass
-    else:
-        webview.create_window("Veltr", url, width=1600, height=960, min_size=(1100, 700), background_color="#1d2126")
-        webview.start(gui=None, debug=args.debug)
+    except KeyboardInterrupt:
+        pass
+
+
+def cmd_app(args) -> int:
+    from .app import paths
+    mutex = _instance_marker()  # noqa: F841 - held for the life of the process
+    port = args.port or (APP_PORT if _port_free(APP_PORT) else 0)
+    server, url, st = start_server(port)
+    webview, why = (None, "browser requested") if args.browser else _webview_usable()
+    opened = False
+    if webview is not None:
+        try:
+            win = webview.create_window("Veltr", url, width=1600, height=960, min_size=(1100, 700), background_color="#1d2126")
+            st.quit_handlers.append(win.destroy)
+            webview.start(gui=None, debug=args.debug, private_mode=False,
+                          storage_path=os.path.join(paths.data_dir(), "webview"))
+            opened = True
+        except Exception as e:  # noqa: BLE001 - fall back to the browser rather than not starting
+            why = f"the app window could not open ({e})"
+    if not opened:
+        print(f"Veltr is running at {url}\n(Opening your web browser: {why}.)\nPress Ctrl+C to quit.", flush=True)
+        webbrowser.open(url)
+        _wait_until_quit(st)
     _stop(server, st)
     return 0
 
@@ -85,11 +192,7 @@ def cmd_serve(args) -> int:
     print(f"Veltr server: {url}", flush=True)
     if args.open:
         webbrowser.open(url)
-    try:
-        while True:
-            time.sleep(1)
-    except KeyboardInterrupt:
-        pass
+    _wait_until_quit(st)
     _stop(server, st)
     return 0
 
@@ -197,6 +300,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--port", type=int, default=0, help="server port (default: a free port)")
     ap.add_argument("--browser", action="store_true", help="use the web browser instead of a native window")
     ap.add_argument("--debug", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--self-test", action="store_true", help="check this installation and print a JSON report")
+    ap.add_argument("--uninstall", action="store_true", help="remove the installed app (projects are kept)")
+    ap.add_argument("--purge", action="store_true", help="with --uninstall: also delete settings, caches and logs")
     sub = ap.add_subparsers(dest="cmd")
     s = sub.add_parser("serve", help="run the local server only")
     s.add_argument("--port", type=int, default=8765)
@@ -222,7 +328,13 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("id")
     s.add_argument("--folder")
     sub.add_parser("info", help="hardware, solvers and settings")
+    frozen_setup()
     args = ap.parse_args(argv)
+    if args.self_test:
+        from .selftest import main as self_test
+        return self_test()
+    if args.uninstall:
+        return cmd_uninstall(args)
     handlers = {None: cmd_app, "serve": cmd_serve, "run": cmd_run, "report": cmd_report, "examples": cmd_examples,
                 "example": cmd_example, "info": cmd_info}
     return handlers[args.cmd](args)

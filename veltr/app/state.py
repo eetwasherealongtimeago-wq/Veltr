@@ -5,12 +5,11 @@ import copy
 import os
 import secrets
 import threading
-import time
 from collections import OrderedDict
 
 import numpy as np
 
-from . import paths, sims
+from . import paths, sims, system
 from .cache import ResultCache
 from .jobs import Cancelled, JobManager
 from .project import Project, now_iso
@@ -35,6 +34,19 @@ class ProjectView(Project):
 
     def refresh_staleness(self):
         self._base.refresh_staleness()
+
+
+def apply_solver_settings(settings: dict) -> None:
+    """Settings, Solvers: a CalculiX executable chosen by the user goes to the solver lookup."""
+    ccx = (settings.get("calculix") or {}).get("path")
+    if ccx:
+        os.environ["VELTR_CCX"] = ccx
+    elif os.environ.get("VELTR_CCX_FROM_SETTINGS"):
+        os.environ.pop("VELTR_CCX", None)
+    os.environ["VELTR_CCX_FROM_SETTINGS"] = "1" if ccx else ""
+    bashrc = (settings.get("openfoam") or {}).get("bashrc")
+    if bashrc:
+        os.environ["VELTR_OPENFOAM_BASHRC"] = bashrc
 
 
 def set_path(obj: dict, path: str, value):
@@ -79,6 +91,9 @@ class AppState:
         self.lock = threading.RLock()
         self.grids: OrderedDict = OrderedDict()  # (project, run) -> FieldGrid (LRU, a few hundred MB each)
         self._stop = threading.Event()
+        self.quit_handlers: list = []  # set by the launcher: close the window / end the serve loop
+        self._updates = None
+        apply_solver_settings(self.settings)
         if autosave:
             threading.Thread(target=self._autosave_loop, name="veltr-autosave", daemon=True).start()
 
@@ -135,8 +150,26 @@ class AppState:
         if self.project:
             self.project.close()
 
+    @property
+    def updates(self):
+        if self._updates is None:
+            from .updates import UpdateManager
+            self._updates = UpdateManager(request_quit=self.request_quit)
+        return self._updates
+
+    def request_quit(self) -> None:
+        """Ask the launcher to quit (after an update or uninstall has been handed to its helper)."""
+        for h in list(self.quit_handlers):
+            try:
+                h()
+            except Exception:
+                pass
+
     def update_settings(self, patch: dict) -> dict:
         self.settings = paths.update_settings(patch)
+        if "calculix" in patch or "openfoam" in patch:
+            apply_solver_settings(self.settings)
+            system.forget_solvers()
         c = self.settings["compute"]
         self.jobs.set_slots(c.get("heavy_jobs_in_parallel"), c.get("light_jobs_in_parallel"))
         self.cache.max_bytes = c.get("cache_max_gb", 20) * 1e9
