@@ -83,7 +83,7 @@ def _S(*a, **k) -> Setting:
 
 ENGINE_SETTINGS = [
     _S("cylinders", "Cylinders", 4, kind="int", min=1, max=16, help="Sets the firing frequency for engine sound."),
-    _S("displacement_l", "Displacement", 2.0, "L", min=0.05, max=10, help="Shown in the statistics; does not change the physics."),
+    _S("displacement_l", "Displacement", 2.0, "L", min=0.05, max=10, help="Sets the size of the exhaust pulses in the engine sound model."),
     _S("curve", "Torque curve from", "peaks", kind="choice", choices=("peaks", "table"),
        choice_labels=("Peak torque and peak power", "A torque table"),
        help="From peaks: torque is linear between idle, peak torque, peak power and the rev limit (an assumed shape). "
@@ -724,6 +724,11 @@ def build_vehicle(items: list[dict], rest: dict, opts: dict, base: dict) -> dict
     if eng:
         extra["cylinders"] = int(eng[0]["settings"]["cylinders"])
         extra["displacement_l"] = float(eng[0]["settings"]["displacement_l"])
+    drive = eng or by_kind.get("motor", [])
+    if drive and fr is not None:
+        c = frame_cg(drive[0])
+        if c is not None:
+            extra["engine_x"] = round(float(c[0]), 3)  # engine (or motor) behind the front axle, for the sound model
     bat = by_kind.get("battery", [])
     if bat:
         extra["battery_kwh"] = float(sum(float(b["settings"]["capacity_kwh"]) for b in bat))

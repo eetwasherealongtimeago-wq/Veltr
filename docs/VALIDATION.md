@@ -130,3 +130,12 @@ Example project `beam`: tip deflection 0.383 mm against 0.381 mm by hand calcula
 The road-scenario models are quasi-static (hills), steady-state (cornering) or linear quarter-car (ride). They check the
 implementation against closed-form physics; they are not correlated with vehicle tests. Road-surface grip factors are
 typical published ranges, not measurements: real grip depends on the tyre, temperature, water depth and speed.
+
+## Sound
+
+The physical vehicle sound model checks its pipe acoustics against closed-form results (pipe resonances within 1.5%,
+expansion-chamber transmission loss within 0.1 dB, quarter-wave notch within 0.4%), its firing intervals against the
+crank layouts, cylinder and manifold pressures against typical engine ranges, and the direction of every design effect
+(mufflers, resonators, crank type, throttle, gear cut, cabin, Doppler). Its sound levels are model estimates for
+comparing designs, not noise-test results. Method, full table and limitations: [SOUND_MODEL.md](SOUND_MODEL.md);
+checks: `frontend/scripts/check-synth.mjs` (`npm test`).

@@ -72,8 +72,9 @@ function TextSetting({ id, value, onCommit }: { id: string; value: string; onCom
     onKeyDown={(e) => e.key === "Enter" && (e.target as HTMLInputElement).blur()} />;
 }
 
-export function SettingsForm({ kind, values, onCommit, idPrefix }: {
-  kind: CompKind; values: Record<string, any>; onCommit: (patch: Record<string, any>) => void; idPrefix: string;
+export function SettingsForm({ kind, values, onCommit, idPrefix, marked }: {
+  kind: Pick<CompKind, "settings">; values: Record<string, any>; onCommit: (patch: Record<string, any>) => void; idPrefix: string;
+  marked?: Set<string>; // settings changed from their defaults: labelled so
 }) {
   return (
     <div className="props">
@@ -92,7 +93,9 @@ export function SettingsForm({ kind, values, onCommit, idPrefix }: {
         else input = <NumSetting id={id} s={s} value={v ?? null} onCommit={(x) => onCommit({ [s.key]: x })} />;
         return (
           <FragmentRow key={s.key}>
-            <label htmlFor={id} title={s.label}>{s.label}</label>
+            <label htmlFor={id} title={marked?.has(s.key) ? `${s.label} (changed from the default)` : s.label}>
+              {s.label}{marked?.has(s.key) && <span className="changed-dot" aria-label="changed" />}
+            </label>
             {input}
             {s.help && <div className="help">{s.help}</div>}
           </FragmentRow>

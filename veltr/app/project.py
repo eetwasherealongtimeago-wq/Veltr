@@ -977,9 +977,13 @@ class Project:
             base = from_template(template or "coupe").to_dict()
             base["name"] = (name or "").strip() or model["name"]
             v = self.add("vehicles", _deep_merge(base, patch), prefix="v")
-        if rep["extra"].get("cylinders"):
+        if rep["extra"].get("cylinders") or rep["extra"].get("engine_x") is not None:
             snd = dict(v.get("sound") or {})
-            snd.setdefault("cylinders", rep["extra"]["cylinders"])
+            for key in ("cylinders", "displacement_l"):
+                if rep["extra"].get(key):
+                    snd.setdefault(key, rep["extra"][key])
+            if rep["extra"].get("engine_x") is not None:
+                snd["engine_x"] = rep["extra"]["engine_x"]
             if snd != v.get("sound"):
                 v = self.update("vehicles", v["id"], {"sound": snd})
         return {"vehicle": v, "report": rep}
@@ -1086,6 +1090,46 @@ class Project:
             v["modified"] = now_iso()
             self.touch({"type": "entity.updated", "kind": "vehicles", "id": vid})
             return v
+
+    # ------------------------------------------------------------------ physical sound model
+    def sound_design(self, vid: str) -> dict:
+        """The vehicle's sound design (defaults from the vehicle, the user's changes on top) and what the model needs."""
+        from ..vehicle import sound_design as sd
+        v = self.get("vehicles", vid)
+        snd = v.get("sound") or {}
+        return {"design": sd.design(v), "defaults": sd.default_design(v), "changed": sorted((snd.get("design") or {}).keys()),
+                "info": sd.vehicle_info(v), "mode": snd.get("mode") or ("loops" if snd.get("loops") else "physical"),
+                "volume": float(snd.get("volume", 0.7)), "spec": sd.spec()}
+
+    def update_sound_design(self, vid: str, body: dict) -> dict:
+        """Change design settings (``None`` resets one to the vehicle's default), the sound mode, or reset everything."""
+        from ..vehicle import sound_design as sd
+        bad = set(body) - {"design", "mode", "reset", "volume"}
+        if bad:
+            raise ValueError(f"cannot change {', '.join(sorted(bad))} here")
+        patch = sd.clean_design(body.get("design") or {})
+        if "mode" in body and body["mode"] not in sd.MODES:
+            raise ValueError(f"sound mode: choose one of {', '.join(sd.MODES)}")
+        vol = body.get("volume")
+        if vol is not None and not (isinstance(vol, (int, float)) and 0 <= vol <= 2):
+            raise ValueError("volume must be between 0 and 2")
+        with self.lock:
+            v = self.get("vehicles", vid)
+            snd = v.setdefault("sound", {})
+            cur = {} if body.get("reset") else dict(snd.get("design") or {})
+            for k, val in patch.items():
+                if val is None:
+                    cur.pop(k, None)
+                else:
+                    cur[k] = val
+            snd["design"] = cur
+            if "mode" in body:
+                snd["mode"] = body["mode"]
+            if vol is not None:
+                snd["volume"] = float(vol)
+            v["modified"] = now_iso()
+            self.touch({"type": "entity.updated", "kind": "vehicles", "id": vid})
+        return self.sound_design(vid)
 
     def dependents(self, kind: str, eid: str) -> list[dict]:
         """Entities that use ``eid`` (shown before deleting it)."""

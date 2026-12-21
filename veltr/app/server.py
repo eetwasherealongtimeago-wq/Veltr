@@ -422,6 +422,16 @@ def create_app(state: AppState | None = None, require_token: bool = True) -> Fas
     def vehicle_delete_sound(vid: str, sid: str):
         return J(proj().delete_sound_loop(vid, sid))
 
+    @app.get("/api/vehicles/{vid}/sound-design")
+    def vehicle_sound_design(vid: str):
+        """The physical sound model's settings for this vehicle, its defaults and the vehicle values it uses."""
+        return J(proj().sound_design(vid))
+
+    @app.patch("/api/vehicles/{vid}/sound-design")
+    def vehicle_patch_sound_design(vid: str, body: dict = Body(...)):
+        """{design: {key: value | null}, mode: physical | loops | off, volume, reset: true}."""
+        return J(proj().update_sound_design(vid, body))
+
     @app.get("/api/sounds/{fname}")
     def sound_file(fname: str):
         import mimetypes

@@ -10,6 +10,7 @@ import { fmt, when } from "../viz/format";
 import { CopyStats, type StatRow } from "../components/CopyStats";
 import { BuildVehicleDialog } from "./Components";
 import { EngineSoundPanel } from "../sound/SoundPanel";
+import { PhysicalSoundPanel, SoundSourceSelect, useSoundDesign } from "../sound/SynthPanel";
 import type { WorkspaceDef } from "./types";
 
 // ------------------------------------------------------------------ selection
@@ -708,12 +709,24 @@ function VehicleInspector({ vid }: { vid: string }) {
       </Section>
       <BuiltFrom vid={vid} />
       <VehicleEditor vid={vid} />
-      <Section title="Engine sound" open={!!v.sound?.loops?.length}>
-        <EngineSoundPanel vid={vid} />
+      <Section title="Engine sound" open={false}>
+        <VehicleSound vid={vid} />
       </Section>
       <Section title="Measure from a model" open={false}>
         <MeasureFromModel vid={vid} />
       </Section>
+    </div>
+  );
+}
+
+function VehicleSound({ vid }: { vid: string }) {
+  const [st, patch] = useSoundDesign(vid);
+  if (!st) return <div className="hint">Loading…</div>;
+  return (
+    <div className="stack" style={{ gap: 8 }}>
+      <SoundSourceSelect st={st} patch={patch} />
+      {st.mode === "physical" && <PhysicalSoundPanel vid={vid} st={st} patch={patch} />}
+      {st.mode === "loops" && <EngineSoundPanel vid={vid} />}
     </div>
   );
 }

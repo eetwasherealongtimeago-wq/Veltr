@@ -393,9 +393,21 @@ class SoundManager {
   stop() {
     this.current?.stop();
     this.current = null;
+    const ext = this.extStop;
+    this.extStop = null;
+    ext?.();
     this.owner = null;
     this.emit();
   }
+
+  /** Another player (the physical sound model) takes the output: whatever plays now stops. */
+  claim(owner: string, stop: () => void) {
+    this.stop();
+    this.owner = owner;
+    this.extStop = stop;
+    this.emit();
+  }
+  private extStop: (() => void) | null = null;
 
   get playing() { return this.current; }
   subscribe(f: () => void) { this.listeners.add(f); return () => { this.listeners.delete(f); }; }

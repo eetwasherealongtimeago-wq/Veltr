@@ -411,3 +411,20 @@ table.data tr[aria-selected="true"] td { background: var(--raised); }
 .loop-src { color: var(--ink-2); font-size: var(--t-xs); line-height: 1.3; }
 .loop-ctl { display: flex; gap: 4px; align-items: center; justify-content: flex-end; }
 .loop-ctl select { width: auto; }
+
+/* ------------------------------------------------------------------ physical sound model */
+.synth-readout { display: flex; flex-wrap: wrap; gap: 2px 12px; font-size: var(--t-sm); color: var(--ink-2); padding: 6px 0; border-top: 1px solid var(--line-soft); border-bottom: 1px solid var(--line-soft); }
+.synth-readout b { color: var(--ink); font-weight: 500; }
+.group-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.chip { height: 20px; padding: 0 7px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); color: var(--ink-3);
+  font-family: var(--f-label); font-size: var(--t-xs); cursor: pointer; text-decoration: line-through; }
+.chip[aria-pressed="true"] { color: var(--ink); background: var(--raised); text-decoration: none; }
+.chip:hover { border-color: #4a535d; }
+.chip:focus-visible, .sub-section > summary:focus-visible { outline: 1px solid var(--clay); outline-offset: 1px; }
+.freq-chart .chart-title { font-family: var(--f-label); font-size: var(--t-sm); color: var(--ink-2); }
+.legend-item { display: inline-flex; align-items: center; gap: 4px; font-size: var(--t-xs); color: var(--ink-2); }
+.legend-item .swatch { width: 10px; height: 2px; border-radius: 1px; }
+.sub-section { border-top: 1px solid var(--line-soft); padding-top: 4px; }
+.sub-section > summary { cursor: pointer; font-family: var(--f-label); font-size: var(--t-sm); color: var(--ink-2); padding: 3px 0; list-style: revert; }
+.sub-section[open] > summary { color: var(--ink); margin-bottom: 4px; }
+.changed-dot { display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: var(--clay); margin-left: 5px; vertical-align: middle; }

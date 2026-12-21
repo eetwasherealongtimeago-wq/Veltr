@@ -4,6 +4,8 @@ import { errorToast, useStore } from "../store";
 import { Icon } from "../components/Icon";
 import { fmt } from "../viz/format";
 import { resolveLoops, sound, type EngineSound, type SoundConfig, type SoundLoop, type Throttle } from "./engine";
+import { useSoundDesign } from "./SynthPanel";
+import { synthPlayer } from "./synth/player";
 
 const usePlaying = () => useSyncExternalStore((f) => sound.subscribe(f), () => sound.owner);
 
@@ -213,16 +215,31 @@ export function EngineSoundButton({ run }: { run: RunRecord }) {
   const [pos, setPos] = useState<number | null>(null);
   const raf = useRef<number | null>(null);
   const mine = playing === `run:${run.id}`;
+  const [st] = useSoundDesign(v ? vid : undefined);
   useEffect(() => () => { if (raf.current) cancelAnimationFrame(raf.current); if (sound.owner === `run:${run.id}`) sound.stop(); }, [run.id]);
   useEffect(() => { if (!mine && raf.current) { cancelAnimationFrame(raf.current); raf.current = null; setPos(null); } }, [mine]);
+  useEffect(() => {
+    if (!mine || st?.mode !== "physical") return;
+    return synthPlayer.subscribe((l) => { setPos(l.t); if (l.done && sound.owner === `run:${run.id}`) sound.stop(); });
+  }, [mine, st?.mode, run.id]);
   const cfg: SoundConfig | undefined = v?.sound;
-  if (!v || !cfg?.loops?.length || cfg.enabled === false) return null;
+  const physical = st?.mode === "physical";
+  if (!v || !st || st.mode === "off" || (!physical && (!cfg?.loops?.length || cfg.enabled === false))) return null;
   const { idle, max } = engineRange(v);
   const play = async () => {
     if (mine) { sound.stop(); return; }
     try {
       const s = await api.get<Record<string, number[]>>(`/runs/${run.id}/series`);
       if (!s.t || !s.rpm) throw new Error("this run has no engine-speed trace: run it again to record one");
+      if (physical) {
+        // a lap has no throttle trace: take it from the longitudinal acceleration (driving or not)
+        const throttle = s.throttle || (s.ax ? s.ax.map((a) => (a > 0.05 ? Math.min(1, 0.25 + a / 5) : 0)) : undefined);
+        await synthPlayer.start(`run:${run.id}`, st.design, st.info, st.volume);
+        synthPlayer.series({ t: s.t, v: s.v, gear: s.gear, throttle, rpm: s.rpm });
+        setPos(0);
+        return;
+      }
+      if (!cfg) return;
       const eng = await sound.start(`run:${run.id}`, resolveLoops(cfg, idle, max));
       const T = s.t, R = s.rpm, TH = s.throttle || T.map(() => 1);
       const t0 = performance.now(), tEnd = T[T.length - 1];
@@ -232,7 +249,7 @@ export function EngineSoundButton({ run }: { run: RunRecord }) {
         if (t >= tEnd || sound.owner !== `run:${run.id}`) { sound.stop(); setPos(null); raf.current = null; return; }
         while (i < T.length - 2 && T[i + 1] < t) i++;
         const a = Math.max(0, Math.min(1, (t - T[i]) / Math.max(T[i + 1] - T[i], 1e-6)));
-        eng.set(R[i] + a * (R[i + 1] - R[i]), TH[i] + a * (TH[i + 1] - TH[i]), cfg.volume ?? 0.7);
+        eng.set(R[i] + a * (R[i + 1] - R[i]), TH[i] + a * (TH[i + 1] - TH[i]), cfg?.volume ?? 0.7);
         setPos(t);
         raf.current = requestAnimationFrame(step);
       };
@@ -240,7 +257,7 @@ export function EngineSoundButton({ run }: { run: RunRecord }) {
     } catch (e) { errorToast(e); }
   };
   return (
-    <button className="btn small" onClick={play} title={`Engine sound of ${v.name}, following the engine speed and throttle of this run in real time`}>
+    <button className="btn small" onClick={play} title={`${physical ? "Physical sound model" : "Engine sound loops"} of ${v.name}, following the engine speed, throttle, gear and speed of this run in real time`}>
       <Icon name={mine ? "stop" : "play"} size={12} />{mine ? `Stop (${fmt(pos ?? 0, 3)} s)` : "Play with engine sound"}
     </button>
   );

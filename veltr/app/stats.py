@@ -74,6 +74,21 @@ def vehicle_rows(name: str, vd: dict, ch: dict | None) -> list[list]:
         if typed:
             rows.append([sec, "Loop speeds named or typed", ", ".join(f"{r:g}" for r in typed), "rpm",
                          "speeds worked out from the pitch are shown in the Vehicles workspace"])
+    mode = snd.get("mode") or ("loops" if snd.get("loops") else "physical")
+    rows.append([sec, "Engine sound", {"physical": "physical model", "loops": "recorded loops", "off": "off"}[mode], "", ""])
+    if mode == "physical":
+        from ..vehicle import sound_design as sd
+        d = sd.design(vd)
+        lab = lambda k: dict(zip(sd.SPEC[k].choices, sd.SPEC[k].choice_labels))[d[k]]  # noqa: E731
+        if sd.is_ev(vd):
+            rows.append([sec, "Sound model drive", f"motor {d['pole_pairs']} pole pairs, {d['slots']} slots, inverter {d['pwm_khz']:g} kHz", "", ""])
+        else:
+            rows.append([sec, "Sound model engine", f"{lab('layout')}, {d['displacement_l']:g} L, {lab('fuel').split(' (')[0].lower()}, "
+                         f"{lab('induction').lower()}", "", ""])
+            rows.append([sec, "Sound model exhaust", f"{lab('headers').lower()}, {d['pipe_d_mm']:g} mm pipe, "
+                         f"{'cat, ' if d['cat'] else ''}{lab('resonator').lower()} resonator, {lab('muffler').lower()} muffler, "
+                         f"{d['outlets']} outlet{'s' if d['outlets'] > 1 else ''}", "", ""])
+        rows.append([sec, "Sound model gearbox", lab("gearbox"), "", ""])
     for key, label, u, k in CHARACTERISTICS:
         if ch and ch.get(key) is not None:
             rows.append([sec, label, _r(ch[key], k), u, "estimate from the definition"])

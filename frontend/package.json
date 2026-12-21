@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
-    "test": "node scripts/check-sound.mjs"
+    "test": "node scripts/check-sound.mjs && node scripts/check-synth.mjs"
   },
   "dependencies": {
     "@fontsource/barlow": "^5.3.1",
