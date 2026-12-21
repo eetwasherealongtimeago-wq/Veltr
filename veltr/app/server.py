@@ -302,6 +302,11 @@ def create_app(state: AppState | None = None, require_token: bool = True) -> Fas
             p.touch({"type": "project.updated"})
         return J(p.overview())
 
+    @app.get("/api/project/stats")
+    def project_stats_route():
+        from .stats import project_stats
+        return J(project_stats(proj()))
+
     @app.get("/api/project/backups")
     def backups():
         return J(proj().list_backups())
@@ -383,6 +388,47 @@ def create_app(state: AppState | None = None, require_token: bool = True) -> Fas
         v, _, _ = vehicle_from(p, {"vehicle": vid})
         return J(characteristics(v))
 
+    @app.get("/api/vehicles/{vid}/stats")
+    def vehicle_stats(vid: str):
+        from ..vehicle.templates import characteristics
+        from .sims.vehicle import vehicle_from
+        from .stats import vehicle_rows
+        p = proj()
+        v, vd, _ = vehicle_from(p, {"vehicle": vid})
+        return J({"title": vd.get("name", vid), "rows": vehicle_rows(vd.get("name", vid), vd, characteristics(v))})
+
+    @app.post("/api/vehicles/{vid}/sounds")
+    async def vehicle_add_sounds(vid: str, files: list[UploadFile] = File(...)):
+        """Add engine sound loops (any number). Speed and load are read from the file names where they say so."""
+        td = tempfile.mkdtemp(prefix="veltr_sound_")
+        try:
+            got = []
+            for i, f in enumerate(files):
+                name = os.path.basename(f.filename or f"loop{i}.wav")
+                dest = os.path.join(td, f"{i}_{name}")
+                with open(dest, "wb") as out:
+                    while chunk := await f.read(1 << 20):
+                        out.write(chunk)
+                got.append((name, dest))
+            return J(proj().add_sound_loops(vid, got))
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
+    @app.patch("/api/vehicles/{vid}/sounds/{sid}")
+    def vehicle_patch_sound(vid: str, sid: str, body: dict = Body(...)):
+        return J(proj().update_sound_loop(vid, sid, body))
+
+    @app.delete("/api/vehicles/{vid}/sounds/{sid}")
+    def vehicle_delete_sound(vid: str, sid: str):
+        return J(proj().delete_sound_loop(vid, sid))
+
+    @app.get("/api/sounds/{fname}")
+    def sound_file(fname: str):
+        import mimetypes
+        path = proj().sound_file(fname)
+        return FileResponse(path, media_type=mimetypes.guess_type(path)[0] or "application/octet-stream",
+                            headers={"Cache-Control": "private, max-age=86400"})
+
     @app.get("/api/tracks/{tid}/geometry")
     def track_geometry(tid: str):
         from .sims.vehicle import track_from
@@ -444,6 +490,45 @@ def create_app(state: AppState | None = None, require_token: bool = True) -> Fas
     @app.post("/api/models/{mid}/wheels")
     def model_assign_wheels(mid: str, body: dict = Body(...)):
         return J(proj().assign_wheels(mid, body["wheels"], orient=bool(body.get("orient")), rotation=body.get("rotation")))
+
+    # ---------------------------------------------------------------- vehicle components of a model
+    @app.get("/api/vehicle-components")
+    def component_catalogue():
+        from ..vehicle.components import catalogue
+        return J(catalogue())
+
+    @app.get("/api/models/{mid}/assemblies")
+    def model_assemblies(mid: str):
+        return J(proj().assembly_state(mid))
+
+    @app.post("/api/models/{mid}/assemblies")
+    def model_add_assembly(mid: str, body: dict = Body(...)):
+        return J(proj().add_assembly(mid, body["kind"], body.get("position"), body.get("name"), body.get("settings"), body.get("keys")))
+
+    @app.patch("/api/models/{mid}/assemblies/{aid}")
+    def model_patch_assembly(mid: str, aid: str, body: dict = Body(...)):
+        return J(proj().update_assembly(mid, aid, body))
+
+    @app.delete("/api/models/{mid}/assemblies/{aid}")
+    def model_delete_assembly(mid: str, aid: str, delete_parts: bool = False):
+        return J(proj().delete_assembly(mid, aid, delete_parts=delete_parts))
+
+    @app.post("/api/models/{mid}/assign")
+    def model_assign(mid: str, body: dict = Body(...)):
+        """Put parts into a component, or take them out with "assembly": null."""
+        return J(proj().assign_parts(mid, body["keys"], body.get("assembly")))
+
+    @app.patch("/api/models/{mid}/vehicle-build/options")
+    def model_build_options(mid: str, body: dict = Body(...)):
+        return J(proj().set_vehicle_build_options(mid, body))
+
+    @app.get("/api/models/{mid}/vehicle-build")
+    def model_build_preview(mid: str, vehicle: str | None = None, template: str | None = None):
+        return J(proj().vehicle_build(mid, vehicle or None, template or None))
+
+    @app.post("/api/models/{mid}/vehicle-build")
+    def model_build_apply(mid: str, body: dict = Body(default={})):
+        return J(proj().apply_vehicle_build(mid, body.get("vehicle") or None, body.get("template") or None, body.get("name")))
 
     @app.post("/api/models/{mid}/place")
     def model_place(mid: str, body: dict = Body(default={})):

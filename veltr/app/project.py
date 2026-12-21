@@ -332,8 +332,10 @@ class Project:
 
     def remove(self, kind: str, eid: str) -> None:
         with self.lock:
-            self.get(kind, eid)
+            gone = self.get(kind, eid)
             del self.data[kind][eid]
+            if kind == "vehicles":
+                self._drop_unused_sounds([x.get("file", "") for x in (gone.get("sound") or {}).get("loops", [])])
             if kind == "models":
                 for env in self.data["environments"].values():
                     env["instances"] = [i for i in env.get("instances", []) if i.get("model") != eid]
@@ -603,6 +605,7 @@ class Project:
             model = self.get("models", mid)
             by_key = {c["key"]: c for c in model["components"]}
             assigned = 0
+            per_wheel: dict[str, dict[str, list[str]]] = {}
             for w in wheels:
                 pos = str(w["pos"])
                 for m in w["members"]:
@@ -617,7 +620,18 @@ class Project:
                         c["name"] = f"Wheel {pos}"
                         c["renamed"] = True
                         c.pop("auto_name", None)
+                    per_wheel.setdefault(pos, {}).setdefault("brake_caliper" if c["role"] == "brake" else "wheel", []).append(key)
                     assigned += 1
+            # each wheel (and what was found inside it off-axis, usually the caliper) becomes a vehicle component
+            asm = model.setdefault("assemblies", {})
+            for pos, kinds in per_wheel.items():
+                if pos not in ("FL", "FR", "RL", "RR"):
+                    continue  # extra axles keep their group only
+                for kind, keys in kinds.items():
+                    aid = next((a["id"] for a in asm.values() if a["kind"] == kind and a.get("position") == pos), None)
+                    if aid is None:
+                        aid = self.add_assembly(mid, kind, pos)["id"]
+                    self.assign_parts(mid, keys, aid)
             model["modified"] = now_iso()
             self.refresh_staleness()
             self.touch({"type": "model.wheels", "id": mid})
@@ -658,6 +672,421 @@ class Project:
             self.touch({"type": "entity.updated", "kind": "models", "id": mid})
             return model
 
+    # ------------------------------------------------------------------ vehicle components
+    def _asm_record(self, model: dict, aid: str) -> dict:
+        try:
+            return model.setdefault("assemblies", {})[aid]
+        except KeyError:
+            raise KeyError(f"component '{aid}' not found") from None
+
+    def add_assembly(self, mid: str, kind: str, position: str | None = None, name: str | None = None,
+                     settings: dict | None = None, keys: list[str] | None = None) -> dict:
+        """A new vehicle component on a model, optionally with parts. Returns the component."""
+        from ..vehicle.components import KIND, clean_settings, default_name, default_settings
+        if kind not in KIND:
+            raise ValueError(f"unknown component kind {kind!r}")
+        k = KIND[kind]
+        if k.positions and position not in k.positions:
+            raise ValueError(f"{k.label} needs a position: one of {', '.join(k.positions)}")
+        if not k.positions:
+            position = None
+        with self.lock:
+            model = self.get("models", mid)
+            asm = model.setdefault("assemblies", {})
+            st = default_settings(kind, position)
+            st.update(clean_settings(kind, settings or {}))
+            rec = {"id": new_id("a"), "kind": kind, "position": position, "name": (name or "").strip() or default_name(kind, position),
+                   "settings": st, "mass_source": "auto", "mass_kg": None, "shell_thickness_mm": 1.0, "cg_mm": None,
+                   "created": now_iso()}
+            asm[rec["id"]] = rec
+            model["modified"] = now_iso()
+            self.touch({"type": "entity.updated", "kind": "models", "id": mid})
+        if keys:
+            self.assign_parts(mid, keys, rec["id"])
+        return self._asm_record(self.get("models", mid), rec["id"])
+
+    def assign_parts(self, mid: str, keys: list[str], assembly: str | None) -> dict:
+        """Put parts into a component (``None`` takes them out). Sets the part role the component kind implies."""
+        from ..vehicle.components import CORNERS, KIND, KINDS
+        kind_roles = {k.role for k in KINDS if k.role and k.role != "body"}
+        with self.lock:
+            model = self.get("models", mid)
+            rec = self._asm_record(model, assembly) if assembly else None
+            known = {c["key"]: c for c in model["components"]}
+            missing = [k for k in keys if k not in known]
+            if missing:
+                raise KeyError(f"part(s) not found: {', '.join(missing)}")
+            for key in keys:
+                c = known[key]
+                if rec is None:
+                    c.pop("assembly", None)
+                    if c.get("role") in kind_roles:
+                        c["role"] = "body"
+                    c.pop("wheel", None)
+                    continue
+                k = KIND[rec["kind"]]
+                c["assembly"] = rec["id"]
+                if k.role:
+                    c["role"] = k.role
+                elif c.get("role") in kind_roles:
+                    c["role"] = "body"
+                if k.category == "Wheels and brakes" and rec.get("position") in CORNERS:
+                    c["wheel"] = rec["position"]  # the corner it belongs to (wheel, disc, caliper, upright)
+                else:
+                    c.pop("wheel", None)
+            model["modified"] = now_iso()
+            self.refresh_staleness()
+            self.touch({"type": "entity.updated", "kind": "models", "id": mid})
+            return model
+
+    def update_assembly(self, mid: str, aid: str, patch: dict) -> dict:
+        from ..vehicle.components import KIND, MASS_SOURCES, clean_settings
+        allowed = {"name", "position", "settings", "mass_source", "mass_kg", "shell_thickness_mm", "cg_mm", "notes"}
+        bad = set(patch) - allowed
+        if bad:
+            raise ValueError(f"cannot change {', '.join(sorted(bad))} on a component")
+        with self.lock:
+            model = self.get("models", mid)
+            rec = self._asm_record(model, aid)
+            k = KIND[rec["kind"]]
+            if "position" in patch:
+                if not k.positions or patch["position"] not in k.positions:
+                    raise ValueError(f"{k.label} position must be one of {', '.join(k.positions) or 'none'}")
+                rec["position"] = patch["position"]
+                if rec["kind"] == "wheel":
+                    for c in model["components"]:
+                        if c.get("assembly") == aid:
+                            c["wheel"] = rec["position"]
+            if "settings" in patch:
+                rec["settings"] = {**rec.get("settings", {}), **clean_settings(rec["kind"], patch["settings"] or {})}
+            if "name" in patch:
+                if not str(patch["name"]).strip():
+                    raise ValueError("a component needs a name")
+                rec["name"] = str(patch["name"]).strip()
+            if "mass_source" in patch:
+                if patch["mass_source"] not in MASS_SOURCES:
+                    raise ValueError(f"mass source must be one of {', '.join(MASS_SOURCES)}")
+                rec["mass_source"] = patch["mass_source"]
+            if "mass_kg" in patch:
+                v = patch["mass_kg"]
+                if v is not None and (not isinstance(v, (int, float)) or not np.isfinite(v) or v < 0):
+                    raise ValueError("mass must be zero or more")
+                rec["mass_kg"] = None if v is None else float(v)
+            if "shell_thickness_mm" in patch:
+                v = float(patch["shell_thickness_mm"])
+                if not 0.01 <= v <= 100:
+                    raise ValueError("shell thickness must be between 0.01 and 100 mm")
+                rec["shell_thickness_mm"] = v
+            if "cg_mm" in patch:
+                v = patch["cg_mm"]
+                if v is not None and (len(v) != 3 or not all(isinstance(x, (int, float)) and np.isfinite(x) for x in v)):
+                    raise ValueError("centre of mass needs x, y and z in mm")
+                rec["cg_mm"] = None if v is None else [float(x) for x in v]
+            if "notes" in patch:
+                rec["notes"] = str(patch["notes"] or "")
+            model["modified"] = now_iso()
+            self.touch({"type": "entity.updated", "kind": "models", "id": mid})
+            return rec
+
+    def delete_assembly(self, mid: str, aid: str, delete_parts: bool = False) -> dict:
+        """Remove a component. Its parts stay in the model (or are deleted too, in a new revision)."""
+        with self.lock:
+            model = self.get("models", mid)
+            self._asm_record(model, aid)
+            keys = [c["key"] for c in model["components"] if c.get("assembly") == aid]
+        if keys:
+            if delete_parts:
+                self.edit_parts(mid, [{"op": "delete", "keys": keys}], note="Deleted a component's parts")
+            else:
+                self.assign_parts(mid, keys, None)
+        with self.lock:
+            model = self.get("models", mid)
+            model["assemblies"].pop(aid, None)
+            model["modified"] = now_iso()
+            self.touch({"type": "entity.updated", "kind": "models", "id": mid})
+            return model
+
+    def _material_density(self, mat_id: str | None) -> float | None:
+        if not mat_id:
+            return None
+        from ..materials import get as get_mat
+        try:
+            mat = self.data["materials"].get(mat_id) or get_mat(mat_id)
+        except KeyError:
+            return None
+        return float(mat["density"]) if mat and mat.get("density") else None
+
+    def assembly_state(self, mid: str, points: bool = False) -> dict:
+        """Every component of a model with its parts, measured size, mass and centre of mass (model coordinates)."""
+        from ..vehicle.components import KIND
+        model = self.get("models", mid)
+        asm = model.get("assemblies") or {}
+        per: dict[str, dict] = {aid: {"parts": [], "area": 0.0, "ac": np.zeros(3), "vol": 0.0, "vc": np.zeros(3), "open": 0,
+                                      "solid_m": 0.0, "solid_c": np.zeros(3), "solid_missing": 0, "shell_ma": 0.0, "shell_c": np.zeros(3),
+                                      "shell_missing": 0, "pts": []} for aid in [*asm, ""]}
+        lo, hi = np.full(3, np.inf), np.full(3, -np.inf)
+        for c, m in self.model_meshes(mid, visible_only=True):
+            if not m.n_faces or c.get("role") == "ground":
+                continue
+            g = per[c.get("assembly") if c.get("assembly") in asm else ""]
+            g["parts"].append(c["key"])
+            fa = m.face_areas()
+            A = float(fa.sum())
+            ac = (fa[:, None] * m.face_centers()).sum(0) / max(A, 1e-30)
+            g["area"] += A
+            g["ac"] += A * ac
+            rho = self._material_density(c.get("material"))
+            mp = None
+            if c.get("closed"):
+                try:
+                    mp = m.mass_properties(1.0)
+                except ValueError:
+                    mp = None
+            if mp is not None:
+                g["vol"] += mp.volume
+                g["vc"] += mp.volume * np.asarray(mp.center_of_mass)
+                if rho:
+                    g["solid_m"] += rho * mp.volume
+                    g["solid_c"] += rho * mp.volume * np.asarray(mp.center_of_mass)
+                else:
+                    g["solid_missing"] += 1
+            else:
+                g["open"] += 1
+                g["solid_missing"] += 1
+            if rho:
+                g["shell_ma"] += rho * A
+                g["shell_c"] += rho * A * ac
+            else:
+                g["shell_missing"] += 1
+            V = m.vertices
+            lo, hi = np.minimum(lo, V.min(0)), np.maximum(hi, V.max(0))
+            if len(V) > 3000:
+                V = V[np.linspace(0, len(V) - 1, 3000).astype(int)]
+            g["pts"].append(V)
+        out = []
+        for aid, rec in asm.items():
+            g = per[aid]
+            pts = np.concatenate(g["pts"]) if g["pts"] else None
+            src = rec.get("mass_source", "auto")
+            n = len(g["parts"])
+            mass, note, cg = None, "", None
+            geo_cg = (g["vc"] / g["vol"]) if g["vol"] > 0 and not g["open"] else (g["ac"] / g["area"] if g["area"] > 0 else None)
+            if src == "auto":
+                src_eff = "solid" if n and g["solid_missing"] == 0 and g["solid_m"] > 0 else "entered"
+            else:
+                src_eff = src
+            if src_eff == "solid":
+                if g["solid_m"] > 0:
+                    mass, cg = g["solid_m"], g["solid_c"] / g["solid_m"]
+                    note = "Solid volume x material density"
+                    if g["solid_missing"]:
+                        note += f" ({g['solid_missing']} open part{'s' if g['solid_missing'] > 1 else ''} or without a material left out)"
+                else:
+                    note = "Needs closed parts with a material"
+            elif src_eff == "shell":
+                t = float(rec.get("shell_thickness_mm") or 1.0) / 1000
+                if g["shell_ma"] > 0:
+                    mass, cg = g["shell_ma"] * t, g["shell_c"] / g["shell_ma"]
+                    note = f"Surface area x {t * 1000:g} mm x material density"
+                    if g["shell_missing"]:
+                        note += f" ({g['shell_missing']} part{'s' if g['shell_missing'] > 1 else ''} without a material left out)"
+                else:
+                    note = "Needs parts with a material"
+            else:
+                if rec.get("mass_kg") is not None:
+                    mass, note = float(rec["mass_kg"]), "Entered"
+                else:
+                    note = "Enter a mass" if src == "entered" or not n else "Enter a mass, or assign materials to closed parts"
+                cg = geo_cg
+            if cg is None and geo_cg is not None:
+                cg = geo_cg
+            item = {"id": aid, "kind": rec["kind"], "position": rec.get("position"), "name": rec["name"],
+                    "settings": rec.get("settings", {}), "mass_source": src, "mass_source_used": src_eff, "mass_kg": rec.get("mass_kg"),
+                    "shell_thickness_mm": rec.get("shell_thickness_mm", 1.0), "cg_mm": rec.get("cg_mm"), "notes": rec.get("notes", ""),
+                    "parts": g["parts"], "mass": mass, "mass_note": note, "cg": None if cg is None else cg.tolist(),
+                    "area": g["area"], "open_parts": g["open"],
+                    "size": None if pts is None else np.ptp(pts, axis=0).tolist(),
+                    "category": KIND[rec["kind"]].category}
+            if points:
+                item["points"] = pts
+            out.append(item)
+        r = per[""]
+        rest = {"parts": len(r["parts"]), "area": r["area"], "weight": r["area"],
+                "cg": (r["ac"] / r["area"]).tolist() if r["area"] > 0 else None,
+                "solid_mass": r["solid_m"] or None}
+        if points:
+            rest["points"] = np.concatenate(r["pts"]) if r["pts"] else None
+        return {"components": out, "rest": rest, "bounds": [lo.tolist(), hi.tolist()] if np.isfinite(lo).all() else None,
+                "options": self.vehicle_build_options(mid)}
+
+    def vehicle_build_options(self, mid: str) -> dict:
+        o = {"kerb_mass_kg": None, "line_pressure_bar": 100.0, "rear_pressure_pct": 100.0}
+        o.update(self.get("models", mid).get("vehicle_build") or {})
+        return o
+
+    def set_vehicle_build_options(self, mid: str, patch: dict) -> dict:
+        allowed = {"kerb_mass_kg": (1.0, 1e5), "line_pressure_bar": (1.0, 400.0), "rear_pressure_pct": (1.0, 200.0)}
+        out = {}
+        for k, v in patch.items():
+            if k not in allowed:
+                raise ValueError(f"unknown option {k}")
+            if v is None and k == "kerb_mass_kg":
+                out[k] = None
+                continue
+            v = float(v)
+            lo, hi = allowed[k]
+            if not lo <= v <= hi:
+                raise ValueError(f"{k.replace('_', ' ')} must be between {lo:g} and {hi:g}")
+            out[k] = v
+        with self.lock:
+            model = self.get("models", mid)
+            model["vehicle_build"] = {**self.vehicle_build_options(mid), **out}
+            self.touch({"type": "entity.updated", "kind": "models", "id": mid})
+            return model["vehicle_build"]
+
+    def vehicle_build(self, mid: str, vid: str | None = None, template: str | None = None) -> dict:
+        """Preview of the vehicle values the model's components give (nothing is changed)."""
+        from ..vehicle.components import build_vehicle
+        st = self.assembly_state(mid, points=True)
+        if not st["components"]:
+            raise ValueError("this model has no components yet: select parts and assign them (wheels, engine, seats ...)")
+        items = []
+        for c in st["components"]:
+            items.append({**c, "cg": None if c["cg"] is None else np.asarray(c["cg"]), "cg_entered_mm": c.get("cg_mm")})
+        if vid:
+            base = self.get("vehicles", vid)
+        else:
+            from ..vehicle.templates import from_template
+            base = from_template(template or "coupe").to_dict()
+        rep = build_vehicle(items, st["rest"], st["options"], base)
+        rep["vehicle"] = vid
+        return jsonable(rep)
+
+    def apply_vehicle_build(self, mid: str, vid: str | None = None, template: str | None = None, name: str | None = None) -> dict:
+        """Create a vehicle from the model's components, or update ``vid`` with them."""
+        rep = self.vehicle_build(mid, vid, template)
+        model = self.get("models", mid)
+        patch = copy.deepcopy(rep["patch"])
+        patch["source_model"] = mid
+        patch["built_from_model"] = {"time": now_iso(), "model_revision": model["revision"], "fields": [f["key"] for f in rep["fields"]],
+                                     "warnings": rep["warnings"], "extra": rep["extra"]}
+        if vid:
+            v = self.update("vehicles", vid, patch)
+        else:
+            from ..vehicle.templates import from_template
+            base = from_template(template or "coupe").to_dict()
+            base["name"] = (name or "").strip() or model["name"]
+            v = self.add("vehicles", _deep_merge(base, patch), prefix="v")
+        if rep["extra"].get("cylinders"):
+            snd = dict(v.get("sound") or {})
+            snd.setdefault("cylinders", rep["extra"]["cylinders"])
+            if snd != v.get("sound"):
+                v = self.update("vehicles", v["id"], {"sound": snd})
+        return {"vehicle": v, "report": rep}
+
+    # ------------------------------------------------------------------ engine sound
+    def sound_file(self, fname: str) -> str:
+        fn = os.path.basename(fname)
+        path = os.path.join(self.path, "sounds", fn)
+        if fn != fname or not os.path.isfile(path):
+            raise FileNotFoundError(f"sound {fname} not found")
+        return path
+
+    def add_sound_loops(self, vid: str, files: list[tuple[str, str]]) -> dict:
+        """Copy audio files [(original name, path)] into the project and add them to the vehicle's engine sound."""
+        from ..vehicle.sound import AUDIO_EXT, MAX_BYTES, looks_like_audio, parse_loop_name
+        self.get("vehicles", vid)
+        checked = []
+        for name, path in files:
+            ext = os.path.splitext(name)[1].lower()
+            if ext not in AUDIO_EXT:
+                raise ValueError(f"{name}: not an audio file this app reads ({', '.join(AUDIO_EXT)})")
+            size = os.path.getsize(path)
+            if size > MAX_BYTES:
+                raise ValueError(f"{name}: {size / 1e6:.0f} MB is too large for a loop (limit {MAX_BYTES / 1e6:.0f} MB)")
+            with open(path, "rb") as f:
+                if not looks_like_audio(f.read(16)):
+                    raise ValueError(f"{name}: the file content is not audio")
+            checked.append((name, path, ext, size))
+        os.makedirs(os.path.join(self.path, "sounds"), exist_ok=True)
+        with self.lock:
+            v = self.get("vehicles", vid)
+            snd = v.setdefault("sound", {})
+            snd.setdefault("enabled", True)
+            snd.setdefault("volume", 0.7)
+            loops = snd.setdefault("loops", [])
+            for name, path, ext, size in checked:
+                sid = new_id("snd")
+                shutil.copyfile(path, os.path.join(self.path, "sounds", sid + ext))
+                info = parse_loop_name(name)
+                loops.append({"id": sid, "file": sid + ext, "name": name, "bytes": size, "throttle": info["throttle"],
+                              "rpm": info["rpm"], "rpm_source": "name" if info["rpm"] else None, "rpm_hint": info["rpm_hint"],
+                              "idle": info["idle"], "limiter": info["limiter"], "gain": 1.0, "enabled": True, "detected": None})
+            v["modified"] = now_iso()
+            self.touch({"type": "entity.updated", "kind": "vehicles", "id": vid})
+            return v
+
+    def update_sound_loop(self, vid: str, sid: str, patch: dict) -> dict:
+        from ..vehicle.sound import THROTTLE
+        allowed = {"rpm", "rpm_source", "throttle", "gain", "enabled", "detected", "idle", "limiter"}
+        bad = set(patch) - allowed
+        if bad:
+            raise ValueError(f"cannot change {', '.join(sorted(bad))} on a sound loop")
+        with self.lock:
+            v = self.get("vehicles", vid)
+            loop = next((x for x in (v.get("sound") or {}).get("loops", []) if x["id"] == sid), None)
+            if loop is None:
+                raise KeyError(f"sound loop '{sid}' not found")
+            if "rpm" in patch and patch["rpm"] is not None:
+                r = float(patch["rpm"])
+                if not 50 <= r <= 30000:
+                    raise ValueError("engine speed must be between 50 and 30000 rpm")
+                patch["rpm"] = r
+            if "rpm_source" in patch and patch["rpm_source"] not in (None, "entered", "detected", "name"):
+                raise ValueError("unknown engine speed source")
+            if "throttle" in patch and patch["throttle"] not in THROTTLE:
+                raise ValueError(f"throttle must be one of {', '.join(THROTTLE)}")
+            if "gain" in patch:
+                g = float(patch["gain"])
+                if not 0 <= g <= 4:
+                    raise ValueError("loop volume must be between 0 and 4")
+                patch["gain"] = g
+            if "detected" in patch and patch["detected"] is not None and not isinstance(patch["detected"], dict):
+                raise ValueError("detected must be an object")
+            if patch.get("rpm", 0) is None and patch.get("rpm_source", "x") is None:
+                # clearing a typed value falls back to what the file name says, if anything
+                from ..vehicle.sound import parse_loop_name
+                named = parse_loop_name(loop.get("name", ""))
+                if named.get("rpm"):
+                    patch.update(rpm=named["rpm"], rpm_source="name", rpm_hint=named.get("rpm_hint"))
+            loop.update(jsonable(patch))
+            v["modified"] = now_iso()
+            self.touch({"type": "entity.updated", "kind": "vehicles", "id": vid})
+            return v
+
+    def _drop_unused_sounds(self, files: list[str]) -> None:
+        """Delete loop files no vehicle uses any more (duplicated vehicles share them)."""
+        used = {x.get("file") for o in self.data["vehicles"].values() for x in (o.get("sound") or {}).get("loops", [])}
+        for f in set(files) - used:
+            if f:
+                try:
+                    os.remove(os.path.join(self.path, "sounds", os.path.basename(f)))
+                except OSError:
+                    pass
+
+    def delete_sound_loop(self, vid: str, sid: str) -> dict:
+        with self.lock:
+            v = self.get("vehicles", vid)
+            loops = (v.get("sound") or {}).get("loops", [])
+            loop = next((x for x in loops if x["id"] == sid), None)
+            if loop is None:
+                raise KeyError(f"sound loop '{sid}' not found")
+            loops.remove(loop)
+            self._drop_unused_sounds([loop["file"]])
+            v["modified"] = now_iso()
+            self.touch({"type": "entity.updated", "kind": "vehicles", "id": vid})
+            return v
+
     def dependents(self, kind: str, eid: str) -> list[dict]:
         """Entities that use ``eid`` (shown before deleting it)."""
         out = []
@@ -665,6 +1094,8 @@ class Project:
             for env in self.data["environments"].values():
                 if any(i.get("model") == eid for i in env.get("instances", [])):
                     out.append({"kind": "environments", "id": env["id"], "name": env.get("name")})
+            out += [{"kind": "vehicles", "id": v["id"], "name": v.get("name"), "note": "built from this model; it keeps its values"}
+                    for v in self.data["vehicles"].values() if v.get("source_model") == eid]
         for s in self.data["setups"].values():
             used = (kind == "models" and (s.get("model") == eid or eid in self.setup_models(s))) or \
                    (kind == "vehicles" and s.get("vehicle") == eid) or (kind == "tracks" and s.get("track") == eid) or \
@@ -952,7 +1383,7 @@ def _guess_role(name: str) -> str:
     return "body"
 
 
-CARRY_FIELDS = ("material", "role", "visible", "color_override", "mesh_size", "refinement", "notes", "group", "wheel")
+CARRY_FIELDS = ("material", "role", "visible", "color_override", "mesh_size", "refinement", "notes", "group", "wheel", "assembly")
 AUTO_NAME = re.compile(r"^(body|surface body|solid|object|node|mesh|part|component|shell|default|small parts)([ _.]?\d+)*$", re.I)
 
 

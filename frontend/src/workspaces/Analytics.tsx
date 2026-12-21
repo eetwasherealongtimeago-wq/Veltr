@@ -12,6 +12,8 @@ import { Chart } from "../components/Chart";
 import { DeleteButton, Empty, MetricRow, RunState, Section, Severity, SimStatus } from "../components/ui";
 import { colorize, mapFor, paintLegend, type MapSpec } from "../viz/colormaps";
 import { displayUnit, duration, fmt, when } from "../viz/format";
+import { CopyStats, type StatRow } from "../components/CopyStats";
+import { EngineSoundButton } from "../sound/SoundPanel";
 import type { WorkspaceDef } from "./types";
 
 type Slice = { axis: 0 | 1 | 2; pos: number; field: string };
@@ -573,6 +575,11 @@ function AnalyticsInspector() {
         <div className="hint" style={{ marginTop: 4 }}>
           {run.solver} · {when(run.finished || run.created)}{run.duration_s != null && ` · ${duration(run.duration_s)}`}{run.cached_from && " · reused from cache (identical inputs)"}
         </div>
+        <div className="row wrap" style={{ marginTop: 6, gap: 6 }}>
+          <CopyStats title={`${run.setup_name}${run.label ? ` [${run.label}]` : ""}`} what="values (results, settings and assumptions)"
+            rows={() => runStatRows(run, st?.name, base)} />
+          {run.summary?.engine_trace && <EngineSoundButton run={run} />}
+        </div>
       </div>
       <div className="tabs" role="tablist">
         {(["results", "insights", "details"] as const).map((t) => (
@@ -675,6 +682,28 @@ function AnalyticsInspector() {
       )}
     </>
   );
+}
+
+function runStatRows(run: RunRecord, typeName: string | undefined, base?: RunSummary): StatRow[] {
+  const rows: StatRow[] = [
+    ["Run", "Setup", run.setup_name], ["Run", "Label", run.label || undefined], ["Run", "Analysis", typeName || run.type],
+    ["Run", "Status", run.status, "", run.stale ? "stale: inputs changed after this run" : ""], ["Run", "Solver", run.solver],
+    ["Run", "Preset", run.preset], ["Run", "Finished", run.finished || run.created], ["Run", "Duration", run.duration_s, "s"],
+  ];
+  for (const [g, ms] of groupMetrics(run.metrics || {})) {
+    const sl = sectionLabels(g, ms);
+    for (const m of ms) {
+      const b = base?.metrics?.[m.name];
+      const notes = [m.uncertainty != null ? `± ${+m.uncertainty.toPrecision(3)}` : "", m.verified ? "verified" : "", m.basis || "",
+        b ? `baseline ${+b.value.toPrecision(6)} (${b.value ? (((m.value - b.value) / Math.abs(b.value)) * 100).toFixed(1) + "%" : "n/a"})` : ""].filter(Boolean);
+      rows.push([g ? `Results: ${g}` : "Results", sl.label(m), m.value, m.unit, notes.join("; ")]);
+    }
+  }
+  if (run.fidelity_note) rows.push(["Accuracy", "Note", run.fidelity_note]);
+  for (const [k, v] of Object.entries(run.params || {})) rows.push(["Settings used", k, typeof v === "object" ? JSON.stringify(v) : (v as any)]);
+  (run.assumptions || []).forEach((a, i) => rows.push(["Assumptions", `${i + 1}`, a]));
+  (run.insights || []).forEach((x) => rows.push(["Findings", x.severity, x.title]));
+  return rows;
 }
 
 function FragmentKV({ k, v }: { k: string; v: string }) {

@@ -8,6 +8,8 @@ import { useScene, useVp } from "../viewport/Viewport";
 import { Icon } from "../components/Icon";
 import { DeleteButton, Empty, Modal, Section } from "../components/ui";
 import { fmt, when } from "../viz/format";
+import { CopyStats, type StatRow } from "../components/CopyStats";
+import { AssemblyInspector, AssemblyList, AssignControl } from "./Components";
 import type { WorkspaceDef } from "./types";
 
 const ROLES = ["body", "wheel", "wing", "diffuser", "splitter", "underbody", "radiator", "brake", "battery", "glass", "ground"];
@@ -45,6 +47,8 @@ interface ModelUi {
   closed: Record<string, boolean>;
   filter: string;
   wheels: WheelResult | null;
+  /** Open vehicle component (its settings replace the part inspector). */
+  asm: string | null;
   set: (p: Partial<ModelUi>) => void;
   pick: (key: string, mode: "one" | "toggle" | "range", order: string[]) => void;
 }
@@ -56,15 +60,16 @@ const useModelUi = create<ModelUi>((set, get) => ({
   closed: {},
   filter: "",
   wheels: null,
+  asm: null,
   set: (p) => set(p),
   pick: (key, mode, order) => {
     const { sel, anchor } = get();
-    if (mode === "toggle") return set({ sel: sel.includes(key) ? sel.filter((k) => k !== key) : [...sel, key], anchor: key });
+    if (mode === "toggle") return set({ sel: sel.includes(key) ? sel.filter((k) => k !== key) : [...sel, key], anchor: key, asm: null });
     if (mode === "range" && anchor && order.includes(anchor)) {
       const [a, b] = [order.indexOf(anchor), order.indexOf(key)].sort((x, y) => x - y);
-      return set({ sel: order.slice(a, b + 1) });
+      return set({ sel: order.slice(a, b + 1), asm: null });
     }
-    set({ sel: [key], anchor: key });
+    set({ sel: [key], anchor: key, asm: null });
   },
 }));
 
@@ -188,16 +193,18 @@ function ImportDialog({ replace, onClose }: { replace?: Model; onClose: () => vo
 // ------------------------------------------------------------------ outline
 interface Row { kind: "group"; name: string; parts: Part[] }
 
-function partRows(parts: Part[], filter: string): (Row | Part)[] {
+function partRows(parts: Part[], filter: string, asm: Record<string, { name: string }>): (Row | Part)[] {
   const f = filter.trim().toLowerCase();
-  const match = (c: Part) => !f || c.name.toLowerCase().includes(f) || (c.role || "").includes(f) || (c.group || "").toLowerCase().includes(f);
+  const groupOf = (c: Part) => (c.assembly && asm[c.assembly] ? asm[c.assembly].name : c.group || "");
+  const match = (c: Part) => !f || c.name.toLowerCase().includes(f) || (c.role || "").includes(f) || groupOf(c).toLowerCase().includes(f);
   const groups = new Map<string, Part[]>();
   const loose: Part[] = [];
   for (const c of parts) {
     if (!match(c)) continue;
-    if (c.group) {
-      if (!groups.has(c.group)) groups.set(c.group, []);
-      groups.get(c.group)!.push(c);
+    const g = groupOf(c);
+    if (g) {
+      if (!groups.has(g)) groups.set(g, []);
+      groups.get(g)!.push(c);
     } else loose.push(c);
   }
   const out: (Row | Part)[] = [];
@@ -209,7 +216,8 @@ function partRows(parts: Part[], filter: string): (Row | Part)[] {
 function PartsTree({ m }: { m: Model }) {
   const ui = useModelUi();
   const parts = m.components as Part[];
-  const rows = useMemo(() => partRows(parts, ui.filter), [parts, ui.filter]);
+  const asm = (m.assemblies || {}) as Record<string, { name: string }>;
+  const rows = useMemo(() => partRows(parts, ui.filter, asm), [parts, ui.filter, asm]);
   const order = useMemo(() => {
     const o: string[] = [];
     for (const r of rows) {
@@ -250,7 +258,7 @@ function PartsTree({ m }: { m: Model }) {
           <div key={`g:${r.name}`}>
             <div className="row" style={{ gap: 0 }}>
               <button className="tree-item sub" aria-expanded={open} aria-selected={allSel}
-                onClick={(e) => (e.ctrlKey || e.metaKey ? ui.set({ sel: [...new Set([...ui.sel, ...keys])] }) : ui.set({ sel: keys, anchor: keys[0] }))}>
+                onClick={(e) => (e.ctrlKey || e.metaKey ? ui.set({ sel: [...new Set([...ui.sel, ...keys])], asm: null }) : ui.set({ sel: keys, anchor: keys[0], asm: null }))}>
                 <span role="button" aria-label={open ? `Collapse ${r.name}` : `Expand ${r.name}`} style={{ display: "inline-flex", marginLeft: -16 }}
                   onClick={(e) => { e.stopPropagation(); ui.set({ closed: { ...ui.closed, [r.name]: open } }); }}>
                   <Icon name={open ? "chevronDown" : "chevronRight"} size={12} />
@@ -279,6 +287,17 @@ function ModelOutline() {
   const ui = useModelUi();
   const [importing, setImporting] = useState(false);
   const models = Object.values(project.models);
+  useEffect(() => {
+    // Escape clears the part selection (back to the model's properties), unless typing or in a dialog
+    const key = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (e.key !== "Escape" || document.querySelector(".modal") || (t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+      const s = useModelUi.getState();
+      if (s.sel.length || s.asm) s.set({ sel: [], anchor: null, asm: null });
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, []);
   return (
     <div className="tree">
       <div className="tree-group">
@@ -444,6 +463,35 @@ function GroupInput({ m, keys, value }: { m: Model; keys: string[]; value: strin
   );
 }
 
+function partStatRows(m: Model, info: Inspect["components"][0], c?: Part): StatRow[] {
+  const sec = c?.name || info.name;
+  const mp = info.mass_properties;
+  const size = info.bounds ? info.bounds[1].map((h, i) => +((h - info.bounds[0][i]) * 1000).toFixed(2)) : undefined;
+  const asm = c?.assembly ? (m.assemblies || {})[c.assembly]?.name : undefined;
+  return [
+    [sec, "Role", c?.role], [sec, "Vehicle component", asm], [sec, "Material", c?.material || "not assigned"],
+    [sec, "Faces", info.topology.faces], [sec, "Size (x, y, z)", size, "mm"], [sec, "Surface area", info.area, "m²"],
+    [sec, "Closed solid", info.topology.watertight],
+    [sec, "Volume", mp ? mp.volume * 1e6 : undefined, "cm³"],
+    [sec, "Mass", mp && info.density_from ? mp.mass : undefined, "kg", info.density_from ? `density of ${info.density_from}` : ""],
+    [sec, "Centre of mass", mp ? mp.center_of_mass.map((x) => +(x * 1000).toFixed(2)) : undefined, "mm"],
+    [sec, "Principal moments", mp && info.density_from ? mp.principal_moments : undefined, "kg·m²"],
+  ];
+}
+
+function modelStatRows(m: Model, d: Inspect): StatRow[] {
+  const sec = "Model";
+  const rows: StatRow[] = [
+    [sec, "Name", m.name], [sec, "Source file", m.source?.original_name], [sec, "Format", d.import.summary.format],
+    [sec, "Parts", m.components.length], [sec, "Revision", m.revision],
+    [sec, "Length (x)", d.extents[0] * 1000, "mm"], [sec, "Width (y)", d.extents[1] * 1000, "mm"], [sec, "Height (z)", d.extents[2] * 1000, "mm"],
+    [sec, "Mass (closed parts with a material, as solids)", d.total_mass ?? undefined, "kg"],
+    [sec, "Centre of mass", d.center_of_mass ? d.center_of_mass.map((x) => +(x * 1000).toFixed(2)) : undefined, "mm"],
+  ];
+  for (const info of d.components) rows.push(...partStatRows(m, info, m.components.find((c) => c.key === info.key) as Part | undefined));
+  return rows;
+}
+
 function issueText(i: { text: string } | string) {
   return typeof i === "string" ? i : i.text;
 }
@@ -487,6 +535,9 @@ function PartInspector({ m, c, info }: { m: Model; c: Part; info?: Inspect["comp
             detail={<div className="hint">The part is removed in a new revision. Revert in Revisions to get it back, or exclude it instead to keep it in the file.</div>} />
         </div>
       </Section>
+      <Section title="Vehicle component">
+        <AssignControl m={m} keys={[c.key]} onOpen={(aid) => ui.set({ asm: aid })} />
+      </Section>
       {mat && (
         <Section title="Material properties">
           <div className="props">
@@ -516,6 +567,7 @@ function PartInspector({ m, c, info }: { m: Model; c: Part; info?: Inspect["comp
             {info.topology.issues.length > 0 && <div className="help err">{info.topology.issues.map(issueText).join(" ")}</div>}
             {!info.topology.watertight && <div className="help">Open surfaces can be used for aerodynamics after automatic repair, but not for solid stress or heat analysis.</div>}
           </div>
+          <div className="row" style={{ marginTop: 8 }}><CopyStats title={`${m.name}: ${c.name}`} rows={() => partStatRows(m, info, c)} /></div>
         </Section>
       )}
     </>
@@ -563,6 +615,9 @@ function MultiInspector({ m, keys }: { m: Model; keys: string[] }) {
           <button className="btn small" onClick={() => editParts(m, [{ op: "merge", keys, name: name.trim() || undefined }], "Merged").catch(errorToast)}><Icon name="merge" size={12} />Merge</button>
         </div>
         <div className="help">One part for analysis: it takes the role and material of the largest one.</div>
+      </div>
+      <div style={{ marginTop: 12 }}>
+        <AssignControl m={m} keys={keys} onOpen={(aid) => ui.set({ asm: aid })} />
       </div>
     </Section>
   );
@@ -678,12 +733,17 @@ function SectionProps({ m }: { m: Model }) {
 function ModelInspector() {
   const m = useSelectedModel();
   const sel = useModelUi((s) => s.sel);
+  const asmOpen = useModelUi((s) => s.asm);
   const select = useStore((s) => s.select);
   const [replace, setReplace] = useState(false);
   const [name, setName] = useState("");
   const inspect = useInspect(m);
   useEffect(() => setName(m?.name || ""), [m?.name]);
   if (!m) return <Empty title="No model selected">Select or import a model in the outline.</Empty>;
+  if (asmOpen && (m.assemblies || {})[asmOpen]) {
+    return <AssemblyInspector m={m} aid={asmOpen} onClose={() => useModelUi.getState().set({ asm: null, sel: [] })}
+      onSelectParts={(k) => useModelUi.getState().set({ sel: k, anchor: k[0] || null, asm: null })} />;
+  }
   const keys = sel.filter((k) => m.components.some((c) => c.key === k));
   if (keys.length > 1) return <MultiInspector m={m} keys={keys} />;
   const c = keys.length === 1 ? (m.components.find((x) => x.key === keys[0]) as Part) : undefined;
@@ -717,6 +777,9 @@ function ModelInspector() {
       <Section title="Parts and wheels">
         <WheelFinder m={m} />
       </Section>
+      <Section title="Vehicle components">
+        <AssemblyList m={m} onOpen={(a) => useModelUi.getState().set({ asm: a.id, sel: a.parts, anchor: null })} />
+      </Section>
       <Section title="Dimensions">
         {!d ? <div className="hint">{inspect.error || "Measuring"}</div> : (
           <div className="props">
@@ -728,6 +791,7 @@ function ModelInspector() {
             {d.center_of_mass && <><span className="k">Centre of mass</span><span className="v">{d.center_of_mass.map((x) => (x * 1000).toFixed(1)).join(", ")} mm</span></>}
           </div>
         )}
+        {d && <div className="row" style={{ marginTop: 8 }}><CopyStats title={m.name} what="values (model and every part)" rows={() => modelStatRows(m, d)} /></div>}
       </Section>
       <Section title="Placement">
         <div className="props">

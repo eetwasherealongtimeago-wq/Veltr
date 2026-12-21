@@ -6,7 +6,10 @@ import { useFetch } from "../hooks";
 import { Icon } from "../components/Icon";
 import { DeleteButton, Modal, Section } from "../components/ui";
 import { Chart } from "../components/Chart";
-import { fmt } from "../viz/format";
+import { fmt, when } from "../viz/format";
+import { CopyStats, type StatRow } from "../components/CopyStats";
+import { BuildVehicleDialog } from "./Components";
+import { EngineSoundPanel } from "../sound/SoundPanel";
 import type { WorkspaceDef } from "./types";
 
 // ------------------------------------------------------------------ selection
@@ -81,6 +84,11 @@ function NewVehicle({ onClose }: { onClose: () => void }) {
   const [tpl, setTpl] = useState("coupe");
   const [name, setName] = useState("");
   const set = useVeh((s) => s.set);
+  const project = useStore((s) => s.project)!;
+  const withParts = Object.values(project.models).filter((m) => Object.keys(m.assemblies || {}).length);
+  const [fromModel, setFromModel] = useState<string | null>(null);
+  const fm = fromModel ? project.models[fromModel] : undefined;
+  if (fm) return <BuildVehicleDialog m={fm} onClose={onClose} />;
   const create = () =>
     api.post<{ id: string }>("/vehicles", { template: tpl, name: name.trim() || undefined })
       .then((v) => { set({ kind: "vehicle", id: v.id }); onClose(); }).catch(errorToast);
@@ -106,6 +114,12 @@ function NewVehicle({ onClose }: { onClose: () => void }) {
           <input id="nv-name" type="text" value={name} placeholder={list.data?.templates.find((t) => t.id === tpl)?.name} onChange={(e) => setName(e.target.value)} />
         </div>
         <div className="hint">Templates hold representative values for the class of car, not data for a real model. Replace them with your measurements; "Measure from model" takes the wheelbase, tracks and tyre size from your CAD.</div>
+        {withParts.length > 0 && (
+          <div className="row wrap" style={{ gap: 6 }}>
+            <span className="hint">Or build it from a model's components (wheels, engine, gearbox, seats ...):</span>
+            {withParts.map((m) => <button key={m.id} className="btn small" onClick={() => setFromModel(m.id)}><Icon name="wheel" size={12} />{m.name}</button>)}
+          </div>
+        )}
       </div>
     </Modal>
   );
@@ -190,7 +204,11 @@ function VehiclePage({ vid }: { vid: string }) {
       .then((s) => { select({ setup: s.id }); setWorkspace("simulation"); }).catch(errorToast);
   return (
     <div className="page-inner">
-      <h1>{v.name}</h1>
+      <div className="row" style={{ alignItems: "baseline" }}>
+        <h1 style={{ flex: 1 }}>{v.name}</h1>
+        <CopyStats title={v.name} what="values (parameters and characteristics)"
+          rows={() => api.get<{ rows: StatRow[] }>(`/vehicles/${vid}/stats`).then((r) => r.rows)} />
+      </div>
       <p className="lede">
         {fmt(v.mass, 4)} kg, {fmt(100 * v.weight_front, 3)}% on the front axle, {pt.driven_axle === "awd" ? "all-wheel" : pt.driven_axle === "front" ? "front-wheel" : "rear-wheel"} drive
         {pt.unit?.kind === "ev" ? ", electric" : ""}. {v.notes}
@@ -637,6 +655,36 @@ function MeasureFromModel({ vid }: { vid: string }) {
   );
 }
 
+/** Vehicles built from a model's components: when, which values, and updating them again. */
+function BuiltFrom({ vid }: { vid: string }) {
+  const project = useStore((s) => s.project)!;
+  const v = (project.vehicles as Record<string, any>)[vid];
+  const [open, setOpen] = useState<string | null>(null);
+  const models = Object.values(project.models).filter((m) => Object.keys(m.assemblies || {}).length);
+  const src = v?.source_model ? project.models[v.source_model] : undefined;
+  if (!v || (!src && !models.length)) return null;
+  const b = v.built_from_model;
+  return (
+    <Section title="From model components" open={!!src}>
+      {src ? (
+        <div className="stack" style={{ gap: 6 }}>
+          <div className="hint">
+            Built from <b>{src.name}</b>{b?.time ? ` ${when(b.time)}` : ""}{b?.fields?.length ? `: ${b.fields.length} values came from its components` : ""}.
+            {b && src.revision !== b.model_revision && " The model has changed since."} Editing values here is fine; updating takes them from the components again.
+          </div>
+          <div className="row"><button className="btn small" onClick={() => setOpen(src.id)}><Icon name="refresh" size={12} />Update from {src.name}</button></div>
+        </div>
+      ) : (
+        <div className="stack" style={{ gap: 6 }}>
+          <div className="hint">Take mass, centre of gravity, wheelbase, brakes and powertrain from a model whose parts are assigned to components:</div>
+          <div className="row wrap" style={{ gap: 6 }}>{models.map((m) => <button key={m.id} className="btn small" onClick={() => setOpen(m.id)}>{m.name}</button>)}</div>
+        </div>
+      )}
+      {open && project.models[open] && <BuildVehicleDialog m={project.models[open]} vid={vid} onClose={() => setOpen(null)} />}
+    </Section>
+  );
+}
+
 function VehicleInspector({ vid }: { vid: string }) {
   const project = useStore((s) => s.project)!;
   const v = (project.vehicles as Record<string, any>)[vid];
@@ -658,7 +706,11 @@ function VehicleInspector({ vid }: { vid: string }) {
           <DeleteButton what="vehicle" name={v.name} dependentsUrl={`/entities/vehicles/${vid}/dependents`} onConfirm={() => api.del(`/entities/vehicles/${vid}`).then(() => set(null))} />
         </div>
       </Section>
+      <BuiltFrom vid={vid} />
       <VehicleEditor vid={vid} />
+      <Section title="Engine sound" open={!!v.sound?.loops?.length}>
+        <EngineSoundPanel vid={vid} />
+      </Section>
       <Section title="Measure from a model" open={false}>
         <MeasureFromModel vid={vid} />
       </Section>

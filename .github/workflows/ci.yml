@@ -43,6 +43,7 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npm run build
+          npm test
       - name: The committed web UI build is current
         run: |
           if [ -n "$(git status --porcelain -- veltr/web/dist)" ]; then

@@ -124,6 +124,35 @@ export interface Component {
   repair?: unknown[];
   group?: string | null;
   wheel?: string | null;
+  assembly?: string | null;
+}
+
+// ------------------------------------------------------------------ vehicle components
+export interface CompSetting {
+  key: string; label: string; default: unknown; unit: string; kind: "float" | "int" | "bool" | "choice" | "text";
+  min: number | null; max: number | null; choices: string[]; choice_labels: string[]; help: string; optional: boolean;
+  show_if: Record<string, unknown[]> | null;
+}
+export interface CompKind {
+  id: string; label: string; short: string; category: string; positions: string[]; position_labels: string[];
+  role: string | null; unsprung: number; structure: boolean; settings: CompSetting[]; description: string;
+}
+export interface CompCatalogue { categories: string[]; kinds: CompKind[]; mass_sources: string[]; occupant_kg: number }
+export interface AssemblyState {
+  id: string; kind: string; position: string | null; name: string; settings: Record<string, any>; category: string;
+  mass_source: "auto" | "solid" | "shell" | "entered"; mass_source_used: string; mass_kg: number | null; shell_thickness_mm: number;
+  cg_mm: number[] | null; notes: string; parts: string[]; mass: number | null; mass_note: string; cg: number[] | null;
+  area: number; open_parts: number; size: number[] | null;
+}
+export interface AssembliesResponse {
+  components: AssemblyState[]; rest: { parts: number; area: number; cg: number[] | null; solid_mass: number | null };
+  bounds: number[][] | null; options: { kerb_mass_kg: number | null; line_pressure_bar: number; rear_pressure_pct: number };
+}
+export interface BuildField { key: string; label: string; value: any; unit: string; scale?: number; source: string; previous: any }
+export interface BuildReport {
+  fields: BuildField[]; warnings: string[]; extra: Record<string, number>; vehicle: string | null;
+  masses: { name: string; kind: string; position: string | null; mass: number; cg_mm: number[] | null; source: string }[];
+  totals: { mass: number; cg_mm: number[] | null; components: number; with_mass: number };
 }
 
 export interface Model {

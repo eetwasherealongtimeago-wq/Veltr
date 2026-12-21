@@ -73,7 +73,7 @@ export function PanelHead({ title, children }: { title: ReactNode; children?: Re
   );
 }
 
-export function Modal({ title, onClose, children, foot }: { title: string; onClose: () => void; children: ReactNode; foot?: ReactNode }) {
+export function Modal({ title, onClose, children, foot, wide }: { title: string; onClose: () => void; children: ReactNode; foot?: ReactNode; wide?: boolean }) {
   useEffect(() => {
     const k = (e: KeyboardEvent) => e.key === "Escape" && onClose();
     window.addEventListener("keydown", k);
@@ -81,7 +81,7 @@ export function Modal({ title, onClose, children, foot }: { title: string; onClo
   }, [onClose]);
   return (
     <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal" role="dialog" aria-modal="true" aria-label={title}>
+      <div className={wide ? "modal wide" : "modal"} role="dialog" aria-modal="true" aria-label={title}>
         <div className="panel-head">
           <span className="title">{title}</span>
           <button className="icon-btn" aria-label="Close" onClick={onClose}><Icon name="x" /></button>
@@ -153,7 +153,7 @@ export function Empty({ title, children }: { title: string; children?: ReactNode
   );
 }
 
-interface Dependent { kind: string; id: string; name?: string }
+interface Dependent { kind: string; id: string; name?: string; note?: string }
 const KIND_LABEL: Record<string, string> = { setups: "Setup", environments: "Environment", studies: "Study", models: "Model", vehicles: "Vehicle", tracks: "Track" };
 
 /**
@@ -190,12 +190,15 @@ export function DeleteButton({ what, name, onConfirm, dependentsUrl, detail, lab
             <div>Delete <b>{name}</b>?</div>
             {detail}
             {dependentsUrl && deps === null && <div className="hint">Checking what uses it</div>}
-            {deps && deps.length > 0 && (
+            {deps && deps.some((d) => !d.note) && (
               <div className="callout warning">
-                Used by {deps.map((d) => `${(KIND_LABEL[d.kind] || d.kind).toLowerCase()} "${d.name || d.id}"`).join(", ")}.
+                Used by {deps.filter((d) => !d.note).map((d) => `${(KIND_LABEL[d.kind] || d.kind).toLowerCase()} "${d.name || d.id}"`).join(", ")}.
                 {" "}They stay, but need a new {what} before they can run again.
               </div>
             )}
+            {deps?.filter((d) => d.note).map((d) => (
+              <div key={d.kind + d.id} className="hint">{KIND_LABEL[d.kind] || d.kind} "{d.name || d.id}" was {d.note}.</div>
+            ))}
           </div>
         </Modal>
       )}

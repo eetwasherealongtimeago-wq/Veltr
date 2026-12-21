@@ -113,6 +113,17 @@ def _air_density(project, setup):
                                  air.get("altitude_m")).density
 
 
+# ------------------------------------------------------------------ engine speed traces (for engine sound playback)
+def engine_rpm(v, speed, gear) -> np.ndarray:
+    """Engine (or motor) speed from road speed and gear, held at idle below it and at the limiter above it."""
+    from ...vehicle.powertrain import RPM_TO_RADS
+    R = v.wheel_radius()
+    ratios = v.powertrain.ratios()
+    g = np.clip(np.asarray(gear, int), 1, len(ratios)) - 1
+    rpm = np.asarray(speed, float) / R * ratios[g] / RPM_TO_RADS
+    return np.clip(rpm, getattr(v.powertrain.unit, "idle_rpm", 0.0), v.powertrain.unit.redline_rpm)
+
+
 # ------------------------------------------------------------------ lap simulation
 def lapsim_run(rc) -> RunOutput:
     from ...vehicle.lapsim import simulate_lap
@@ -128,7 +139,7 @@ def lapsim_run(rc) -> RunOutput:
     t = np.concatenate([[0.0], np.cumsum(np.diff(res.s) / np.maximum(0.5 * (res.v[1:] + res.v[:-1]), 0.1))])
     write_series(rc.path("series.json"), {"s": res.s, "t": t, "v": res.v, "ax": res.ax, "ay": res.ay, "gear": res.gear,
                                           "throttle": res.throttle, "brake": res.brake, "x": res.xy[:, 0], "y": res.xy[:, 1],
-                                          "limit": res.limit})
+                                          "limit": res.limit, "rpm": engine_rpm(v, res.v, res.gear)})
     every = max(1, len(res.s) // 1500)
     sl = slice(None, None, every)
     charts = {
@@ -142,7 +153,7 @@ def lapsim_run(rc) -> RunOutput:
     }
     notes = [x for x in (note, snote) if x] + list(track.meta.get("warnings", []))
     assumptions = list(res.assumptions) + notes
-    return RunOutput(metrics=metrics, summary={**res.summary, "track": {"name": track.name, "length_m": track.length},
+    return RunOutput(metrics=metrics, summary={**res.summary, "engine_trace": True, "track": {"name": track.name, "length_m": track.length},
                                                "map": {"x": res.xy[sl, 0].tolist(), "y": res.xy[sl, 1].tolist(), "v": res.v[sl].tolist()}},
                      assumptions=assumptions, files=["series.json"], charts=charts,
                      insight_ctx={"lap": res, "vehicle": v}, notes=notes,
@@ -191,16 +202,26 @@ def performance_run(rc) -> RunOutput:
 
     # acceleration run (shift time included as a pause in drive force)
     t, s, spd, gear_prev = 0.0, 0.0, 0.0, None
-    T, S, V, GEAR = [0.0], [0.0], [0.0], [1]
+    T, S, V, GEAR, THR = [0.0], [0.0], [0.0], [1], [1.0]
     marks = {}
     while t < p["max_time_s"]:
         a, g = accel(spd, gear_prev or 1)
         if gear_prev is not None and g != gear_prev and p["shift_time_s"] > 0:
             ts = p["shift_time_s"]
             a_coast = -v.resistive_force(spd, rho) / v.mass
+            T.append(t + 1e-6)
+            S.append(s)
+            V.append(spd)
+            GEAR.append(gear_prev)
+            THR.append(0.0)
             spd += a_coast * ts
             s += spd * ts
             t += ts
+            T.append(t)
+            S.append(s)
+            V.append(spd)
+            GEAR.append(g)
+            THR.append(0.0)
         gear_prev = g
         if a <= 1e-3:
             break
@@ -211,6 +232,7 @@ def performance_run(rc) -> RunOutput:
         S.append(s)
         V.append(spd)
         GEAR.append(g)
+        THR.append(1.0)
         for kmh in (60, 100, 160, 200):
             if f"0_{kmh}" not in marks and spd >= kmh / 3.6:
                 marks[f"0_{kmh}"] = t
@@ -248,7 +270,10 @@ def performance_run(rc) -> RunOutput:
     charts = {"accel": chart("Acceleration run", "Time (s)", "Speed (km/h)", [{"name": "Speed", "x": T[::5], "y": np.asarray(V[::5]) * 3.6}]),
               "lateral": chart("Lateral grip vs speed", "Speed (km/h)", "Lateral acceleration (g)",
                                [{"name": "Max lateral", "x": np.linspace(10, max(top, 20), 25) * 3.6, "y": lat}])}
-    return RunOutput(metrics=m, summary={"marks": marks, "top_speed_kmh": top * 3.6, "top_speed_limit": top_limit,
+    every = max(1, len(T) // 4000)
+    write_series(rc.path("series.json"), {"t": T[::every], "s": S[::every], "v": V[::every], "gear": GEAR[::every],
+                                          "throttle": THR[::every], "rpm": engine_rpm(v, V[::every], GEAR[::every])})
+    return RunOutput(metrics=m, files=["series.json"], summary={"engine_trace": True, "marks": marks, "top_speed_kmh": top * 3.6, "top_speed_limit": top_limit,
                                          "braking_100_m": brake100},
                      assumptions=["Point-mass longitudinal dynamics with tyre-limited traction/braking and the powertrain envelope.",
                                   "Rotational inertia of wheels and driveline neglected (times slightly optimistic).",

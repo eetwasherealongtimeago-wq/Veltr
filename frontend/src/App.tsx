@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties, useLayoutEffect } from "react";
+import { copyText, statsText, type StatRow } from "./components/CopyStats";
 import { api } from "./api";
 import { errorToast, useStore, type Workspace } from "./store";
 import { Viewport, ViewportTools, useVp } from "./viewport/Viewport";
@@ -131,6 +132,12 @@ function TopBar({ ws }: { ws: WorkspaceDef }) {
   const running = active.filter((j) => j.status === "running");
   const lead = running[0];
   const save = () => api.post("/project/save", {}).then(() => useStore.getState().toast("Project saved")).catch(errorToast);
+  const copyAll = () => api.get<{ title: string; rows: StatRow[] }>("/project/stats")
+    .then(async (r) => {
+      await copyText(statsText(r.title, r.rows));
+      useStore.getState().toast(`Copied ${r.rows.filter((x) => x[2] != null).length} statistics to the clipboard`);
+    })
+    .catch(errorToast);
   return (
     <header className="topbar">
       <div className="brand"><Logo />Veltr</div>
@@ -152,6 +159,11 @@ function TopBar({ ws }: { ws: WorkspaceDef }) {
       {updates?.available && updates.latest?.asset && (
         <button className="top-jobs top-update" onClick={() => openSettings("updates")} title={`Veltr ${updates.latest.version} is available`}>
           <span className="set-dot" />{updates.phase === "ready" ? "Update ready to install" : "Update available"}
+        </button>
+      )}
+      {project && (
+        <button className="top-jobs" onClick={copyAll} title="Copy all statistics: every vehicle, model, track and run result, as a table for a spreadsheet">
+          <Icon name="copy" />
         </button>
       )}
       {project && (
