@@ -5,6 +5,7 @@ import numpy as np
 
 from ...analytics.metrics import Metric, lap
 from ...cfd import atmosphere
+from ...vehicle import scenarios as S
 from ..results import chart, write_series
 from . import Param, RunOutput, SimType, register
 
@@ -15,7 +16,7 @@ def vehicle_from(rc_or_project, setup, params=None):
     project = getattr(rc_or_project, "project", rc_or_project)
     vid = setup.get("vehicle")
     if not vid or vid not in project.data["vehicles"]:
-        raise ValueError("choose a vehicle (Vehicles panel) for this simulation")
+        raise ValueError("choose a vehicle for this simulation (Environment workspace, Vehicles)")
     vd = dict(project.data["vehicles"][vid])
     v = Vehicle.from_dict({k: x for k, x in vd.items() if k not in ("id", "created", "modified", "hardpoints_front", "hardpoints_rear")})
     src_run = (params or {}).get("aero_from_run") or setup.get("aero_from_run")
@@ -58,7 +59,7 @@ def apply_aero_from_run(project, v, rid: str) -> str:
 
 
 def track_from(project, setup, params):
-    from ...vehicle.lapsim import TRACKS, Track, closed_circuit
+    from ...vehicle.lapsim import TRACKS, Track, auto_free, closed_circuit
     tid = setup.get("track") or params.get("track")
     if tid in TRACKS:
         return TRACKS[tid]()
@@ -69,15 +70,40 @@ def track_from(project, setup, params):
     if kind == "builtin":
         return TRACKS[t["builtin"]]()
     if kind == "segments":
-        segs = [tuple(s) for s in t["segments"]]
-        if t.get("closed", True) and t.get("free"):
-            return closed_circuit(t.get("name", tid), segs, free=tuple(t["free"]), ds=t.get("ds", 1.0))
+        segs = list(t["segments"])
+        if not segs:
+            raise ValueError(f"track {t.get('name', tid)} has no segments")
+        if t.get("closed", True) and (t.get("free") or t.get("auto_close")):
+            free = tuple(t["free"]) if t.get("free") else auto_free(segs)
+            tr = closed_circuit(t.get("name", tid), segs, free=free, ds=t.get("ds", 1.0))
+            tr.width = t.get("width", 12.0)
+            return tr
         return Track.from_segments(t.get("name", tid), segs, ds=t.get("ds", 1.0), closed=t.get("closed", True), width=t.get("width", 12.0))
     tr = Track(t.get("name", tid), np.asarray(t["x"], float), np.asarray(t["y"], float),
                None if t.get("z") is None else np.asarray(t["z"], float),
                None if t.get("bank") is None else np.radians(np.asarray(t["bank"], float)),
                width=t.get("width", 12.0), closed=t.get("closed", True))
     return tr
+
+
+SURFACE_LABELS = {k: s["name"] for k, s in S.SURFACES.items()}
+
+
+def surface_params(group: str = "Road") -> list[Param]:
+    return [Param("surface", "dry_asphalt", "Road surface", kind="choice", choices=list(S.SURFACES), choice_labels=SURFACE_LABELS,
+                  group=group, help="Scales the tyre's grip and rolling resistance by typical values for the surface."),
+            Param("mu_scale", 0.0, "Grip scale override (0 = typical for the surface)", "x dry", min=0.0, max=1.5, advanced=True,
+                  group=group, help="Measured or assumed friction relative to dry asphalt, if you know it.")]
+
+
+def apply_surface(v, p):
+    """The vehicle on the run's road surface, and a note for the assumptions (None on dry asphalt at the default grip)."""
+    key = p.get("surface") or "dry_asphalt"
+    scale = p.get("mu_scale") or None
+    if key == "dry_asphalt" and not scale:
+        return v, None
+    v2, s = S.with_surface(v, key, scale)
+    return v2, S.surface_note(s)
 
 
 def _air_density(project, setup):
@@ -92,6 +118,7 @@ def lapsim_run(rc) -> RunOutput:
     from ...vehicle.lapsim import simulate_lap
     p = rc.params
     v, vd, note = vehicle_from(rc, rc.setup, p)
+    v, snote = apply_surface(v, p)
     track = track_from(rc.project, rc.setup, p)
     rho = _air_density(rc.project, rc.setup)
     rc.progress(0.1, f"Simulating {track.name}")
@@ -113,11 +140,12 @@ def lapsim_run(rc) -> RunOutput:
         "gear": chart("Gear", "Distance (m)", "Gear", [{"name": "Gear", "x": res.s[sl], "y": res.gear[sl]}], step=True),
         "gg": chart("g-g diagram", "Lateral (g)", "Longitudinal (g)", [{"name": "Lap", "x": res.ay[sl] / 9.81, "y": res.ax[sl] / 9.81}], kind="scatter"),
     }
-    assumptions = list(res.assumptions) + ([note] if note else [])
+    notes = [x for x in (note, snote) if x] + list(track.meta.get("warnings", []))
+    assumptions = list(res.assumptions) + notes
     return RunOutput(metrics=metrics, summary={**res.summary, "track": {"name": track.name, "length_m": track.length},
                                                "map": {"x": res.xy[sl, 0].tolist(), "y": res.xy[sl, 1].tolist(), "v": res.v[sl].tolist()}},
                      assumptions=assumptions, files=["series.json"], charts=charts,
-                     insight_ctx={"lap": res, "vehicle": v}, notes=[note] if note else [],
+                     insight_ctx={"lap": res, "vehicle": v}, notes=notes,
                      viewport={"track_map": True})
 
 
@@ -127,6 +155,7 @@ register(SimType(
     description="Lap time, speed trace, gear use and limiting factor around a track for a vehicle definition, optionally with "
                 "drag/downforce measured by an aero run.",
     params=[Param("ds", 2.0, "Distance step", "m", min=0.25, max=10), Param("vmax_kmh", 0.0, "Speed limit (0 = none)", "km/h", min=0),
+            *surface_params(),
             Param("aero_from_run", "", "Aero coefficients from run", kind="text",
                   help="Run id of an aero simulation; replaces the vehicle's Cd/Cl with the measured values.")],
     presets={"preview": {"ds": 4.0}, "standard": {"ds": 2.0}, "high": {"ds": 0.5}},
@@ -142,6 +171,8 @@ def performance_run(rc) -> RunOutput:
     from ...vehicle.model import G
     p = rc.params
     v, vd, note = vehicle_from(rc, rc.setup, p)
+    v, snote = apply_surface(v, p)
+    note = " ".join(x for x in (note, snote) if x) or None
     rho = _air_density(rc.project, rc.setup)
     R = v.wheel_radius()
     dt = p["dt"]
@@ -232,6 +263,7 @@ register(SimType(
     params=[Param("dt", 0.005, "Time step", "s", min=1e-4, max=0.05, advanced=True),
             Param("shift_time_s", 0.15, "Gear-shift time", "s", min=0, max=1.0),
             Param("max_time_s", 60.0, "Maximum run time", "s", min=5, max=600, advanced=True),
+            *surface_params(),
             Param("aero_from_run", "", "Aero coefficients from run", kind="text")],
     presets={"preview": {"dt": 0.02}, "standard": {"dt": 0.005}, "high": {"dt": 0.001}},
     estimate=lambda project, setup, p: {"seconds": 1.0, "memory_bytes": 2e7}, resource="light", needs=("vehicle",),
@@ -326,6 +358,8 @@ def brakes_run(rc) -> RunOutput:
     from ...vehicle.thermal_roms import BrakeDisc, brake_power_from_lap
     p = rc.params
     v, vd, note = vehicle_from(rc, rc.setup, p)
+    v, snote = apply_surface(v, p)
+    note = " ".join(x for x in (note, snote) if x) or None
     track = track_from(rc.project, rc.setup, p)
     rho = _air_density(rc.project, rc.setup)
     res = simulate_lap(v, track, ds=2.0, rho=rho)
@@ -361,7 +395,8 @@ register(SimType(
     solver="Veltr brake disc ROM + QSS lap", status="experimental",
     description="Disc temperature build-up over consecutive laps from the lap simulation's braking power.",
     params=[Param("laps", 5, "Laps", kind="int", min=1, max=100), Param("initial_temp_c", 40.0, "Initial disc temperature", "°C"),
-            Param("ambient_c", 25.0, "Ambient temperature", "°C"), Param("aero_from_run", "", "Aero coefficients from run", kind="text")],
+            Param("ambient_c", 25.0, "Ambient temperature", "°C"), *surface_params(),
+            Param("aero_from_run", "", "Aero coefficients from run", kind="text")],
     presets={}, estimate=lambda project, setup, p: {"seconds": 1.0 + 0.2 * p["laps"], "memory_bytes": 5e7}, resource="light",
     needs=("vehicle", "track"), insight_kinds=("vehicle",), version="1",
     validation="Cooling against the analytic exponential decay within 0.2% (tests/test_vehicle.py); correlation itself ±25%."))

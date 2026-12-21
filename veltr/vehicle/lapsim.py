@@ -24,6 +24,30 @@ import numpy as np
 from .model import G, Vehicle
 
 
+def segment_tuple(seg) -> tuple:
+    """A track segment as ("straight", length, grade_pct, bank_deg) or ("corner", radius, angle_deg, grade_pct, bank_deg)."""
+    if isinstance(seg, dict):
+        kind = seg.get("type") or seg.get("kind")
+        if kind == "straight":
+            seg = ("straight", seg["length"], seg.get("grade", 0.0), seg.get("bank", 0.0))
+        elif kind == "corner":
+            seg = ("corner", seg["radius"], seg["angle"], seg.get("grade", 0.0), seg.get("bank", 0.0))
+        else:
+            raise ValueError(f"track segment type must be straight or corner, not {kind!r}")
+    seg = list(seg)
+    if not seg or seg[0] not in ("straight", "corner"):
+        raise ValueError(f"track segment must start with 'straight' or 'corner': {seg!r}")
+    n = 4 if seg[0] == "straight" else 5
+    if len(seg) < n - 2 or len(seg) > n:
+        raise ValueError(f"track segment {seg!r} has the wrong number of values")
+    vals = [float(v) for v in seg[1:]] + [0.0] * (n - len(seg))
+    if vals[0] < 0 or (seg[0] == "corner" and vals[0] <= 0):
+        raise ValueError(f"track segment {seg!r}: length must not be negative and radius must be positive")
+    if abs(vals[-2]) > 40 or abs(vals[-1]) > 45:
+        raise ValueError(f"track segment {seg!r}: grade must be within ±40% and bank within ±45°")
+    return (seg[0], *vals)
+
+
 @dataclass
 class Track:
     name: str
@@ -37,19 +61,28 @@ class Track:
 
     @classmethod
     def from_segments(cls, name: str, segments: list, ds: float = 1.0, closed: bool = True, width: float = 12.0) -> "Track":
-        """Build a centreline from ("straight", length) and ("corner", radius, angle_deg) segments.
+        """Build a centreline from straight and corner segments.
 
-        Positive corner angle turns left.
+        A segment is ``("straight", length[, grade_pct[, bank_deg]])`` or ``("corner", radius, angle_deg[, grade_pct[,
+        bank_deg]])``, or the same as a dict (``{"type": "corner", "radius": 40, "angle": 90, "grade": 3, "bank": 5}``).
+        Positive corner angle turns left. Grade is in percent (+ climbs). Bank on a corner is in degrees, positive tilting the
+        road into the turn; on a straight, positive raises the right-hand edge. Elevation on a closed track that does not
+        come back to its start is spread evenly over the lap, with a warning.
         """
-        x, y, h = [0.0], [0.0], 0.0
-        for seg in segments:
-            if seg[0] == "straight":
-                n = max(int(np.ceil(seg[1] / ds)), 1)
+        segs = [segment_tuple(sg) for sg in segments]
+        x, y, z, bk, h = [0.0], [0.0], [0.0], [None], 0.0
+        for sg in segs:
+            if sg[0] == "straight":
+                length, grade, bank = sg[1], sg[2], sg[3]
+                n = max(int(np.ceil(length / ds)), 1)
                 for _ in range(n):
-                    x.append(x[-1] + seg[1] / n * np.cos(h))
-                    y.append(y[-1] + seg[1] / n * np.sin(h))
+                    x.append(x[-1] + length / n * np.cos(h))
+                    y.append(y[-1] + length / n * np.sin(h))
+                    z.append(z[-1] + length / n * grade / 100)
+                    bk.append(bank)
             else:
-                R, ang = float(seg[1]), np.radians(seg[2])
+                R, ang, grade = float(sg[1]), np.radians(sg[2]), sg[3]
+                bank = sg[4] * (1.0 if ang >= 0 else -1.0)  # into the turn -> track convention (+ raises the right edge)
                 length = R * abs(ang)
                 n = max(int(np.ceil(length / ds)), 1)
                 dh = ang / n
@@ -58,11 +91,25 @@ class Track:
                     step = 2 * R * np.sin(abs(dh) / 2)
                     x.append(x[-1] + step * np.cos(h))
                     y.append(y[-1] + step * np.sin(h))
+                    z.append(z[-1] + length / n * grade / 100)
+                    bk.append(bank)
                     h += dh / 2
-        x, y = np.array(x), np.array(y)
+        bk[0] = bk[1] if len(bk) > 1 else 0.0
+        x, y, z, bk = np.array(x), np.array(y), np.array(z), np.array(bk, float)
+        meta = {"segments": [list(sg) for sg in segs]}
+        warnings = []
         if closed and np.hypot(x[-1] - x[0], y[-1] - y[0]) < ds * 0.6:
-            x, y = x[:-1], y[:-1]
-        return cls(name, x, y, closed=closed, width=width, meta={"segments": segments})
+            if abs(z[-1] - z[0]) > 0.01:
+                L = np.concatenate([[0.0], np.cumsum(np.hypot(np.diff(x), np.diff(y)))])
+                warnings.append(f"The climbs and descents end {z[-1] - z[0]:+.1f} m from the start height; the difference is "
+                                "spread evenly over the lap so the track closes.")
+                z = z - (z[-1] - z[0]) * L / max(L[-1], 1e-9)
+            x, y, z, bk = x[:-1], y[:-1], z[:-1], bk[:-1]
+        if warnings:
+            meta["warnings"] = warnings
+        hilly = bool(np.any(np.abs(z) > 1e-9))
+        banked = bool(np.any(bk != 0))
+        return cls(name, x, y, z if hilly else None, np.radians(bk) if banked else None, closed=closed, width=width, meta=meta)
 
     def resampled(self, ds: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Arc length, curvature, grade, banking and (x, y) at a uniform spacing."""
@@ -119,10 +166,10 @@ def closed_circuit(name: str, segments: list, free: tuple = (0, 2), ds: float = 
     Corner angles must sum to +/-360 degrees. ``free`` are indices of the two
     straights whose lengths are adjusted.
     """
-    total = sum(sg[2] for sg in segments if sg[0] == "corner")
+    segs = [list(segment_tuple(sg)) for sg in segments]
+    total = sum(sg[2] for sg in segs if sg[0] == "corner")
     if abs(abs(total) - 360.0) > 1e-6:
         raise ValueError(f"corner angles sum to {total} deg; a closed circuit needs +/-360")
-    segs = [list(sg) for sg in segments]
 
     def end_point(sg_list):
         t = Track.from_segments("tmp", [tuple(x) for x in sg_list], ds=ds, closed=False)
@@ -147,6 +194,28 @@ def closed_circuit(name: str, segments: list, free: tuple = (0, 2), ds: float = 
     t = Track.from_segments(name, [tuple(x) for x in segs], ds=ds, closed=True)
     t.meta["closure_error_m"] = float(np.hypot(*end_point(segs)))
     return t
+
+
+def auto_free(segments: list) -> tuple[int, int]:
+    """Two straights whose lengths can close a loop: the first pair far from parallel (and not too short)."""
+    segs = [segment_tuple(sg) for sg in segments]
+    heads, h = [], 0.0
+    for i, sg in enumerate(segs):
+        if sg[0] == "straight":
+            heads.append((i, h))
+        else:
+            h += np.radians(sg[2])
+    best = None
+    for k, (i, hi) in enumerate(heads):
+        for j, hj in heads[k + 1:]:
+            q = abs(np.sin(hi - hj))
+            if q > 0.5:
+                return (i, j)
+            if best is None or q > best[0]:
+                best = (q, (i, j))
+    if best is None or best[0] < 0.05:
+        raise ValueError("closing the loop needs two straights that are not parallel")
+    return best[1]
 
 
 def handling_circuit() -> Track:

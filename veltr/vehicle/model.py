@@ -96,6 +96,10 @@ class Vehicle:
     arb_front: float = 600.0  # N m/deg (at the wheels)
     arb_rear: float = 300.0
     damping_ratio: float = 0.35
+    unsprung_mass_front: float = 40.0  # kg per corner (wheel, tyre, brake, hub, part of the links)
+    unsprung_mass_rear: float = 42.0
+    bump_travel_front: float = 0.08  # m of wheel travel to the bump stop from static
+    bump_travel_rear: float = 0.09
     max_steer_deg: float = 32.0
     steering_ratio: float = 14.0
     brake_bias_front: float = 0.62
@@ -131,9 +135,13 @@ class Vehicle:
         return float(self.tire_rear.effective_rolling_radius(self.mass * G / 4))
 
     # ----------------------------------------------------------------- axle limits
-    def wheel_loads(self, ax: float, ay: float, speed: float, rho: float = 1.204, rh=None) -> np.ndarray:
-        """Quasi-static wheel loads [FL, FR, RL, RR] for accelerations ax (+ forward), ay (+ left)."""
-        W = self.mass * G
+    def wheel_loads(self, ax: float, ay: float, speed: float, rho: float = 1.204, rh=None, gz: float = G) -> np.ndarray:
+        """Quasi-static wheel loads [FL, FR, RL, RR] for accelerations ax (+ forward), ay (+ left).
+
+        ``gz`` is the acceleration pressing the car onto the road (g on the flat; g cos(grade) on a hill,
+        more on a banked turn); ``ax`` and ``ay`` are the accelerations the tyres react, in the road plane.
+        """
+        W = self.mass * gz
         aero = self.aero.forces(speed, rho, **(rh or {}))
         Ff = W * self.weight_front + aero["downforce_front"] - self.mass * ax * self.cg_height / self.wheelbase
         Fr = W * (1 - self.weight_front) + aero["downforce_rear"] + self.mass * ax * self.cg_height / self.wheelbase

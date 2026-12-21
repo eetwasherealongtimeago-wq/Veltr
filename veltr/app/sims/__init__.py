@@ -38,6 +38,7 @@ class Param:
     max: float | None = None
     choices: list | None = None
     help: str = ""
+    choice_labels: dict | None = None  # value -> what the UI shows
     advanced: bool = False
     group: str = "General"
 
@@ -109,7 +110,7 @@ _loaded = False
 def _load():
     global _loaded
     if not _loaded:
-        from . import aero, solid, vehicle  # noqa: F401  (registration side effects)
+        from . import aero, roads, solid, vehicle  # noqa: F401  (registration side effects)
         _loaded = True
 
 

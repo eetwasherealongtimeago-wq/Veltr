@@ -359,6 +359,82 @@ def vehicle_rules(metrics: dict, ctx: dict) -> list[Insight]:
                 [Suggestion("Shorten the upper arm or raise its inner pivot", "Creates negative camber gain in bump.",
                             "Better outer-tyre contact in roll", ["Roll centre height changes"], "Kinematics sweep")],
                 impact=0.6))
+    cor = ctx.get("cornering")
+    if cor:
+        K = cor.get("understeer_deg_per_g")
+        vc = cor.get("critical_speed")
+        if K is not None and np.isfinite(K) and K < -0.05:
+            out.append(Insight(
+                "vehicle.oversteer", "vehicle", "warning", "The car oversteers in steady cornering",
+                "As cornering builds the driver has to take steering off, and above the critical speed the car needs constant "
+                "correction to stay on line.",
+                f"Understeer gradient {K:+.2f} deg/g (negative = oversteer)" + (f"; critical speed {vc * 3.6:.0f} km/h." if vc else ".")
+                + " Most road cars are set up with a small positive gradient.",
+                [_ev("understeer gradient", K, "deg/g")] + ([_ev("critical speed", vc * 3.6, "km/h")] if vc else []),
+                [Suggestion("Shift roll stiffness forward (stiffer front anti-roll bar or softer rear)",
+                            "More of the load transfer goes through the front tyres, which lowers their combined grip relative to the rear.",
+                            "Understeer gradient moves towards positive", ["Slower turn-in", "More front tyre wear"], "Cornering simulation"),
+                 Suggestion("Move mass forward or fit grippier or wider rear tyres",
+                            "The rear axle then needs a smaller share of its grip for the same cornering force.",
+                            "More stable balance", ["Packaging", "Less traction for front-drive cars"], "Cornering simulation")],
+                impact=0.7))
+        if str(cor.get("reason", "")).startswith("rear"):
+            out.append(Insight(
+                "vehicle.limit_oversteer", "vehicle", "advisory", "At the limit the rear tyres let go first",
+                "Pushed past the limit on this corner the car will spin rather than run wide, which most drivers find harder to catch.",
+                f"On a {cor.get('radius', 0):g} m radius the rear axle reaches its grip first at {cor.get('limit_kmh', 0):.0f} km/h.",
+                [_ev("limit speed", cor.get("limit_kmh"), "km/h")],
+                [Suggestion("Rebalance roll stiffness towards the front, or add rear grip",
+                            "The front axle should saturate first for a forgiving limit.", "Limit understeer instead of oversteer",
+                            ["A little less peak cornering speed"], "Cornering simulation")],
+                impact=0.5))
+        elif cor.get("reason") == "inside wheel lifts":
+            out.append(Insight(
+                "vehicle.wheel_lift", "vehicle", "advisory", "The inside wheel lifts before the tyres reach their grip",
+                "The car runs out of load on its inside wheels before it runs out of grip, so it is close to tipping or "
+                "the anti-roll bars carry too much of the load transfer.",
+                f"On a {cor.get('radius', 0):g} m radius an inside wheel reaches zero load at {cor.get('limit_kmh', 0):.0f} km/h.",
+                [_ev("limit speed", cor.get("limit_kmh"), "km/h")],
+                [Suggestion("Lower the centre of gravity or widen the track", "Both reduce the lateral load transfer.",
+                            "Wheels stay loaded to a higher lateral acceleration", ["Packaging"], "Cornering simulation")],
+                impact=0.6))
+    ride = ctx.get("ride")
+    if ride:
+        if ride.get("flags"):
+            out.append(Insight(
+                "vehicle.ride_limits", "vehicle", "warning", "Wheels leave the road or the suspension reaches its stop",
+                "Over the road or obstacles you tested, the tyres lose contact or the suspension runs out of travel, which "
+                "costs grip and braking and is felt as a harsh hit.",
+                " ".join(ride["flags"]) + " Point contact overstates sharp edges, so check with a test or a finer tyre model.",
+                [], [Suggestion("More bump travel, softer springs with more damping, or less unsprung mass",
+                                "Keeps the wheel following the road and the suspension off its stop.",
+                                "Fewer contact losses and bump-stop hits", ["Body control and ride height"], "Ride simulation")],
+                impact=0.6))
+        tr = ride.get("tyre_rms_pct")
+        if tr is not None and tr > 30:
+            out.append(Insight(
+                "vehicle.ride_grip", "vehicle", "advisory", "Large tyre-load variation on this road",
+                "The tyre load swings so much that grip on this road is noticeably lower than on a smooth one.",
+                f"RMS dynamic tyre load {tr:.0f}% of the static load on a class {ride.get('road_class')} road at "
+                f"{ride.get('speed_kmh', 0):g} km/h. A common rule of thumb treats more than about 30% as a noticeable loss of grip and braking.",
+                [_ev("dynamic tyre load RMS", tr, "%")],
+                [Suggestion("Tune damping near the wheel-hop frequency, or reduce unsprung mass",
+                            "Wheel hop is what makes the tyre load swing.", "Lower tyre-load variation",
+                            ["Ride comfort may change"], "Ride simulation")],
+                impact=0.4))
+    hills = ctx.get("hills")
+    if hills and hills.get("park_down") is not None and hills["park_down"] < 0.20:
+        out.append(Insight(
+            "vehicle.parking_brake", "vehicle", "warning", "Parking brake may not hold the car on a 20% slope",
+            "Passenger-car brake regulations (UN R13-H) ask the parking brake to hold the laden car on a 20% slope "
+            "facing up and down.",
+            f"Holds {100 * hills['park_up']:.0f}% facing uphill and {100 * hills['park_down']:.0f}% facing downhill with the "
+            f"{hills.get('parking_brake', 'rear')} wheels braked. This is an engineering estimate, not a type-approval test.",
+            [_ev("hold facing downhill", 100 * hills["park_down"], "%")],
+            [Suggestion("Brake more wheels or raise the parking brake's holding torque",
+                        "Facing downhill the load moves off the rear axle, so a rear-only brake loses grip first.",
+                        "Higher hold grade", ["Cost and packaging"], "Hills simulation")],
+            impact=0.6))
     brake_T = ctx.get("brake_peak_temp")
     if brake_T is not None and brake_T > ctx.get("brake_max_temp", 700.0):
         out.append(Insight(

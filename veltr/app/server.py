@@ -360,6 +360,41 @@ def create_app(state: AppState | None = None, require_token: bool = True) -> Fas
     def duplicate_entity(kind: str, eid: str, body: dict = Body(default={})):
         return J(proj().duplicate(_kind(kind), eid, body.get("name")))
 
+    # ---------------------------------------------------------------- vehicles and tracks
+    @app.get("/api/vehicles/templates")
+    def vehicle_templates():
+        from ..vehicle.templates import template_list
+        return J({"templates": template_list()})
+
+    @app.post("/api/vehicles")
+    def new_vehicle(body: dict = Body(default={})):
+        from ..vehicle.templates import from_template
+        v = from_template(body.get("template") or "coupe")
+        d = v.to_dict()
+        if body.get("name"):
+            d["name"] = str(body["name"])
+        return J(proj().add("vehicles", d, prefix="v"))
+
+    @app.get("/api/vehicles/{vid}/characteristics")
+    def vehicle_characteristics(vid: str):
+        from ..vehicle.templates import characteristics
+        from .sims.vehicle import vehicle_from
+        p = proj()
+        v, _, _ = vehicle_from(p, {"vehicle": vid})
+        return J(characteristics(v))
+
+    @app.get("/api/tracks/{tid}/geometry")
+    def track_geometry(tid: str):
+        from .sims.vehicle import track_from
+        t = track_from(proj(), {"track": tid}, {})
+        L = t.length
+        s, kappa, grade, bank, xy = t.resampled(max(0.5, L / 1500))
+        z = np.interp(s, *_track_s_z(t)) if t.z is not None else np.zeros_like(s)
+        return J({"name": t.name, "length_m": L, "closed": t.closed, "width": t.width, "s": s, "x": xy[:, 0], "y": xy[:, 1], "z": z,
+                  "grade_pct": 100 * grade, "bank_deg": np.degrees(bank), "curvature": kappa,
+                  "warnings": t.meta.get("warnings", []), "closure_error_m": t.meta.get("closure_error_m"),
+                  "climb_m": float(np.clip(np.diff(z), 0, None).sum()), "segments": t.meta.get("segments")})
+
     # ---------------------------------------------------------------- models
     def _import_job(src, name, unit, model_id, cleanup: str | None, split: str | None = None):
         p = proj()
@@ -765,6 +800,14 @@ def create_app(state: AppState | None = None, require_token: bool = True) -> Fas
                                 "Run <code>npm install && npm run build</code> in <code>frontend/</code>.</p></body>")
 
     return app
+
+
+def _track_s_z(t):
+    """Arc length and height of a track's points (closed tracks repeat the first point at the end)."""
+    x, y, z = t.x, t.y, t.z
+    if t.closed:
+        x, y, z = (np.append(a, a[0]) for a in (x, y, z))
+    return np.concatenate([[0.0], np.cumsum(np.hypot(np.diff(x), np.diff(y)))]), z
 
 
 def _get(q: queue.Queue, timeout: float):
