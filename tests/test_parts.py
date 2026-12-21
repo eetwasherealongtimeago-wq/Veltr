@@ -309,6 +309,7 @@ def test_step_free_surfaces_become_separate_bodies(tmp_path):
     import gmsh
     gmsh.initialize()
     gmsh.option.setNumber("General.Terminal", 0)
+    gmsh.option.setString("Geometry.OCCTargetUnit", "MM")  # OpenCASCADE keeps this per process: write millimetres
     gmsh.model.add("s")
     gmsh.model.occ.addBox(0, 0, 0, 10, 10, 10)
     gmsh.model.occ.addRectangle(50, 0, 0, 20, 10)
@@ -319,10 +320,8 @@ def test_step_free_surfaces_become_separate_bodies(tmp_path):
     gmsh.finalize()
     r = io.load(fn)
     assert len(r.components) == 3
-    # OpenCASCADE keeps its STEP unit setting for the whole process, so compare with the box in the same file
-    box = r.components[0].mesh.area  # 6 faces of 10 x 10
-    areas = sorted(c.mesh.area / box for c in r.components[1:])
-    assert areas == pytest.approx([200 / 600, 200 / 600], rel=1e-6)
+    areas = sorted(c.mesh.area for c in r.components[1:])
+    assert areas == pytest.approx([2e-4, 2e-4], rel=1e-6)  # 20 x 10 mm each
     assert all(c.name.startswith("Surface body") for c in r.components[1:])
 
 

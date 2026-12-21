@@ -190,7 +190,7 @@ def gmsh_mesh(sources: list, size: float | None = None, order: int = 2, size_min
                 gmsh.model.geo.synchronize()
                 vol_tags.append(vt)
             else:
-                gmsh.option.setNumber("Geometry.OCCTargetUnit", "M")
+                gmsh.option.setString("Geometry.OCCTargetUnit", "M")
                 ents = gmsh.model.occ.importShapes(str(src))
                 gmsh.model.occ.synchronize()
                 vols = [t for d, t in ents if d == 3]

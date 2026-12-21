@@ -91,6 +91,7 @@ def test_step_import_units_and_parts(tmp_path):
     import gmsh
     gmsh.initialize()
     gmsh.option.setNumber("General.Terminal", 0)
+    gmsh.option.setString("Geometry.OCCTargetUnit", "MM")  # OpenCASCADE keeps this per process: write millimetres
     gmsh.model.add("a")
     gmsh.model.occ.addBox(0, 0, 0, 100, 50, 20)
     gmsh.model.occ.addCylinder(150, 25, 0, 0, 0, 40, 10)
@@ -103,3 +104,22 @@ def test_step_import_units_and_parts(tmp_path):
     vols = sorted(c.mesh.volume for c in r.components)
     assert vols[1] == pytest.approx(1e-4, rel=1e-3)  # 100x50x20 mm box in m^3
     assert vols[0] == pytest.approx(np.pi * 0.01 ** 2 * 0.04, rel=1e-2)
+
+
+@pytest.mark.skipif(not io.gmsh_available(), reason="gmsh not installed")
+def test_volume_mesh_from_step(tmp_path):
+    """Solid FEA meshes STEP files straight from the exact geometry, in metres."""
+    import gmsh
+
+    from veltr.meshing.tet import gmsh_mesh
+    gmsh.initialize()
+    gmsh.option.setNumber("General.Terminal", 0)
+    gmsh.option.setString("Geometry.OCCTargetUnit", "MM")
+    gmsh.model.add("b")
+    gmsh.model.occ.addBox(0, 0, 0, 100, 50, 20)
+    gmsh.model.occ.synchronize()
+    p = str(tmp_path / "box.step")
+    gmsh.write(p)
+    gmsh.finalize()
+    sm = gmsh_mesh([("box", p)], size=0.01, order=1)
+    assert sm.element_volumes().sum() == pytest.approx(1e-4, rel=1e-6)
