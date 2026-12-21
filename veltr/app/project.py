@@ -671,6 +671,8 @@ class Project:
                    (kind == "environments" and s.get("environment") == eid)
             if used:
                 out.append({"kind": "setups", "id": s["id"], "name": s.get("name")})
+        if kind == "setups":
+            out += [{"kind": "studies", "id": x["id"], "name": x.get("name")} for x in self.data["studies"].values() if x.get("setup") == eid]
         return out
 
     def add_model_meshes(self, name: str, components: list[tuple[str, TriMesh]], role_hints: dict | None = None,

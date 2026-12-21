@@ -48,7 +48,7 @@ function Field({ p, value, changed, onCommit, onReset }: { p: Param; value: any;
   } else if (p.kind === "choice") {
     input = (
       <select id={id} value={String(value)} onChange={(e) => onCommit(e.target.value)}>
-        {(p.choices || []).map((c) => <option key={c} value={c}>{c}</option>)}
+        {(p.choices || []).map((c) => <option key={c} value={c}>{p.choice_labels?.[c] ?? c}</option>)}
       </select>
     );
   } else if (p.kind === "float" || p.kind === "int") {

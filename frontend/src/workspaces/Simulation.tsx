@@ -5,7 +5,8 @@ import { CATEGORY_LABEL, useFetch, useSimType } from "../hooks";
 import { poseMatrix, useModelMeshes } from "../viewport/content";
 import { useScene, useVp } from "../viewport/Viewport";
 import { Icon } from "../components/Icon";
-import { Empty, Modal, RunState, Section, SimStatus } from "../components/ui";
+import { DeleteButton, Empty, Modal, RunState, Section, SimStatus } from "../components/ui";
+import { showVehicle } from "./Vehicles";
 import { ParamForm, PresetPicker } from "../components/ParamForm";
 import { bytes, duration, fmt, when } from "../viz/format";
 import { modelVersion } from "./Model";
@@ -152,7 +153,12 @@ function NewSetup({ onClose }: { onClose: () => void }) {
             </select>
           </>
         )}
-        {missing.length > 0 && <div className="help err">This analysis needs {missing.join(" and ")}: add {missing.length > 1 ? "them" : "one"} first.</div>}
+        {missing.length > 0 && (
+          <div className="help err">
+            This analysis needs {missing.join(" and ")}: add {missing.length > 1 ? "them" : "one"} first.
+            {missing.includes("vehicle") && <> <button className="btn small" onClick={() => { onClose(); useStore.getState().setWorkspace("vehicles"); }}>Create a vehicle</button></>}
+          </div>
+        )}
       </div>
     </Modal>
   );
@@ -389,7 +395,8 @@ function SimInspector() {
         <div className="row" style={{ marginTop: 8 }}>
           <RunButton s={s} small />
           <button className="btn small" onClick={() => api.post<Setup>(`/entities/setups/${s.id}/duplicate`, {}).then((n) => select({ setup: n.id })).catch(errorToast)}><Icon name="copy" size={12} />Duplicate</button>
-          <button className="btn small danger" onClick={() => api.del(`/entities/setups/${s.id}`).catch(errorToast)}><Icon name="trash" size={12} />Delete</button>
+          <DeleteButton what="setup" name={s.name} dependentsUrl={`/entities/setups/${s.id}/dependents`} onConfirm={() => api.del(`/entities/setups/${s.id}`)}
+            detail={<div className="hint">Its runs stay in Analytics.</div>} />
         </div>
       </Section>
       <Section title="Inputs">
@@ -462,7 +469,7 @@ function SimInspector() {
         </div>
       </Section>
       {s.vehicle && (
-        <Section title="Vehicle" open={false}>
+        <Section title="Vehicle" open={false} right={<button className="btn small" onClick={() => showVehicle(s.vehicle!)}>Open in Vehicles</button>}>
           <VehicleEditor vid={s.vehicle} />
         </Section>
       )}

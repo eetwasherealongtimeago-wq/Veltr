@@ -16,7 +16,7 @@ def vehicle_from(rc_or_project, setup, params=None):
     project = getattr(rc_or_project, "project", rc_or_project)
     vid = setup.get("vehicle")
     if not vid or vid not in project.data["vehicles"]:
-        raise ValueError("choose a vehicle for this simulation (Environment workspace, Vehicles)")
+        raise ValueError("choose a vehicle for this simulation (create one in the Vehicles workspace, then pick it in the setup)")
     vd = dict(project.data["vehicles"][vid])
     v = Vehicle.from_dict({k: x for k, x in vd.items() if k not in ("id", "created", "modified", "hardpoints_front", "hardpoints_rear")})
     src_run = (params or {}).get("aero_from_run") or setup.get("aero_from_run")

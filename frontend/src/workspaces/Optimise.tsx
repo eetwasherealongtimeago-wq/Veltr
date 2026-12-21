@@ -4,7 +4,7 @@ import { errorToast, useStore } from "../store";
 import { useSimType } from "../hooks";
 import { Chart } from "../components/Chart";
 import { Icon } from "../components/Icon";
-import { Empty, Modal, RunState, Section } from "../components/ui";
+import { DeleteButton, Empty, Modal, RunState, Section } from "../components/ui";
 import { fmt, when } from "../viz/format";
 import { openDock } from "../App";
 import type { WorkspaceDef } from "./types";
@@ -222,7 +222,8 @@ function StudyInspector() {
           <button className="btn primary" disabled={running || !params.length || !objectives.length} onClick={() => api.post(`/studies/${s.id}/run`).then(() => openDock("jobs")).catch(errorToast)}>
             <Icon name="play" size={14} />{running ? "Running" : "Run study"}
           </button>
-          <button className="btn danger small" onClick={() => api.del(`/entities/studies/${s.id}`).catch(errorToast)}><Icon name="trash" size={12} />Delete</button>
+          <DeleteButton what="study" name={s.name} onConfirm={() => api.del(`/entities/studies/${s.id}`)}
+            detail={<div className="hint">Runs it produced stay in Analytics.</div>} />
         </div>
         <div className="help">Every design is a full run of the setup at its preset. Identical designs are reused from the cache.</div>
       </div>

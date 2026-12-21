@@ -51,7 +51,7 @@ def _chart_block(name: str, c: dict) -> dict | None:
         return {"type": "bar", "title": c.get("title") or name, "labels": labels, "values": s["y"], "unit": unit}
     mode = "scatter" if kind == "scatter" else "step" if (kind == "bar_x" or c.get("step")) else "line"
     block = {"type": "line", "title": c.get("title") or name, "series": series[:8], "x_label": c.get("x_label", ""),
-             "y_label": c.get("y_label", ""), "mode": mode}
+             "y_label": c.get("y_label", ""), "mode": mode, "log_x": bool(c.get("log_x"))}
     if c.get("shade_from") is not None:
         block["shade_from"] = c["shade_from"]
         block["caption"] = "Shaded: the averaging window used for the reported values."

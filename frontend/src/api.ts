@@ -47,6 +47,7 @@ export interface ChartSpec {
   categories?: string[];
   shade_from?: number;
   step?: boolean;
+  log_x?: boolean;
 }
 
 export interface RunSummary {
@@ -204,6 +205,7 @@ export interface Param {
   min?: number;
   max?: number;
   choices?: string[];
+  choice_labels?: Record<string, string>;
   help: string;
   advanced: boolean;
   group: string;

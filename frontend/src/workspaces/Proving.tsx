@@ -29,6 +29,26 @@ function ProvingPage() {
           <span className="side-txt">Simulation</span>
         </button>
         <button className="list-row" onClick={() => setWorkspace("simulation")}>
+          <span className="n">Cornering: mid-corner balance and limit</span>
+          <span className="d">Constant-radius test to the limit with braking or throttle mid-corner, uphill or downhill, banked or off-camber, wet, gravel, snow or ice.</span>
+          <span className="side-txt">Simulation</span>
+        </button>
+        <button className="list-row" onClick={() => setWorkspace("simulation")}>
+          <span className="n">Hills and slopes</span>
+          <span className="d">Climbing by gear, hill starts, parking brake, braking and acceleration on slopes, brake heat on long descents, side-slope tip-over.</span>
+          <span className="side-txt">Simulation</span>
+        </button>
+        <button className="list-row" onClick={() => setWorkspace("simulation")}>
+          <span className="n">Ride over rough roads, bumps and potholes</span>
+          <span className="d">Comfort, suspension travel and tyre grip on standard road roughness classes, and wheel lift over obstacles.</span>
+          <span className="side-txt">Simulation</span>
+        </button>
+        <button className="list-row" onClick={() => setWorkspace("vehicles")}>
+          <span className="n">Tracks and roads with hills and banking</span>
+          <span className="d">Build circuits and open roads from straights and corners for the lap simulation.</span>
+          <span className="side-txt">Vehicles</span>
+        </button>
+        <button className="list-row" onClick={() => setWorkspace("simulation")}>
           <span className="n">Brake temperatures over laps</span>
           <span className="d">Disc temperatures through repeated laps (experimental).</span>
           <span className="side-txt">Simulation</span>

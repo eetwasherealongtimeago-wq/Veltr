@@ -5,7 +5,7 @@ import { errorToast, useStore } from "../store";
 import { poseMatrix, useModelMeshes } from "../viewport/content";
 import { useScene, useVp } from "../viewport/Viewport";
 import { Icon } from "../components/Icon";
-import { Empty, Modal, Section } from "../components/ui";
+import { DeleteButton, Empty, Modal, Section } from "../components/ui";
 import { fmt } from "../viz/format";
 import { modelVersion } from "./Model";
 import { openDock } from "../App";
@@ -289,7 +289,8 @@ function EnvInspector() {
           <button className="btn small" onClick={() => api.post<Environment>(`/entities/environments/${env.id}/duplicate`, {}).then((e) => useStore.getState().select({ environment: e.id })).catch(errorToast)}>
             <Icon name="copy" size={12} />Duplicate
           </button>
-          <button className="btn small danger" onClick={() => api.del(`/entities/environments/${env.id}`).catch(errorToast)}><Icon name="trash" size={12} />Delete</button>
+          <DeleteButton what="environment" name={env.name} dependentsUrl={`/entities/environments/${env.id}/dependents`} onConfirm={() => api.del(`/entities/environments/${env.id}`)}
+            detail={<div className="hint">The models it places are not deleted.</div>} />
         </div>
       </Section>
       <Section title="Air">

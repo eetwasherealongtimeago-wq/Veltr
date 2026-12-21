@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { api, eventsUrl, type Job, type ProjectState, type SimType } from "./api";
 
-export type Workspace = "projects" | "model" | "environment" | "simulation" | "analytics" | "optimise" | "proving";
+export type Workspace = "projects" | "model" | "environment" | "vehicles" | "simulation" | "analytics" | "optimise" | "proving";
 export type Quality = "low" | "medium" | "high";
 
 export interface Layout {

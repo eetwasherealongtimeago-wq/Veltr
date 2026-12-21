@@ -13,12 +13,13 @@ import type { WorkspaceDef } from "./workspaces/types";
 import { projectsWs } from "./workspaces/Projects";
 import { modelWs } from "./workspaces/Model";
 import { environmentWs } from "./workspaces/Environment";
+import { vehiclesWs } from "./workspaces/Vehicles";
 import { simulationWs } from "./workspaces/Simulation";
 import { analyticsWs } from "./workspaces/Analytics";
 import { optimiseWs } from "./workspaces/Optimise";
 import { provingWs } from "./workspaces/Proving";
 
-const WORKSPACES: WorkspaceDef[] = [projectsWs, modelWs, environmentWs, simulationWs, analyticsWs, optimiseWs, provingWs];
+const WORKSPACES: WorkspaceDef[] = [projectsWs, modelWs, environmentWs, vehiclesWs, simulationWs, analyticsWs, optimiseWs, provingWs];
 
 function useDrag(onMove: (dx: number, dy: number) => void) {
   const [active, setActive] = useState(false);

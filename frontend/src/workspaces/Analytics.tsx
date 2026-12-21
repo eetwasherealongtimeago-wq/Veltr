@@ -9,7 +9,7 @@ import type { MeshData } from "../viewport/scene";
 import { useScene, useVp, type LegendSpec } from "../viewport/Viewport";
 import { Icon } from "../components/Icon";
 import { Chart } from "../components/Chart";
-import { Empty, MetricRow, RunState, Section, Severity, SimStatus } from "../components/ui";
+import { DeleteButton, Empty, MetricRow, RunState, Section, Severity, SimStatus } from "../components/ui";
 import { colorize, mapFor, paintLegend, type MapSpec } from "../viz/colormaps";
 import { displayUnit, duration, fmt, when } from "../viz/format";
 import type { WorkspaceDef } from "./types";
@@ -646,7 +646,8 @@ function AnalyticsInspector() {
             <div className="row wrap" style={{ marginTop: 8 }}>
               <a className="btn small" href={apiUrl(`/runs/${run.id}/report?level=${an.level}${base ? `&compare_to=${base.id}` : ""}`)} target="_blank" rel="noreferrer"><Icon name="report" size={12} />Open report</a>
               <a className="btn small" href={apiUrl(`/runs/${run.id}/report?level=${an.level}&download=true${base ? `&compare_to=${base.id}` : ""}`)}>Download report</a>
-              <button className="btn small danger" onClick={() => api.del(`/runs/${run.id}`).then(() => select({ run: undefined })).catch(errorToast)}><Icon name="trash" size={12} />Delete run</button>
+              <DeleteButton what="run" name={run.setup_name || run.id} label="Delete run" onConfirm={() => api.del(`/runs/${run.id}`).then(() => select({ run: undefined }))}
+                detail={<div className="hint">Its results and files are removed from the project. The setup stays and can be run again.</div>} />
             </div>
           </Section>
           <Section title="Assumptions and limits">

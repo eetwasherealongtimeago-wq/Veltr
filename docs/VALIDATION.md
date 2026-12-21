@@ -122,4 +122,11 @@ Example project `beam`: tip deflection 0.383 mm against 0.381 mm by hand calcula
 | Lap simulation | Steady skidpad vs √(μgR), with and without downforce (exact); braking at ideal bias reaches μg; straight-line acceleration vs ODE | `tests/test_vehicle.py` |
 | Tyre model | Symmetry, cornering stiffness, load sensitivity, combined slip; reading `.tir` files | `tests/test_vehicle.py` |
 | Suspension kinematics | Planar SLA vs analytic four-bar (1e-7°); parallelogram linkage (camber 0, motion ratio 0.5); left/right mirror symmetry | `tests/test_vehicle.py` |
+| Cornering, steady state | Understeer gradient vs the linear bicycle model m/L·(b/C<sub>αf</sub> − a/C<sub>αr</sub>) within 3%; limit speed vs the axle-capacity lateral limit within 1%; zero tyre force at the banked neutral speed √(gR tan φ); a wet road scales the limit speed by √μ | `tests/test_scenarios.py` |
+| Hills and slopes | Traction-limited climb vs μa/(L − μh) (rear drive), μb/(L + μh) (front drive), μ (all-wheel drive); parking-brake hold uphill and downhill vs the same closed forms; stopping distance V²/(2μg) at ideal brake bias; descent brake power m g sin θ V | `tests/test_scenarios.py` |
+| Ride (quarter car) | Natural frequencies vs eigenvalues (exact); ISO 2631-1 Wk weighting vs the standard's table within 2%; ISO 8608 road PSD; spectral vs time-domain RMS within 7%; lift-off model equals the linear one while the tyre stays loaded | `tests/test_scenarios.py` |
 | Brake and radiator cooling (**verified estimate**) | Implementation vs analytic exponential decay within 0.2%. The convection correlations themselves carry about ±25% | `test_brake_disc_cooling_analytic`, `test_effectiveness_limits_and_radiator_balance` |
+
+The road-scenario models are quasi-static (hills), steady-state (cornering) or linear quarter-car (ride). They check the
+implementation against closed-form physics; they are not correlated with vehicle tests. Road-surface grip factors are
+typical published ranges, not measurements: real grip depends on the tyre, temperature, water depth and speed.

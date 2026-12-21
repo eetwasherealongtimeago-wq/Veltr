@@ -154,7 +154,7 @@ export function Empty({ title, children }: { title: string; children?: ReactNode
 }
 
 interface Dependent { kind: string; id: string; name?: string }
-const KIND_LABEL: Record<string, string> = { setups: "Setup", environments: "Environment", studies: "Study", models: "Model" };
+const KIND_LABEL: Record<string, string> = { setups: "Setup", environments: "Environment", studies: "Study", models: "Model", vehicles: "Vehicle", tracks: "Track" };
 
 /**
  * A delete button that asks first. With ``dependentsUrl`` the dialog lists what uses the item, so nothing

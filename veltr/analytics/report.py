@@ -123,29 +123,45 @@ def _ticks(lo, hi, n=5):
     return [t0 + i * step for i in range(int((hi - t0) / step) + 1)]
 
 
+def _log_ticks(lo: float, hi: float, count: int = 8) -> list[float]:
+    """1-2-5 ticks between 10**lo and 10**hi (decades only if that gives too many)."""
+    for mult in ((1, 2, 5), (1,)):
+        out = [m * 10.0 ** k for k in range(math.floor(lo), math.ceil(hi) + 1) for m in mult
+               if lo - 1e-9 <= math.log10(m * 10.0 ** k) <= hi + 1e-9]
+        if len(out) <= count:
+            break
+    return out
+
+
 def line_chart(series: list[dict], x_label: str = "", y_label: str = "", width: int = 880, height: int = 260,
-               ref_lines: list[dict] | None = None, mode: str = "line", shade_from: float | None = None) -> str:
+               ref_lines: list[dict] | None = None, mode: str = "line", shade_from: float | None = None, log_x: bool = False) -> str:
     """series: [{name, x, y}] (<= 8). ref_lines: [{name, value}] dashed horizontal references.
 
     mode: "line", "step" (held values, e.g. gear) or "scatter" (8 px dots, translucent so density reads).
     shade_from: shade x >= this value (e.g. the averaging window of a transient run).
     """
     pad_l, pad_r, pad_t, pad_b = 56, 110 if len(series) <= 4 else 20, 12, 36
-    xs = np.concatenate([np.asarray(s["x"], float) for s in series])
+    def tx(v):
+        v = np.asarray(v, float)
+        if not log_x:
+            return v
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return np.where(v > 0, np.log10(np.where(v > 0, v, 1.0)), np.nan)
+    xs = tx(np.concatenate([np.asarray(s["x"], float) for s in series]))
     ys = np.concatenate([np.asarray(s["y"], float) for s in series] + [np.array([r["value"] for r in ref_lines or []], float)])
     ys = ys[np.isfinite(ys)]
     x0, x1 = float(np.nanmin(xs)), float(np.nanmax(xs))
     yt = _ticks(float(ys.min()), float(ys.max()))
     y0, y1 = min(yt[0], ys.min()), max(yt[-1], ys.max())
     W, H = width - pad_l - pad_r, height - pad_t - pad_b
-    X = lambda v: pad_l + (v - x0) / max(x1 - x0, 1e-12) * W
+    X = lambda v: pad_l + (float(tx(v)) - x0) / max(x1 - x0, 1e-12) * W
     Y = lambda v: pad_t + H - (v - y0) / max(y1 - y0, 1e-12) * H
     parts = [f'<svg viewBox="0 0 {width} {height}" width="100%" role="img" aria-label="{esc(y_label)} vs {esc(x_label)}">']
     for t, lab in zip(yt, _tick_labels(yt)):
         parts.append(f'<line x1="{pad_l}" x2="{pad_l + W}" y1="{Y(t):.1f}" y2="{Y(t):.1f}" stroke="var(--grid)" stroke-width="1"/>')
         parts.append(f'<text x="{pad_l - 6}" y="{Y(t) + 4:.1f}" text-anchor="end">{lab}</text>')
-    xt = _ticks(x0, x1, 6)
-    for t, lab in zip(xt, _tick_labels(xt)):
+    xt = _log_ticks(x0, x1) if log_x else _ticks(x0, x1, 6)
+    for t, lab in zip(xt, [fmt(t, 2) for t in xt] if log_x else _tick_labels(xt)):
         parts.append(f'<text x="{X(t):.1f}" y="{pad_t + H + 16}" text-anchor="middle">{lab}</text>')
     if shade_from is not None and x0 <= shade_from < x1:
         parts.append(f'<rect x="{X(shade_from):.1f}" y="{pad_t}" width="{pad_l + W - X(shade_from):.1f}" height="{H}" fill="var(--grid)" opacity=".45">'
@@ -160,7 +176,7 @@ def line_chart(series: list[dict], x_label: str = "", y_label: str = "", width: 
     ends = []
     for i, s in enumerate(series[:8]):
         x, y = np.asarray(s["x"], float), np.asarray(s["y"], float)
-        ok = np.isfinite(x) & np.isfinite(y)
+        ok = np.isfinite(tx(x)) & np.isfinite(y)
         col = f"var(--s{i + 1})"
         if mode == "scatter":
             step = max(1, int(ok.sum() / 1500))
@@ -302,7 +318,7 @@ def build_report(title: str, blocks: list[dict], subtitle: str = "", project: st
             inner = _metric_tiles(b["metrics"])
         elif t == "line":
             inner = line_chart(b["series"], b.get("x_label", ""), b.get("y_label", ""), ref_lines=b.get("ref_lines"),
-                               mode=b.get("mode", "line"), shade_from=b.get("shade_from"))
+                               mode=b.get("mode", "line"), shade_from=b.get("shade_from"), log_x=bool(b.get("log_x")))
         elif t == "bar":
             inner = bar_chart(b["labels"], b["values"], b.get("unit", ""))
         elif t == "table":
