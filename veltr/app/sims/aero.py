@@ -58,10 +58,46 @@ def _parts(rc):
     return env, items, subject
 
 
-def _wheel_motion(inst, mesh, vs):
-    lo, hi = mesh.bounds
-    c = 0.5 * (lo + hi)
-    R = 0.5 * float(hi[2] - lo[2])
+def _wheel_hubs(items) -> dict:
+    """Centre and rolling radius of each wheel, per (instance, component key).
+
+    All parts of one wheel (tyre, rim, brake disc) turn about the same axle at the
+    tyre's rate. Parts are grouped by their wheel position when one is assigned
+    (Model > Find wheels), otherwise by overlapping position; the largest part of
+    a group sets the centre and radius.
+    """
+    groups: dict = {}
+    for inst, comp, mesh in items:
+        if comp.get("role") != "wheel" or not mesh.n_faces:
+            continue
+        groups.setdefault((inst["id"], comp.get("wheel")), []).append((comp, mesh))
+    out = {}
+    for (iid, pos), members in groups.items():
+        clusters: list[list] = []
+        if pos:
+            clusters = [members]
+        else:
+            for comp, mesh in sorted(members, key=lambda cm: -float(cm[1].extents[2])):
+                lo, hi = mesh.bounds
+                c = 0.5 * (lo + hi)
+                for cl in clusters:
+                    lo0, hi0 = cl[0][1].bounds
+                    if np.linalg.norm(c - 0.5 * (lo0 + hi0)) < 0.25 * float(hi0[2] - lo0[2]):
+                        cl.append((comp, mesh))
+                        break
+                else:
+                    clusters.append([(comp, mesh)])
+        for cl in clusters:
+            main = max(cl, key=lambda cm: float(cm[1].extents[2]))[1]
+            lo, hi = main.bounds
+            hub = (0.5 * (lo + hi), 0.5 * float(hi[2] - lo[2]))
+            for comp, _ in cl:
+                out[(iid, comp["key"])] = hub
+    return out
+
+
+def _wheel_motion(inst, hub, vs):
+    c, R = hub
     axis = pose_matrix(inst.get("pose", {}))[:3, :3] @ np.array([0.0, 1.0, 0.0])
     # u_wall = omega x r: the contact patch (r = -R z) must move at +vs (with the ground)
     return c, axis, -vs / max(R, 1e-3)
@@ -100,6 +136,7 @@ def _lbm_objects(rc, p, fc):
     env, items, subject = _parts(rc)
     vs = fc["vehicle_speed"]
     objs, meta = [], []
+    hubs = _wheel_hubs(items)
     for inst, comp, mesh in items:
         motion = inst.get("motion") or {}
         kw = {"kind": "static"}
@@ -107,8 +144,8 @@ def _lbm_objects(rc, p, fc):
             kw = {"kind": "rotating", "center": tuple(motion["center"]), "axis": tuple(motion["axis"]), "omega": float(motion["omega"])}
         elif motion.get("kind") == "translating":
             kw = {"kind": "translating", "velocity": tuple(motion["velocity"])}
-        elif comp.get("role") == "wheel" and p["rotating_wheels"] and fc["ground"] == "moving":
-            c, ax, om = _wheel_motion(inst, mesh, vs)
+        elif comp.get("role") == "wheel" and p["rotating_wheels"] and fc["ground"] == "moving" and (inst["id"], comp["key"]) in hubs:
+            c, ax, om = _wheel_motion(inst, hubs[(inst["id"], comp["key"])], vs)
             kw = {"kind": "rotating", "center": tuple(c), "axis": tuple(ax), "omega": om}
         objs.append(FlowObject(name=mesh.name, mesh=mesh, group=_group(inst, comp, p["component_forces"]),
                                thin=not comp.get("closed", True), **kw))
@@ -312,6 +349,7 @@ def _foam_case(rc, p, fc):
     from ...cfd.openfoam.case import ExternalAeroCase, FoamPart, PorousZone, radiator_porous_coefficients
     env, items, subject = _parts(rc)
     parts, porous, used = [], [], set()
+    hubs = _wheel_hubs(items)
     for inst, comp, mesh in items:
         name = _foam_name(f"{inst.get('name') or inst['id']}_{comp['name']}")
         while name in used:
@@ -325,8 +363,8 @@ def _foam_case(rc, p, fc):
                                      f=(co["f"], co["f"] * 100, co["f"] * 100)))
             continue
         rot = None
-        if comp.get("role") == "wheel" and p["rotating_wheels"] and fc["ground"] == "moving":
-            c, ax, om = _wheel_motion(inst, mesh, fc["vehicle_speed"])
+        if comp.get("role") == "wheel" and p["rotating_wheels"] and fc["ground"] == "moving" and (inst["id"], comp["key"]) in hubs:
+            c, ax, om = _wheel_motion(inst, hubs[(inst["id"], comp["key"])], fc["vehicle_speed"])
             rot = {"origin": c.tolist(), "axis": ax.tolist(), "omega": om}
         lv = (p["surface_level_min"], p["surface_level_max"])
         parts.append(FoamPart(name, mesh, level=lv, rotating=rot, report=inst["id"] == subject))

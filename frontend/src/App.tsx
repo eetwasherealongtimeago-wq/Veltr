@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties, useLayoutEffect } from "react";
 import { api } from "./api";
 import { errorToast, useStore, type Workspace } from "./store";
 import { Viewport, ViewportTools, useVp } from "./viewport/Viewport";
@@ -265,9 +265,10 @@ export function App() {
     poll(0);
   }, [conn]);
 
-  // a workspace change resets transient viewport state
-  useEffect(() => {
-    useVp.getState().set({ legend: null, extra: [], measure: [], probe: null, empty: null, onPick: null });
+  // a workspace change resets transient viewport state (a layout effect, so it runs before the new
+  // workspace's own effects set their click handler, legend or empty-state text)
+  useLayoutEffect(() => {
+    useVp.getState().set({ legend: null, extra: [], measure: [], probe: null, empty: null, onPick: null, tags: [] });
   }, [ws.id]);
 
   const style = { "--left-w": `${layout.leftW}px`, "--right-w": `${layout.rightW}px`, "--dock-h": `${layout.dockH}px` } as CSSProperties;

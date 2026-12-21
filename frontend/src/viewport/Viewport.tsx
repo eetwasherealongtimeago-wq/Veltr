@@ -30,7 +30,9 @@ interface VpState {
   probe: { point: THREE.Vector3; text: string; name: string } | null;
   empty: { title: string; text: string } | null;
   /** Set by a workspace to receive plain clicks in the orbit tool (face picking). */
-  onPick: ((hit: PickHit | null) => void) | null;
+  onPick: ((hit: PickHit | null, e: { ctrl: boolean; shift: boolean }) => void) | null;
+  /** Text labels pinned to points in the scene (metres). */
+  tags: { point: number[]; text: string }[];
   setLegend: (l: LegendSpec | null) => void;
   set: (p: Partial<VpState>) => void;
 }
@@ -46,6 +48,7 @@ export const useVp = create<VpState>((set) => ({
   probe: null,
   empty: null,
   onPick: null,
+  tags: [],
   setLegend: (legend) => set({ legend }),
   set: (p) => set(p),
 }));
@@ -107,7 +110,7 @@ export function Viewport({ hidden }: { hidden?: boolean }) {
     const hit = scene.pick(e.clientX, e.clientY);
     const st = useVp.getState();
     if (st.tool === "orbit") {
-      st.onPick?.(hit);
+      st.onPick?.(hit, { ctrl: e.ctrlKey || e.metaKey, shift: e.shiftKey });
     } else if (st.tool === "measure") {
       if (!hit) return;
       const pts = st.measure.length >= 2 ? [hit.point] : [...st.measure, hit.point];
@@ -175,6 +178,7 @@ export function Viewport({ hidden }: { hidden?: boolean }) {
         </div>
       ) : null}
       {vp.tool === "measure" && m.length === 2 && tagAt(m[0].clone().lerp(m[1], 0.5), `${fmt(dist! * 1000, 4)} mm`, "dist")}
+      {vp.tags.map((t, i) => tagAt(new THREE.Vector3(t.point[0], t.point[1], t.point[2]), t.text, `tag${i}`))}
     </div>
   );
 }

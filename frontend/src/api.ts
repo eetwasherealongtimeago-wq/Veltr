@@ -121,6 +121,8 @@ export interface Component {
   faces?: number;
   vertices?: number;
   repair?: unknown[];
+  group?: string | null;
+  wheel?: string | null;
 }
 
 export interface Model {
@@ -129,7 +131,7 @@ export interface Model {
   revision: number;
   components: Component[];
   transform?: { translate: Vec3; rotate_deg: Vec3; scale: number };
-  source?: { original_name?: string; format?: string; unit?: string };
+  source?: { original_name?: string; format?: string; unit?: string; notes?: string[]; warnings?: string[] };
   history?: { revision: number; time: string; file: string; note: string; changes?: unknown }[];
   stale?: boolean;
   [k: string]: any;

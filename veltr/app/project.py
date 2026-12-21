@@ -354,12 +354,19 @@ class Project:
         return os.path.join(self.path, "models", mid, f"r{rev or m['revision']}")
 
     def import_model(self, src_path: str, name: str | None = None, unit: str | None = None, model_id: str | None = None,
-                     repair: bool = True, note: str = "") -> dict:
-        """Import a CAD/mesh file as a new model, or as a new revision of ``model_id``."""
+                     repair: bool = True, note: str = "", split: str | None = None) -> dict:
+        """Import a CAD/mesh file as a new model, or as a new revision of ``model_id``.
+
+        ``split`` ("auto", "all", "none") controls how meshes are separated into bodies; a re-import
+        reuses the model's previous choice. Part edits made in Veltr (split, merge, delete) are
+        replayed on the new geometry, then roles, materials and names carry over by part.
+        """
         from ..geometry import io as gio
         from ..geometry import repair as grepair
 
-        res = gio.load(src_path, unit=unit)
+        prev = self.get("models", model_id) if model_id else None
+        split = split or (prev or {}).get("import_options", {}).get("split") or "auto"
+        res = gio.load(src_path, unit=unit, split=split)
         if not res.components:
             raise ValueError("the file contains no geometry")
         sha = file_sha256(src_path)
@@ -376,7 +383,7 @@ class Project:
         ext = os.path.splitext(src_path)[1].lower()
         shutil.copy2(src_path, os.path.join(d, "source" + ext))
 
-        comps, arrays, reports = [], {}, []
+        items, reports = [], {}
         used = set()
         for i, c in enumerate(res.components):
             mesh = c.mesh
@@ -388,39 +395,283 @@ class Project:
             while key in used:
                 key, k = f"{base}#{k}", k + 1
             used.add(key)
-            arrays[f"v{i}"] = mesh.vertices.astype(np.float64)
-            arrays[f"f{i}"] = mesh.faces.astype(np.int32)
             insp = grepair.inspect(mesh) if mesh.n_faces else {}
-            comps.append({"key": key, "name": c.name or key, "index": i, "faces": int(mesh.n_faces), "vertices": int(mesh.n_vertices),
-                          "parent": c.parent, "color": list(c.color) if c.color else None, "material_hint": c.material_hint,
-                          "material": None, "role": _guess_role(c.name or ""), "visible": True,
-                          "closed": bool(insp.get("watertight", False)), "repair": rep, "hash": mesh.content_hash()})
-            reports.append({"component": key, "repair": rep, "inspection": insp})
-        np.savez_compressed(os.path.join(d, "mesh.npz"), **arrays)
-        write_json_atomic(os.path.join(d, "import.json"), {"summary": res.summary(), "components": reports})
-
+            rec = {"key": key, "name": c.name or key, "parent": c.parent, "color": list(c.color) if c.color else None,
+                   "material_hint": c.material_hint, "material": None, "role": _guess_role(c.name or ""), "visible": True,
+                   "closed": bool(insp.get("watertight", False)), "repair": rep}
+            if c.auto_name or AUTO_NAME.match(c.name or ""):
+                rec["auto_name"] = True
+            items.append((rec, mesh))
+            reports[key] = {"component": key, "repair": rep, "inspection": insp}
+        replay = []
+        if model is not None and model.get("part_ops"):
+            for op in model["part_ops"]:
+                items, info = apply_part_op(items, op)
+                replay.append(info)
+        new_comps, comps, changes = None, None, None
+        summary = res.summary()
+        source = {"file": os.path.relpath(os.path.join(d, "source" + ext), self.path).replace(os.sep, "/"),
+                  "original_name": os.path.basename(src_path), "original_path": os.path.abspath(src_path),
+                  "format": res.format, "sha256": sha, "unit": res.source_unit, "unit_guessed": res.unit_guessed,
+                  "has_brep": res.has_brep, "warnings": res.warnings, "notes": res.notes}
         with self.lock:
-            changes = None
+            new_comps = [rec for rec, _ in items]
+            if model is not None:
+                new_comps, changes = _carry_over(model["components"], new_comps, {r["key"]: m for r, m in items})
+                if replay:
+                    changes["replayed_edits"] = [x["summary"] for x in replay]
+            comps = self._write_revision(d, items, new_comps, summary, reports,
+                                         part_ops=(model or {}).get("part_ops", []), source=source)
             if model is None:
                 model = {"id": model_id, "name": name or os.path.splitext(os.path.basename(src_path))[0],
                          "transform": {"translate": [0, 0, 0], "rotate_deg": [0, 0, 0], "scale": 1.0},
                          "history": [], "created": now_iso()}
                 self.data["models"][model_id] = model
-            else:
-                comps, changes = _carry_over(model["components"], comps)
-            model.update({
-                "revision": rev, "components": comps, "modified": now_iso(),
-                "source": {"file": os.path.relpath(os.path.join(d, "source" + ext), self.path).replace(os.sep, "/"),
-                           "original_name": os.path.basename(src_path), "original_path": os.path.abspath(src_path),
-                           "format": res.format, "sha256": sha, "unit": res.source_unit, "unit_guessed": res.unit_guessed,
-                           "has_brep": res.has_brep, "warnings": res.warnings},
-            })
+            model.update({"revision": rev, "components": comps, "modified": now_iso(), "source": source,
+                          "import_options": {"split": split}})
             model["history"].append({"revision": rev, "time": now_iso(), "sha256": sha, "file": os.path.basename(src_path),
-                                     "note": note, "changes": changes})
+                                     "note": note, "changes": changes, "kind": "import"})
             self._mesh_cache.pop(model_id, None)
             self.refresh_staleness()
             self.touch({"type": "model.imported", "id": model_id, "revision": rev, "changes": changes})
             return model
+
+    def _write_revision(self, d: str, items: list, comps: list[dict], summary: dict, reports: dict,
+                        part_ops: list, source: dict) -> list[dict]:
+        """Write mesh.npz, import.json and components.json for a revision; returns the component records."""
+        from ..geometry import repair as grepair
+        os.makedirs(d, exist_ok=True)
+        arrays, out, rep_list = {}, [], []
+        meshes = {rec["key"]: m for rec, m in items}
+        for i, c in enumerate(comps):
+            mesh = meshes[c["key"]]
+            arrays[f"v{i}"] = mesh.vertices.astype(np.float64)
+            arrays[f"f{i}"] = mesh.faces.astype(np.int32)
+            c = dict(c)
+            changed = c.pop("_changed", False)
+            c.update({"index": i, "faces": int(mesh.n_faces), "vertices": int(mesh.n_vertices), "hash": mesh.content_hash()})
+            if mesh.n_faces:
+                lo, hi = mesh.bounds
+                c["bbox"] = [[round(float(x), 6) for x in lo], [round(float(x), 6) for x in hi]]
+            r = None if changed else reports.get(c["key"])
+            if r is None:
+                insp = grepair.inspect(mesh) if mesh.n_faces else {}
+                c["closed"] = bool(insp.get("watertight", False))
+                r = {"component": c["key"], "repair": c.get("repair", []), "inspection": insp}
+            rep_list.append(r)
+            out.append(c)
+        np.savez_compressed(os.path.join(d, "mesh.npz"), **arrays)
+        write_json_atomic(os.path.join(d, "import.json"), {"summary": summary, "components": rep_list})
+        write_json_atomic(os.path.join(d, "components.json"), {"components": out, "part_ops": part_ops, "source": source})
+        return out
+
+    def _revision_items(self, mid: str) -> list:
+        """(component record, untransformed mesh) of the current revision."""
+        return [(dict(c), m) for c, m in self.model_meshes(mid, transformed=False)]
+
+    def edit_parts(self, mid: str, ops: list[dict], note: str = "") -> dict:
+        """Split, merge or delete parts. The result is a new revision; earlier ones stay available to revert to."""
+        with self.lock:
+            model = self.get("models", mid)
+            items = self._revision_items(mid)
+            infos = []
+            for op in ops:
+                items, info = apply_part_op(items, op)
+                if info["missing"]:
+                    raise KeyError(f"part(s) not found: {', '.join(info['missing'])}")
+                infos.append(info)
+            if not items:
+                raise ValueError("a model needs at least one part: delete the model instead")
+            rev = model["revision"] + 1
+            d = os.path.join(self.path, "models", mid, f"r{rev}")
+            with open(os.path.join(self.model_dir(mid), "import.json"), encoding="utf-8") as f:
+                old_imp = json.load(f)
+            old_reports = {r["component"]: r for r in old_imp.get("components", [])}
+            keep = {rec["key"] for rec, _ in items if not rec.get("_changed")}
+            reports = {k: v for k, v in old_reports.items() if k in keep}
+            part_ops = model.get("part_ops", []) + ops
+            comps = self._write_revision(d, items, [rec for rec, _ in items], old_imp.get("summary", {}), reports,
+                                         part_ops=part_ops, source=model.get("source", {}))
+            model.update({"revision": rev, "components": comps, "modified": now_iso(), "part_ops": part_ops})
+            model["history"].append({"revision": rev, "time": now_iso(), "sha256": model.get("source", {}).get("sha256"),
+                                     "file": model["history"][-1].get("file") if model.get("history") else None, "kind": "edit",
+                                     "note": note or "; ".join(i["summary"] for i in infos), "changes": None})
+            self._mesh_cache.pop(mid, None)
+            self.refresh_staleness()
+            self.touch({"type": "model.edited", "id": mid, "revision": rev})
+            return model
+
+    def revert_model(self, mid: str, rev: int) -> dict:
+        """Make a copy of an earlier revision the current one (as a new revision)."""
+        with self.lock:
+            model = self.get("models", mid)
+            src = os.path.join(self.path, "models", mid, f"r{int(rev)}")
+            if not os.path.isfile(os.path.join(src, "mesh.npz")):
+                raise KeyError(f"revision {rev} not found")
+            new = model["revision"] + 1
+            d = os.path.join(self.path, "models", mid, f"r{new}")
+            os.makedirs(d, exist_ok=True)
+            shutil.copy2(os.path.join(src, "mesh.npz"), os.path.join(d, "mesh.npz"))
+            shutil.copy2(os.path.join(src, "import.json"), os.path.join(d, "import.json"))
+            cj = os.path.join(src, "components.json")
+            if os.path.isfile(cj):
+                with open(cj, encoding="utf-8") as f:
+                    snap = json.load(f)
+                comps, part_ops, source = snap["components"], snap.get("part_ops", []), snap.get("source") or model.get("source")
+            else:  # revisions written before components.json existed: names and keys only
+                comps = self._components_of_revision(mid, int(rev))
+                for c in comps:
+                    c.update({"role": _guess_role(c["name"]), "visible": True, "material": None})
+                part_ops, source = [], model.get("source")
+            # keep the user's assignments for parts that still exist
+            cur = {c["key"]: c for c in model["components"]}
+            for c in comps:
+                o = cur.get(c["key"])
+                if o:
+                    for k in CARRY_FIELDS:
+                        if k in o:
+                            c[k] = o[k]
+            write_json_atomic(os.path.join(d, "components.json"), {"components": comps, "part_ops": part_ops, "source": source})
+            model.update({"revision": new, "components": comps, "part_ops": part_ops, "source": source, "modified": now_iso()})
+            model["history"].append({"revision": new, "time": now_iso(), "sha256": (source or {}).get("sha256"), "kind": "revert",
+                                     "file": next((h.get("file") for h in model["history"] if h.get("revision") == int(rev)), None),
+                                     "note": f"Reverted to revision {rev}", "changes": None})
+            self._mesh_cache.pop(mid, None)
+            self.refresh_staleness()
+            self.touch({"type": "model.reverted", "id": mid, "revision": new})
+            return model
+
+    def patch_components(self, mid: str, keys: list[str], patch: dict) -> dict:
+        """Set role, material, visibility, group or name on several parts at once."""
+        allowed = {"role", "material", "visible", "group", "name", "wheel", "notes", "color_override"}
+        bad = set(patch) - allowed
+        if bad:
+            raise ValueError(f"cannot change {', '.join(sorted(bad))} here")
+        with self.lock:
+            model = self.get("models", mid)
+            known = {c["key"] for c in model["components"]}
+            missing = [k for k in keys if k not in known]
+            if missing:
+                raise KeyError(f"part(s) not found: {', '.join(missing)}")
+            if "name" in patch and len(keys) != 1:
+                raise ValueError("rename one part at a time")
+            ks = set(keys)
+            for c in model["components"]:
+                if c["key"] in ks:
+                    for k, v in patch.items():
+                        if v is None and k in ("group", "wheel", "notes", "color_override"):
+                            c.pop(k, None)
+                        else:
+                            c[k] = v
+                    if "name" in patch:
+                        c["renamed"] = True
+                        c.pop("auto_name", None)
+            model["modified"] = now_iso()
+            self.refresh_staleness()
+            self.touch({"type": "entity.updated", "kind": "models", "id": mid})
+            return model
+
+    def find_wheels(self, mid: str, flip: bool = False) -> dict:
+        """Look for road wheels among the model's bodies (parts that hold several bodies are looked into)."""
+        from ..geometry.mesh import submesh
+        from ..geometry.parts import body_face_groups, body_key, find_wheels
+        model = self.get("models", mid)
+        T = transform_matrix(model.get("transform", {}))
+        units = []
+        for c, m in self.model_meshes(mid, transformed=False, visible_only=True):
+            if c.get("role") in ("ground",):
+                continue
+            groups = body_face_groups(m) if m.n_faces else []
+            if len(groups) <= 1:
+                units.append({"ref": [c["key"], None], "mesh": m.transformed(T), "name": c["name"]})
+            else:
+                for g in groups:
+                    sm = submesh(m, g)
+                    units.append({"ref": [c["key"], body_key(sm)], "mesh": sm.transformed(T), "name": c["name"]})
+        out = find_wheels(units, flip=flip)
+        out["needs_split"] = sorted({mm["ref"][0] for w in out.get("wheels", []) for mm in w["members"] if mm["ref"][1]})
+        names = {c["key"]: c["name"] for c in model["components"]}
+        out["needs_split_names"] = [names.get(k, k) for k in out["needs_split"]]
+        return out
+
+    def assign_wheels(self, mid: str, wheels: list[dict], orient: bool = False, rotation: list | None = None) -> dict:
+        """Apply a find_wheels result: split parts where needed, then set role, wheel position and group."""
+        to_split = sorted({m["ref"][0] for w in wheels for m in w["members"] if m["ref"][1]})
+        if to_split:
+            self.edit_parts(mid, [{"op": "split", "keys": to_split}], note="Separated bodies to assign wheels")
+        with self.lock:
+            model = self.get("models", mid)
+            by_key = {c["key"]: c for c in model["components"]}
+            assigned = 0
+            for w in wheels:
+                pos = str(w["pos"])
+                for m in w["members"]:
+                    key = m["ref"][0] if not m["ref"][1] else f"{m['ref'][0]}#{m['ref'][1]}"
+                    c = by_key.get(key)
+                    if c is None:
+                        continue  # a tiny body merged into a neighbour when the part was split
+                    c["role"] = m.get("role", "wheel")
+                    c["wheel"] = pos
+                    c["group"] = f"Wheel {pos}"
+                    if m.get("main") and not c.get("renamed") and (c.get("auto_name") or AUTO_NAME.match(c["name"] or "")):
+                        c["name"] = f"Wheel {pos}"
+                        c["renamed"] = True
+                        c.pop("auto_name", None)
+                    assigned += 1
+            model["modified"] = now_iso()
+            self.refresh_staleness()
+            self.touch({"type": "model.wheels", "id": mid})
+        if orient and rotation is not None:
+            self.place_model(mid, rotation=rotation, ground=True)
+        return {"model": self.get("models", mid), "assigned": assigned, "split": to_split}
+
+    def place_model(self, mid: str, rotation: list | None = None, ground: bool = True) -> dict:
+        """Turn the model by ``rotation`` (3x3, applied after the current placement) and, with ``ground``,
+        move it so the lowest point is at z = 0, the nose at x = 0 and the wheels (or the body) centred on y = 0."""
+        with self.lock:
+            model = self.get("models", mid)
+            t = dict(model.get("transform") or {})
+            Rf = np.asarray(rotation if rotation is not None else np.eye(3), float)
+            if not np.allclose(Rf @ Rf.T, np.eye(3), atol=1e-6) or np.linalg.det(Rf) < 0:
+                raise ValueError("rotation must be a proper rotation matrix")
+            R0 = rotation_matrix(*t.get("rotate_deg", [0, 0, 0]))
+            t0 = np.asarray(t.get("translate", [0, 0, 0]), float)
+            from ..geometry.parts import euler_zyx
+            t_new = {"scale": float(t.get("scale", 1.0)), "rotate_deg": euler_zyx(Rf @ R0), "translate": (Rf @ t0).tolist()}
+            if ground:
+                T = transform_matrix(t_new)
+                pts, wheel_pts = [], []
+                for c, m in self.model_meshes(mid, transformed=False, visible_only=True):
+                    V = m.vertices @ T[:3, :3].T + T[:3, 3]
+                    pts.append(np.array([V.min(0), V.max(0)]))
+                    if c.get("role") == "wheel":
+                        wheel_pts.append(np.array([V.min(0), V.max(0)]))
+                if pts:
+                    b = np.concatenate(pts)
+                    yb = np.concatenate(wheel_pts) if wheel_pts else b
+                    shift = np.array([-b[:, 0].min(), -0.5 * (yb[:, 1].min() + yb[:, 1].max()), -b[:, 2].min()])
+                    t_new["translate"] = (np.asarray(t_new["translate"]) + shift).tolist()
+            t_new["translate"] = [0.0 if abs(x) < 1e-12 else round(float(x), 9) for x in t_new["translate"]]
+            model["transform"] = t_new
+            model["modified"] = now_iso()
+            self.refresh_staleness()
+            self.touch({"type": "entity.updated", "kind": "models", "id": mid})
+            return model
+
+    def dependents(self, kind: str, eid: str) -> list[dict]:
+        """Entities that use ``eid`` (shown before deleting it)."""
+        out = []
+        if kind == "models":
+            for env in self.data["environments"].values():
+                if any(i.get("model") == eid for i in env.get("instances", [])):
+                    out.append({"kind": "environments", "id": env["id"], "name": env.get("name")})
+        for s in self.data["setups"].values():
+            used = (kind == "models" and (s.get("model") == eid or eid in self.setup_models(s))) or \
+                   (kind == "vehicles" and s.get("vehicle") == eid) or (kind == "tracks" and s.get("track") == eid) or \
+                   (kind == "environments" and s.get("environment") == eid)
+            if used:
+                out.append({"kind": "setups", "id": s["id"], "name": s.get("name")})
+        return out
 
     def add_model_meshes(self, name: str, components: list[tuple[str, TriMesh]], role_hints: dict | None = None,
                          materials: dict | None = None) -> dict:
@@ -471,6 +722,10 @@ class Project:
         return out
 
     def _components_of_revision(self, mid: str, rev: int) -> list[dict]:
+        cj = os.path.join(self.model_dir(mid, rev), "components.json")
+        if os.path.isfile(cj):
+            with open(cj, encoding="utf-8") as f:
+                return json.load(f)["components"]
         with open(os.path.join(self.model_dir(mid, rev), "import.json"), encoding="utf-8") as f:
             info = json.load(f)
         return [{"key": c["component"], "name": c["component"], "index": i} for i, c in enumerate(info["components"])]
@@ -482,7 +737,7 @@ class Project:
         h.update(m["source"]["sha256"].encode())
         h.update(json.dumps(m.get("transform", {}), sort_keys=True).encode())
         h.update(json.dumps([(c["key"], c.get("material"), c.get("role"), c.get("visible", True), c.get("hash"))
-                             for c in m["components"]], sort_keys=True).encode())
+                             + ((c["wheel"],) if c.get("wheel") else ()) for c in m["components"]], sort_keys=True).encode())
         return h.hexdigest()[:20]
 
     def instance_meshes(self, env: dict, instance_ids: list[str] | None = None, visible_only: bool = True):
@@ -695,31 +950,165 @@ def _guess_role(name: str) -> str:
     return "body"
 
 
-def _carry_over(old: list[dict], new: list[dict]) -> tuple[list[dict], dict]:
-    """Match new components to old by key, then by name; keep user assignments."""
+CARRY_FIELDS = ("material", "role", "visible", "color_override", "mesh_size", "refinement", "notes", "group", "wheel")
+AUTO_NAME = re.compile(r"^(body|surface body|solid|object|node|mesh|part|component|shell|default|small parts)([ _.]?\d+)*$", re.I)
+
+
+def _carry_over(old: list[dict], new: list[dict], meshes: dict | None = None) -> tuple[list[dict], dict]:
+    """Match new parts to old ones and keep the user's assignments.
+
+    Matching is by key, then by name (only for names the user or the CAD file gave,
+    not numbered "Body 3" style names), then by position: an unmatched part whose
+    bounding box overlaps an unmatched old part's by more than half.
+    """
     by_key = {c["key"]: c for c in old}
-    by_name = {}
+    by_name: dict[str, dict] = {}
     for c in old:
         by_name.setdefault(c["name"], c)
     matched, added = [], []
     used = set()
+    pending = []
     for c in new:
         o = by_key.get(c["key"])
-        if o is None or o["key"] in used:
-            o = by_name.get(c["name"]) if by_name.get(c["name"], {}).get("key") not in used else None
-        if o is not None:
-            used.add(o["key"])
-            for k in ("material", "role", "visible", "color_override", "mesh_size", "refinement", "notes"):
-                if k in o:
-                    c[k] = o[k]
-            if c["key"] != o["key"]:
-                c["previous_key"] = o["key"]
-            matched.append({"key": c["key"], "geometry_changed": o.get("hash") != c.get("hash")})
+        if o is not None and o["key"] in used:
+            o = None
+        if o is None and not c.get("auto_name"):
+            cand = by_name.get(c["name"])
+            if cand is not None and cand["key"] not in used and not cand.get("auto_name"):
+                o = cand
+        if o is None:
+            pending.append(c)
+            continue
+        used.add(o["key"])
+        _adopt(c, o)
+        matched.append({"key": c["key"], "geometry_changed": o.get("hash") is not None and o.get("hash") != _hash_of(c, meshes)})
+    for c in pending:
+        bb = _bbox_of(c, meshes)
+        best, best_iou = None, 0.5
+        if bb is not None:
+            for o in old:
+                if o["key"] in used or not o.get("bbox"):
+                    continue
+                iou = _box_iou(bb, np.asarray(o["bbox"], float))
+                if iou > best_iou:
+                    best, best_iou = o, iou
+        if best is not None:
+            used.add(best["key"])
+            _adopt(c, best)
+            matched.append({"key": c["key"], "geometry_changed": True, "matched_by": "position"})
         else:
             added.append(c["key"])
     removed = [c["key"] for c in old if c["key"] not in used]
     return new, {"matched": matched, "added": added, "removed": removed,
                  "geometry_changed": [m["key"] for m in matched if m["geometry_changed"]]}
+
+
+def _adopt(c: dict, o: dict) -> None:
+    for k in CARRY_FIELDS:
+        if k in o:
+            c[k] = o[k]
+    if o.get("renamed"):
+        c["name"], c["renamed"] = o["name"], True
+        c.pop("auto_name", None)
+    if c["key"] != o["key"]:
+        c["previous_key"] = o["key"]
+
+
+def _hash_of(c: dict, meshes: dict | None):
+    if c.get("hash"):
+        return c["hash"]
+    m = (meshes or {}).get(c["key"])
+    return m.content_hash() if m is not None else None
+
+
+def _bbox_of(c: dict, meshes: dict | None):
+    if c.get("bbox"):
+        return np.asarray(c["bbox"], float)
+    m = (meshes or {}).get(c["key"])
+    return np.asarray(m.bounds, float) if m is not None and m.n_faces else None
+
+
+def _box_iou(a: np.ndarray, b: np.ndarray) -> float:
+    """Volume overlap of two boxes over their union; boxes are padded by 1% so flat parts still compare."""
+    pad = 0.005 * max(float((a[1] - a[0]).max()), float((b[1] - b[0]).max()))
+    a0, a1, b0, b1 = a[0] - pad, a[1] + pad, b[0] - pad, b[1] + pad
+    inter = float(np.prod(np.clip(np.minimum(a1, b1) - np.maximum(a0, b0), 0, None)))
+    union = float(np.prod(a1 - a0) + np.prod(b1 - b0)) - inter
+    return inter / union if union > 0 else 0.0
+
+
+MAX_PARTS = 400
+
+
+def apply_part_op(items: list, op: dict) -> tuple[list, dict]:
+    """Apply one part edit to [(record, mesh)] (untransformed). Deterministic, so it can be replayed on re-import.
+
+    Ops: {"op": "split", "keys"}, {"op": "merge", "keys", "name"?}, {"op": "delete", "keys"}.
+    """
+    from ..geometry.mesh import merge_meshes, submesh
+    from ..geometry.parts import body_face_groups, body_key, limit_parts
+    kind = op.get("op")
+    keys = list(op.get("keys") or [])
+    present = {rec["key"] for rec, _ in items}
+    missing = [k for k in keys if k not in present]
+    ks = set(keys) & present
+    if kind == "delete":
+        out = [(r, m) for r, m in items if r["key"] not in ks]
+        return out, {"missing": missing, "summary": f"Deleted {len(ks)} part{'s' if len(ks) != 1 else ''}"}
+    if kind == "merge":
+        if len(ks) < 2:
+            return items, {"missing": missing, "summary": "Merge needs two or more parts"}
+        sel = [(r, m) for r, m in items if r["key"] in ks]
+        sel.sort(key=lambda rm: -rm[1].n_faces)
+        first = sel[0][0]
+        name = op.get("name") or first["name"]
+        mesh = merge_meshes([m for _, m in sel], name=name)
+        rec = {k: v for k, v in first.items() if k not in ("index", "hash", "faces", "vertices", "bbox", "previous_key")}
+        rec.update({"key": "merge:" + hashlib.sha1("|".join(sorted(ks)).encode()).hexdigest()[:10], "name": name,
+                    "closed": all(r.get("closed") for r, _ in sel), "_changed": True, "merged_from": sorted(ks)})
+        if op.get("name"):
+            rec["renamed"] = True
+            rec.pop("auto_name", None)
+        out, placed = [], False
+        for r, m in items:
+            if r["key"] in ks:
+                if not placed:
+                    out.append((rec, mesh))
+                    placed = True
+                continue
+            out.append((r, m))
+        return out, {"missing": missing, "summary": f"Merged {len(ks)} parts into {name}"}
+    if kind == "split":
+        out, made = [], 0
+        room = max(50, MAX_PARTS - len(items))
+        for r, m in items:
+            if r["key"] not in ks:
+                out.append((r, m))
+                continue
+            groups = body_face_groups(m) if m.n_faces else []
+            if len(groups) <= 1:
+                out.append((r, m))
+                continue
+            bodies = [submesh(m, g, m.name) for g in groups]
+            bkeys = [body_key(b) for b in bodies]
+            kept, _ = limit_parts([(k, b) for k, b in zip(bkeys, bodies)], room)
+            seen: dict[str, int] = {}
+            for n, (bk, b, _src) in enumerate(kept, start=1):
+                if bk == "Small parts":
+                    bk = "small"
+                seen[bk] = seen.get(bk, 0) + 1
+                key = f"{r['key']}#{bk}" + (f".{seen[bk]}" if seen[bk] > 1 else "")
+                single = len(items) == 1 and not r.get("renamed")
+                base = r["name"] or "Part"
+                nm = f"Body {n}" if single else (f"{base}.{n}" if base[-1:].isdigit() else f"{base} {n}")
+                rec = {k: v for k, v in r.items() if k not in ("index", "hash", "faces", "vertices", "bbox", "renamed", "previous_key", "merged_from")}
+                rec.update({"key": key, "name": nm, "auto_name": True, "_changed": True, "split_from": r["key"]})
+                if not single:
+                    rec["parent"] = (r.get("parent") + "/" if r.get("parent") else "") + r["name"]
+                out.append((rec, b))
+                made += 1
+        return out, {"missing": missing, "summary": f"Split {len(ks)} part{'s' if len(ks) != 1 else ''} into {made} bodies"}
+    raise ValueError(f"unknown part operation {kind!r}")
 
 
 def rotation_matrix(rx: float, ry: float, rz: float) -> np.ndarray:

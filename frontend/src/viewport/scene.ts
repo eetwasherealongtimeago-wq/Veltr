@@ -63,6 +63,7 @@ export class ViewportScene {
   private flow = new THREE.Group();
   private helpers = new THREE.Group();
   private markers = new THREE.Group();
+  private guides = new THREE.Group();
   private surfaces = new Map<string, SurfaceEntry>();
   private ground: THREE.Mesh;
   private grid: THREE.LineSegments | null = null;
@@ -118,7 +119,7 @@ export class ViewportScene {
     this.ground = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.ShadowMaterial({ opacity: 0.32, color: "#000000" }));
     this.ground.receiveShadow = true;
     this.helpers.add(this.ground);
-    this.scene.add(this.models, this.results, this.flow, this.helpers, this.markers);
+    this.scene.add(this.models, this.results, this.flow, this.helpers, this.markers, this.guides);
     this.setQuality("medium");
     this.loop();
   }
@@ -139,6 +140,7 @@ export class ViewportScene {
     this.clearGroup(this.results);
     this.clearGroup(this.flow);
     this.clearGroup(this.markers);
+    this.clearGroup(this.guides);
     this.envTex?.dispose();
     this.renderer.dispose();
   }
@@ -649,6 +651,32 @@ export class ViewportScene {
       const l = new THREE.Line(g, new THREE.LineBasicMaterial({ color: "#e9d6b0", depthTest: false }));
       l.renderOrder = 10;
       this.markers.add(l);
+    }
+    this.needsRender = true;
+  }
+
+  /** Outline circles drawn over the model (found wheels): centre, axis ("x" | "y" | "z") and radius in metres. */
+  setRings(rings: { center: number[]; axis: string; radius: number; highlight?: boolean }[]) {
+    this.clearGroup(this.guides);
+    for (const r of rings) {
+      const n = 96;
+      const pts: THREE.Vector3[] = [];
+      const ax = "xyz".indexOf(r.axis);
+      const [u, v] = [0, 1, 2].filter((k) => k !== ax);
+      for (const rad of [r.radius, r.radius * 0.04]) {
+        for (let i = 0; i <= n; i++) {
+          const a = (i / n) * Math.PI * 2;
+          const p = [...r.center];
+          p[u] += rad * Math.cos(a);
+          p[v] += rad * Math.sin(a);
+          pts.push(new THREE.Vector3(p[0], p[1], p[2]));
+        }
+        const g = new THREE.BufferGeometry().setFromPoints(pts.splice(0));
+        const l = new THREE.Line(g, new THREE.LineBasicMaterial({ color: r.highlight ? "#f1c27d" : "#e9d6b0", depthTest: false, transparent: true, opacity: 0.95 }));
+        l.renderOrder = 11;
+        l.raycast = () => {};
+        this.guides.add(l);
+      }
     }
     this.needsRender = true;
   }

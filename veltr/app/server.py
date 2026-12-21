@@ -349,18 +349,25 @@ def create_app(state: AppState | None = None, require_token: bool = True) -> Fas
         proj().remove(k, eid)
         return J({"ok": True})
 
+    @app.get("/api/entities/{kind}/{eid}/dependents")
+    def entity_dependents(kind: str, eid: str):
+        k = kind if kind == "models" else _kind(kind)
+        p = proj()
+        p.get(k, eid)
+        return J({"dependents": p.dependents(k, eid)})
+
     @app.post("/api/entities/{kind}/{eid}/duplicate")
     def duplicate_entity(kind: str, eid: str, body: dict = Body(default={})):
         return J(proj().duplicate(_kind(kind), eid, body.get("name")))
 
     # ---------------------------------------------------------------- models
-    def _import_job(src, name, unit, model_id, cleanup: str | None):
+    def _import_job(src, name, unit, model_id, cleanup: str | None, split: str | None = None):
         p = proj()
 
         def job(ctx):
             ctx.progress(0.05, f"Reading {os.path.basename(src)}")
             try:
-                m = p.import_model(src, name=name or None, unit=unit or None, model_id=model_id or None)
+                m = p.import_model(src, name=name or None, unit=unit or None, model_id=model_id or None, split=split or None)
             finally:
                 if cleanup:
                     shutil.rmtree(cleanup, ignore_errors=True)
@@ -370,19 +377,46 @@ def create_app(state: AppState | None = None, require_token: bool = True) -> Fas
         return J({"job": j.to_dict()})
 
     @app.post("/api/models/import")
-    async def import_upload(file: UploadFile = File(...), name: str = Form(""), unit: str = Form(""), model_id: str = Form("")):
+    async def import_upload(file: UploadFile = File(...), name: str = Form(""), unit: str = Form(""), model_id: str = Form(""),
+                            split: str = Form("")):
         td = tempfile.mkdtemp(prefix="veltr_import_")
         fn = os.path.join(td, os.path.basename(file.filename or "model.stl"))
         with open(fn, "wb") as f:
             while chunk := await file.read(1 << 20):
                 f.write(chunk)
-        return _import_job(fn, name, unit, model_id, td)
+        return _import_job(fn, name, unit, model_id, td, split)
 
     @app.post("/api/models/import-path")
     def import_path(body: dict = Body(...)):
         if not os.path.isfile(body["path"]):
             raise HTTPException(404, "file not found")
-        return _import_job(body["path"], body.get("name"), body.get("unit"), body.get("model_id"), None)
+        return _import_job(body["path"], body.get("name"), body.get("unit"), body.get("model_id"), None, body.get("split"))
+
+    @app.post("/api/models/{mid}/parts")
+    def model_parts(mid: str, body: dict = Body(...)):
+        """Split, merge or delete parts (a new model revision)."""
+        return J(proj().edit_parts(mid, body["ops"], note=body.get("note", "")))
+
+    @app.post("/api/models/{mid}/components")
+    def model_components(mid: str, body: dict = Body(...)):
+        """Change role, material, visibility, group or name of several parts at once."""
+        return J(proj().patch_components(mid, body["keys"], body["patch"]))
+
+    @app.get("/api/models/{mid}/wheels")
+    def model_wheels(mid: str, flip: bool = False):
+        return J(proj().find_wheels(mid, flip=flip))
+
+    @app.post("/api/models/{mid}/wheels")
+    def model_assign_wheels(mid: str, body: dict = Body(...)):
+        return J(proj().assign_wheels(mid, body["wheels"], orient=bool(body.get("orient")), rotation=body.get("rotation")))
+
+    @app.post("/api/models/{mid}/place")
+    def model_place(mid: str, body: dict = Body(default={})):
+        return J(proj().place_model(mid, rotation=body.get("rotation"), ground=bool(body.get("ground", True))))
+
+    @app.post("/api/models/{mid}/revert")
+    def model_revert(mid: str, body: dict = Body(...)):
+        return J(proj().revert_model(mid, int(body["revision"])))
 
     @app.get("/api/models/{mid}/geometry")
     def model_geometry(mid: str, transformed: bool = True, max_faces: int = 0):
@@ -392,8 +426,11 @@ def create_app(state: AppState | None = None, require_token: bool = True) -> Fas
         for c, m in p.model_meshes(mid, transformed=transformed):
             if max_faces and m.n_faces > max_faces:
                 m = decimate(m, max_faces)
+            col = c.get("color_override") or c.get("color")
+            if isinstance(col, (list, tuple)) and len(col) >= 3:  # file colours: sRGB 0..1 floats
+                col = "#" + "".join(f"{int(round(max(0.0, min(1.0, float(x))) * 255)):02x}" for x in col[:3])
             out.append({"key": c["key"], "name": c["name"], "role": c.get("role"), "material": c.get("material"),
-                        "visible": c.get("visible", True), "color": c.get("color"), **m.to_payload()})
+                        "visible": c.get("visible", True), "color": col, **m.to_payload()})
         return J({"model": mid, "revision": p.get("models", mid)["revision"], "components": out})
 
     @app.get("/api/models/{mid}/inspect")

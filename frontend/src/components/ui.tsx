@@ -1,7 +1,7 @@
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Icon } from "./Icon";
-import { useStore } from "../store";
-import type { Metric } from "../api";
+import { errorToast, useStore } from "../store";
+import { api, type Metric } from "../api";
 import { fmt, displayUnit } from "../viz/format";
 
 /** Simulation status: validated / verified estimate / experimental, always icon + label. */
@@ -150,5 +150,55 @@ export function Empty({ title, children }: { title: string; children?: ReactNode
       <div style={{ fontWeight: 500, marginBottom: 4 }}>{title}</div>
       <div className="hint">{children}</div>
     </div>
+  );
+}
+
+interface Dependent { kind: string; id: string; name?: string }
+const KIND_LABEL: Record<string, string> = { setups: "Setup", environments: "Environment", studies: "Study", models: "Model" };
+
+/**
+ * A delete button that asks first. With ``dependentsUrl`` the dialog lists what uses the item, so nothing
+ * disappears from under a setup without the user seeing it.
+ */
+export function DeleteButton({ what, name, onConfirm, dependentsUrl, detail, label = "Delete", small = true, disabled }: {
+  what: string; name: string; onConfirm: () => Promise<unknown>; dependentsUrl?: string; detail?: ReactNode;
+  label?: string; small?: boolean; disabled?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const [deps, setDeps] = useState<Dependent[] | null>(null);
+  const [busy, setBusy] = useState(false);
+  const start = () => {
+    setOpen(true);
+    setDeps(null);
+    if (dependentsUrl) api.get<{ dependents: Dependent[] }>(dependentsUrl).then((r) => setDeps(r.dependents)).catch(() => setDeps([]));
+  };
+  const go = () => {
+    setBusy(true);
+    onConfirm().then(() => setOpen(false)).catch(errorToast).finally(() => setBusy(false));
+  };
+  return (
+    <>
+      <button className={`btn danger${small ? " small" : ""}`} disabled={disabled} onClick={start}><Icon name="trash" size={12} />{label}</button>
+      {open && (
+        <Modal title={`Delete ${what}`} onClose={() => setOpen(false)} foot={
+          <>
+            <button className="btn" onClick={() => setOpen(false)}>Cancel</button>
+            <button className="btn primary" disabled={busy} onClick={go} autoFocus>Delete {what}</button>
+          </>
+        }>
+          <div className="stack" style={{ gap: 8 }}>
+            <div>Delete <b>{name}</b>?</div>
+            {detail}
+            {dependentsUrl && deps === null && <div className="hint">Checking what uses it</div>}
+            {deps && deps.length > 0 && (
+              <div className="callout warning">
+                Used by {deps.map((d) => `${(KIND_LABEL[d.kind] || d.kind).toLowerCase()} "${d.name || d.id}"`).join(", ")}.
+                {" "}They stay, but need a new {what} before they can run again.
+              </div>
+            )}
+          </div>
+        </Modal>
+      )}
+    </>
   );
 }
