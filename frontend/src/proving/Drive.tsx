@@ -6,7 +6,7 @@ import { resolveLoops, sound, type EngineSound, type SoundConfig } from "../soun
 import { useSoundDesign } from "../sound/SynthPanel";
 import { synthPlayer } from "../sound/synth/player";
 import { errorToast, useStore } from "../store";
-import { deltaText, lapTime, tyreWindow } from "./math";
+import { deltaText, lapTime, tyreWindow, sectionAt } from "./math";
 import { CAMERAS, DriveScene, loadCarModel, type CameraMode, type Frame } from "./scene";
 import { DriveClient, InputCapture, type Ready, type StartConfig } from "./session";
 
@@ -212,7 +212,8 @@ class Hud {
       ffb.dataset.clip = f.ffb_clip > 0.05 ? "1" : "";
     }
     // timing
-    this.text("lapno", `Lap ${f.lap}`);
+    const sec = this.ready ? sectionAt(this.ready.track, f.s) : "";
+    this.text("lapno", sec ? `Lap ${f.lap} · ${sec}` : `Lap ${f.lap}`);
     this.text("cur", f.lap_time == null ? "Out lap" : lapTime(f.lap_time));
     this.text("last", lapTime(f.last));
     this.text("best", lapTime(f.best));

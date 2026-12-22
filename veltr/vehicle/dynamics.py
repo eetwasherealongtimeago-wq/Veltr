@@ -1106,7 +1106,8 @@ def road_from_track(track, ds: float = 1.0, roughness: str | None = "A", kerbs: 
     else:
         rough = np.zeros((2, 4))
     return Road(track.name, table, rough, rdx, L, bool(track.closed), float(track.width) / 2, roughness,
-                {"segments": track.meta.get("segments"), "warnings": list(track.meta.get("warnings", []))})
+                {"segments": track.meta.get("segments"), "warnings": list(track.meta.get("warnings", [])),
+                 "sections": track.meta.get("sections")})
 
 
 # ------------------------------------------------------------------ vehicle parameters

@@ -4,6 +4,22 @@ export interface TrackGeo {
   name: string; length_m: number; closed: boolean; width: number; half_width: number; kerb_width: number; kerb_height: number;
   s: number[]; x: number[]; y: number[]; z: number[]; heading: number[]; bank: number[]; grade: number[]; curvature: number[];
   kerb: number[]; line_n: number[];
+  /** Named parts of a real track (from its map data), in lap order. */
+  sections?: { name: string; s_start: number; s_end: number }[];
+  /** Ground around a real track for the view (display only): a grid with heights in decimetres. */
+  terrain?: { x0: number; y0: number; dx: number; nx: number; ny: number; z_dm: number[] };
+}
+
+/** The named section at distance s, if the track has them. */
+export function sectionAt(t: Pick<TrackGeo, "sections">, s: number): string {
+  const sc = t.sections;
+  if (!sc || !sc.length) return "";
+  let lo = 0, hi = sc.length - 1, k = -1;
+  while (lo <= hi) {
+    const m = (lo + hi) >> 1;
+    if (sc[m].s_start <= s) { k = m; lo = m + 1; } else hi = m - 1;
+  }
+  return k < 0 ? sc[sc.length - 1].name : sc[k].name;
 }
 
 /** A point at lateral offset n (+ left of the direction of travel) from station i, on the banked road surface.

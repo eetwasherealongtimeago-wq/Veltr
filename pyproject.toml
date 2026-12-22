@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "veltr"
-version = "0.2.1"
+version = "0.3.0"
 description = "Veltr: engineering and vehicle simulation suite (CFD, FEA, thermal, vehicle dynamics, optimization)"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -43,7 +43,7 @@ veltr = "veltr.__main__:main"
 include = ["veltr*"]
 
 [tool.setuptools.package-data]
-veltr = ["materials/*.json", "web/dist/**/*"]
+veltr = ["materials/*.json", "vehicle/tracks/*.json", "web/dist/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

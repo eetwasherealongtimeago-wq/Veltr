@@ -173,6 +173,8 @@ model, the same time step and the same road.
 | Optimal driver | Laps between 97% and 125% of the quasi-steady lap time | `test_optimal_driver_lap_is_slower_than_quasi_steady_but_close` |
 | Skill levels | Reaction time, scatter and target grip are ordered from beginner to optimal; a professional is faster than a beginner | `test_skill_table_is_ordered`, `test_skills_rank_and_adaptation_report` |
 | Adaptation report | On synthetic lap times the settled lap, the driving time and the distance to it are exact | `test_adaptation_on_synthetic_laps` |
+| Line holding on a narrow road | The optimal driver gets through the first 4 km of the Nordschleife (9 m wide) without an incident, within 1.5 m RMS of its line (95 % within 3 m) | `test_optimal_driver_holds_its_line_through_the_first_kilometres` |
+| Crests | Over an 80 m-radius crest the driver's speed plan keeps at least a quarter of the tyre load; the load gained in a dip is not counted on | `test_speed_plan_slows_for_a_crest` |
 | Wheel input and force feedback | Calibration with a virtual SDL wheel; steering angle and pedal mapping; force level, clipping, damping and soft lock | `tests/test_drive.py` |
 | Road display | Banked road strips, the ghost car, lap timing and gamepad mapping | `frontend/scripts/check-proving.mjs` (`npm test`) |
 
@@ -195,6 +197,32 @@ What is calculated and what is an approximation:
 
 The transient model has not been correlated with measured vehicle data. Its results are engineering estimates for
 comparing designs and setups, not a safety certification.
+
+### The Nordschleife track
+
+The built-in Nordschleife (`veltr/vehicle/tracks/`, built by `tools/build_nordschleife.py`) is checked against
+published figures (`tests/test_tracks.py`):
+
+| Check | Benchmark | Result |
+|---|---|---|
+| Lap length | 20.832 km (published) | 20.770 km, −0.3 % |
+| Centreline | The mapped OpenStreetMap nodes | Mean deviation 0.41 m, largest 1.21 m |
+| Direction | Clockwise | Clockwise |
+| Elevation range | About 300 m (published) | 290 m; lowest point at Breidscheid, highest by T13 |
+| Steepest climb and descent | About 17 % and 11 % (published) | 22.6 % and 14.7 %: **too steep** |
+
+- **Calculated from mapped data:** the layout (OpenStreetMap, © OpenStreetMap contributors, ODbL) and the section
+  names.
+- **Approximation:** the elevation profile comes from a 30 m satellite surface model (Copernicus GLO-30), corrected
+  for the trees along the road and smoothed. The big climbs and descents are right, but crests and compressions
+  shorter than about 100 m are not in it, and local gradients come out steeper than the published ones. The flying
+  crests (Flugplatz, Pflanzgarten) and compressions (Fuchsröhre) are therefore missing or softened. The ground
+  around the track in the 3D view is for display only.
+- **Assumed:** a constant 9 m width, no banking, and kerbs.
+
+With the coupe template the optimal driver went off once on its first lap, at Breidscheid: it braked in the fast
+kink before it, the rear stepped out, and it ran onto the grass. It drove a clean second lap in 9:35.2, within 0.1 %
+of the quasi-steady lap on the same line.
 
 ## Sound
 

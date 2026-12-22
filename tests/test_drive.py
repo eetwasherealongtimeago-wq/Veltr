@@ -266,3 +266,33 @@ def test_drive_websocket_needs_the_token(project):
             with c.websocket_connect("/api/drive/ws") as ws:
                 ws.receive_json()
         assert os.environ.get("VELTR_HOME")
+
+
+def test_device_service_leaves_quit_signals_to_veltr(tmp_path):
+    """SDL must not take over SIGTERM and Ctrl+C: Veltr still stops on them once the wheel service runs."""
+    import signal
+    import subprocess
+    import sys
+    import textwrap
+    if not hasattr(signal, "SIGTERM") or sys.platform == "win32":
+        pytest.skip("POSIX signals")
+    script = tmp_path / "svc.py"
+    script.write_text(textwrap.dedent("""
+        import os, sys, time
+        os.environ["SDL_VIDEODRIVER"] = "dummy"
+        from veltr.app import devices as DV
+        svc = DV.DeviceService()
+        print("ready" if svc.available else "unavailable", flush=True)
+        time.sleep(30)
+    """))
+    p = subprocess.Popen([sys.executable, str(script)], stdout=subprocess.PIPE, text=True)
+    try:
+        first = p.stdout.readline().strip()
+        if first != "ready":
+            pytest.skip("SDL unavailable")
+        time.sleep(0.5)
+        p.send_signal(signal.SIGTERM)
+        assert p.wait(timeout=5) != 0
+    finally:
+        if p.poll() is None:
+            p.kill()

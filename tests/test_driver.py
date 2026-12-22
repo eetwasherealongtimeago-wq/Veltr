@@ -95,3 +95,28 @@ def test_adaptation_on_synthetic_laps():
     assert rep["settled_lap"] == 3
     assert rep["time_to_adapt"] == pytest.approx(90.0 + 86.0 + 84.0)
     assert rep["distance_to_adapt"] == pytest.approx(3 * 2800.0)
+
+
+def test_speed_plan_slows_for_a_crest():
+    """Over a crest the tyres lose load (v² times the vertical curvature): a driver who knows the road keeps enough
+    of it to steer and brake. The load gained in a dip is not counted on."""
+    from veltr.vehicle.lapsim import Track
+    from veltr.vehicle.templates import from_template
+    s = np.arange(0.0, 800.0, 1.0)
+    sig = 20.0
+    hump = (sig * sig / 80.0) * np.exp(-0.5 * ((s - 400.0) / sig) ** 2)  # 80 m radius over the top, 15 % at most
+    v = from_template("coupe")
+    env = DR.envelope(v, D.Weather())
+
+    def plans(z):
+        road = D.road_from_track(Track("hump", s, np.zeros_like(s), z, width=10.0, closed=False))
+        T = road.table
+        ones = np.ones(len(T))
+        args = (DR.racing_line(road, car_width=2.0), env, ones, ones, ones, T[:, D.T_GR], T[:, D.T_BK], False, v.mass, 90.0)
+        return DR.speed_plan(*args), DR.speed_plan(*args, kv=T[:, D.T_KV]), T[road.station(400.0), D.T_KV], road.station(400.0)
+
+    flat, crest, kv_top, top = plans(hump)
+    assert kv_top < -0.008
+    assert crest[top] <= np.sqrt(0.75 * D.G / -kv_top) * 1.01 < flat[top]
+    flat, dip, kv_bottom, bottom = plans(-hump)
+    assert kv_bottom > 0.008 and dip[bottom] <= flat[bottom] + 1e-9

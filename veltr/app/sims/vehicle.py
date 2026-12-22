@@ -64,7 +64,7 @@ def track_from(project, setup, params):
     if tid in TRACKS:
         return TRACKS[tid]()
     if not tid or tid not in project.data["tracks"]:
-        raise ValueError("choose a track (built-in: handling, oval, skidpad, or one from the Tracks panel)")
+        raise ValueError("choose a track (built-in: handling, nordschleife, oval, skidpad, or one from the Tracks panel)")
     t = project.data["tracks"][tid]
     kind = t.get("kind", "points")
     if kind == "builtin":

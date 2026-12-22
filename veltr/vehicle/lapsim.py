@@ -226,7 +226,29 @@ def handling_circuit() -> Track:
     return closed_circuit("Veltr handling circuit", segs, free=(2, 7))
 
 
-TRACKS = {"skidpad": skidpad, "oval": oval, "handling": handling_circuit}
+def nordschleife() -> Track:
+    """The Nürburgring Nordschleife from its OpenStreetMap centreline (built by tools/build_nordschleife.py).
+
+    The layout is calculated from the mapped centreline; the elevation profile is approximate (a 30 m satellite
+    surface model); width, banking and kerbs are not in the source data. ``meta`` carries the named sections, the
+    checks against the published figures, what is accurate and what is not, and the data attributions.
+    """
+    import json
+    import os
+    with open(os.path.join(os.path.dirname(__file__), "tracks", "nordschleife.json"), encoding="utf-8") as f:
+        d = json.load(f)
+    t = Track(d["name"], np.asarray(d["x"], float), np.asarray(d["y"], float), np.asarray(d["z"], float), None,
+              width=float(d["width_m"]), closed=True)
+    t.meta.update({"sections": d["sections"], "checks": d["checks"], "accuracy": d["accuracy"],
+                   "attribution": d["attribution"], "description": d["description"], "z_base_m": d["z_base_m"],
+                   "source": "OpenStreetMap (Daylight v1.58), Copernicus DEM GLO-30, Meta/WRI canopy height"})
+    ter = os.path.join(os.path.dirname(__file__), "tracks", "nordschleife_terrain.json")
+    if os.path.exists(ter):
+        t.meta["terrain_file"] = ter
+    return t
+
+
+TRACKS = {"skidpad": skidpad, "oval": oval, "handling": handling_circuit, "nordschleife": nordschleife}
 
 
 @dataclass

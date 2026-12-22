@@ -277,6 +277,9 @@ class DeviceService:
         sdl2 = self.sdl
         # devices must keep reporting while the app window is not focused
         sdl2.SDL_SetHint(sdl2.SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, b"1")
+        # SDL would otherwise take over Ctrl+C and SIGTERM (turning them into its own quit event), and Veltr would
+        # no longer stop on them
+        sdl2.SDL_SetHint(sdl2.SDL_HINT_NO_SIGNAL_HANDLERS, b"1")
         flags = sdl2.SDL_INIT_JOYSTICK | sdl2.SDL_INIT_EVENTS
         if sdl2.SDL_Init(flags | sdl2.SDL_INIT_HAPTIC) != 0 and sdl2.SDL_Init(flags) != 0:
             self.error = "SDL could not start its joystick system: " + sdl2.SDL_GetError().decode(errors="replace")

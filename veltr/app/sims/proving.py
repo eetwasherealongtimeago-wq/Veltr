@@ -425,7 +425,7 @@ register(SimType(
         Param("abs", True, "ABS", kind="bool", group="Conditions"),
         Param("tc", False, "Traction control", kind="bool", group="Conditions"),
         Param("also_tracks", "", "Also test on tracks", kind="text", group="Tracks and vehicles",
-              help="Track ids or built-in tracks (handling, oval, skidpad), comma separated."),
+              help="Track ids or built-in tracks (handling, nordschleife, oval, skidpad), comma separated."),
         Param("also_vehicles", "", "Also test vehicles", kind="text", group="Tracks and vehicles",
               help="Vehicle ids, comma separated: other configurations to compare under the same conditions."),
         Param("tyre_temperature", True, "Tyre temperature model", kind="bool", group="Model"),

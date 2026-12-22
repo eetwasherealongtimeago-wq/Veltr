@@ -63,7 +63,8 @@ function NewTest({ onCreated }: { onCreated: (sid: string) => void }) {
         </div>
         <label>Track</label>
         <select value={track} onChange={(e) => setTrack(e.target.value)}>
-          <option value="handling">Veltr handling circuit</option><option value="oval">Oval</option><option value="skidpad">Skidpad</option>
+          <option value="handling">Veltr handling circuit</option><option value="nordschleife">Nordschleife (20.8 km)</option>
+          <option value="oval">Oval</option><option value="skidpad">Skidpad</option>
           {tracks.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
         </select>
         <label>Weather</label>
@@ -197,7 +198,7 @@ function CaseView({ run, c }: { run: RunRecord; c: any }) {
               <tbody>
                 {(c.corners || []).map((cn: any, i: number) => (
                   <tr key={i}>
-                    <td>{cn.id}</td><td>{cn.direction}</td><td className="num">{Math.round(cn.radius)} m</td>
+                    <td>{cn.id}{cn.name ? <span className="hint"> {cn.name}</span> : null}</td><td>{cn.direction}</td><td className="num">{Math.round(cn.radius)} m</td>
                     {Object.keys(ev.corner_times).map((k) => <td key={k} className="num">{fmt(ev.corner_times[k][i], 2, " s")}</td>)}
                   </tr>
                 ))}
@@ -216,7 +217,8 @@ function CaseView({ run, c }: { run: RunRecord; c: any }) {
               <tbody>
                 {ev.incidents.map((x: any, i: number) => (
                   <tr key={i}>
-                    <td>{x.corner ?? "between corners"}</td><td className="num">{x.count}</td>
+                    <td>{x.corner ?? "between corners"}{x.corner && c.corners?.[x.corner - 1]?.name ? <span className="hint"> {c.corners[x.corner - 1].name}</span> : null}</td>
+                    <td className="num">{x.count}</td>
                     <td>{Object.entries(x.by_skill || {}).map(([k, n]) => `${SKILL_NAMES[k] || k} ${n}`).join(", ")}</td>
                     <td className="hint" style={{ whiteSpace: "normal" }}>{x.main_cause}</td>
                   </tr>

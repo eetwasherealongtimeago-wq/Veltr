@@ -240,6 +240,15 @@ class DriveSession:
         self.ev0 = len(self.drv.events)
         self.inc0 = self.drv.incidents
 
+    def _terrain(self) -> dict | None:
+        """The ground grid of a real track, for the view only."""
+        path = self.track.meta.get("terrain_file")
+        if not path:
+            return None
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return {k: d[k] for k in ("x0", "y0", "dx", "nx", "ny", "z_dm")}
+
     def describe(self) -> dict:
         r, v = self.road, self.vehicle
         every = max(1, len(r.table) // 3000)
@@ -251,7 +260,7 @@ class DriveSession:
                    **{c: self.reference[c][::k] for c in ("s", "t", "x", "y")}}
         tf = v.tire_front
         return {"track": {**geo, "half_width": r.half_width, "kerb_width": self.opts.kerb_width, "kerb_height": self.opts.kerb_height,
-                          "line_n": self.line.n[::every]},
+                          "line_n": self.line.n[::every], "sections": r.meta.get("sections") or [], "terrain": self._terrain()},
                 "corners": self.corners, "reference": ref, "mode": self.mode, "input": self.input, "gearbox": self.gearbox,
                 "auto_clutch": self.auto_clutch, "skill": self.drv.skill.name, "aids": self.aids,
                 "weather": {"kind": self.weather.kind, **{k: x for k, x in self.weather.spec().items() if isinstance(x, (int, float, str))}},
@@ -269,7 +278,8 @@ class DriveSession:
                 "notes": self.notes + [INPUT_NOTES[self.input] if self.mode == "human" else
                                        f"The {self.drv.skill.name.lower()} automated driver is driving and learning the car."]
                          + ([FFB_NOTE] if self.input == "device" and self.mode == "human" else []),
-                "limitations": list(D.LIMITATIONS)}
+                "limitations": list(D.LIMITATIONS) + [f"Track {k}: {v}" for k, v in (self.track.meta.get("accuracy") or {}).items()]
+                + list(self.track.meta.get("attribution") or [])}
 
     # ---------------------------------------------------------------- inputs (from the websocket thread)
     def set_input(self, msg: dict):

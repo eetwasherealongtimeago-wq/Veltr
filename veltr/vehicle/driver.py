@@ -302,6 +302,13 @@ def find_corners(road: D.Road, line: Line, min_kappa: float = 1 / 250.0, merge_m
                     "s_start": float(road.table[a % N, D.T_S]), "s_end": float(road.table[b % N, D.T_S]),
                     "s_apex": float(road.table[apex, D.T_S]), "radius": float(1 / max(k[apex], 1e-6)),
                     "direction": "left" if line.kappa[apex] > 0 else "right"})
+    sections = (road.meta or {}).get("sections") or []
+    for c in out:
+        # the named section the apex is in (a track's own corner names, where its data has them)
+        here = [sc for sc in sections if sc["s_start"] <= c["s_apex"] <= sc["s_end"]]
+        before = [sc for sc in sections if sc["s_start"] <= c["s_apex"]]
+        if here or before:
+            c["name"] = (here or before)[-1]["name"]
     return out
 
 
@@ -349,10 +356,14 @@ def zones(road: D.Road, corners: list[dict], approach_m: float = 250.0, exit_m: 
 
 # ------------------------------------------------------------------ speed plan
 def speed_plan(line: Line, env: Envelope, lat_conf: np.ndarray, brake_conf: np.ndarray, exit_conf: np.ndarray,
-               grade: np.ndarray, bank: np.ndarray, closed: bool, mass: float, v_cap: float, trail=1.0) -> np.ndarray:
+               grade: np.ndarray, bank: np.ndarray, closed: bool, mass: float, v_cap: float, trail=1.0,
+               kv: np.ndarray | None = None) -> np.ndarray:
     """Quasi-steady speed along the line with the driver's belief of the grip (forward and backward passes).
     ``trail`` (scalar or per station) is how much braking is carried into the turn: 1 uses the whole friction
-    ellipse, 0 finishes braking before turning in."""
+    ellipse, 0 finishes braking before turning in. ``kv`` is the road's vertical curvature (1/m, positive in a dip):
+    the tyres' load scales with cos(grade) + v² kv / g, so a driver who knows the road slows for the load lost over
+    crests. The load gained in dips is not counted on: tyre grip rises less than in proportion to load, and the
+    extra load goes mostly to the outer and front wheels."""
     N = len(line.kappa)
     trail = np.broadcast_to(np.asarray(trail, float), (N,))
     p_ell = 1.0 + 2.0 * (1.0 - trail)
@@ -360,20 +371,30 @@ def speed_plan(line: Line, env: Envelope, lat_conf: np.ndarray, brake_conf: np.n
     vg = env.v
     vc = np.full(N, v_cap)
     bank_ay = G * np.sin(bank) * np.sign(line.kappa)
+    cosg = np.cos(grade)
+    kv = np.zeros(N) if kv is None else np.asarray(kv, float)
+
+    def load(v, i):
+        return max(cosg[i] + min(v * v * kv[i] / G, 0.0), 0.2)
+
     for i in range(N):
         if ak[i] < 1e-5:
             continue
         lo, hi = 1.0, v_cap
         for _ in range(26):
             mid = 0.5 * (lo + hi)
-            cap = lat_conf[i] * np.interp(mid, vg, env.ay) + bank_ay[i]
+            cap = lat_conf[i] * np.interp(mid, vg, env.ay) * load(mid, i) + bank_ay[i]
             lo, hi = (mid, hi) if mid * mid * ak[i] <= cap else (lo, mid)
         vc[i] = lo
+    # over a sharp crest the load can go so low that the car must slow even on a straight
+    for i in range(N):
+        if kv[i] < -1e-5:
+            vc[i] = min(vc[i], math.sqrt(max(cosg[i] - 0.25, 0.05) * G / -kv[i]))
     slope = np.sin(grade)
 
     def usage(v, i, conf):
         need = max(v * v * ak[i] - bank_ay[i], 0.0)
-        return min(need / max(conf * np.interp(v, vg, env.ay), 1e-6), 1.0)
+        return min(need / max(conf * np.interp(v, vg, env.ay) * load(v, i), 1e-6), 1.0)
 
     order = np.arange(N)
     i0 = int(np.argmin(vc)) if closed else 0
@@ -386,7 +407,7 @@ def speed_plan(line: Line, env: Envelope, lat_conf: np.ndarray, brake_conf: np.n
             v = min(v, vc[i])
             vf[i] = v
             r = usage(v, i, lat_conf[i])
-            grip = mass * np.interp(v, vg, env.ax_drive) * math.sqrt(max(1.0 - r * r, 0.0)) * env.traction_share(v, r)
+            grip = mass * np.interp(v, vg, env.ax_drive) * load(v, i) * math.sqrt(max(1.0 - r * r, 0.0)) * env.traction_share(v, r)
             F = min(exit_conf[i] * grip, np.interp(v, vg, env.F_drive))
             a = (F - np.interp(v, vg, env.F_resist)) / mass - G * slope[i]
             v = math.sqrt(max(v * v + 2 * a * line.ds[i], 0.25))
@@ -399,7 +420,7 @@ def speed_plan(line: Line, env: Envelope, lat_conf: np.ndarray, brake_conf: np.n
             r = usage(v, i, lat_conf[i])
             e = math.sqrt(max(1.0 - r * r, 0.0))
             e = e ** p_ell[i]  # drivers who do not trail-brake finish braking before turning in
-            d = brake_conf[i] * np.interp(v, vg, env.ax_brake) * e + np.interp(v, vg, env.F_resist) / mass + G * slope[i]
+            d = brake_conf[i] * np.interp(v, vg, env.ax_brake) * load(v, i) * e + np.interp(v, vg, env.F_resist) / mass + G * slope[i]
             ip = i - 1 if (i > 0 or closed) else 0
             v = math.sqrt(max(v * v + 2 * max(d, 0.3) * line.ds[ip], 0.0))
     return np.minimum(vf, vb)
@@ -504,6 +525,7 @@ class Driver:
         self.thr_cap = 1.0
         self.brk_cap = 1.0
         self.rear_sat = 0.0
+        self.beta_seen = 0.0  # the car's sideslip as the driver reads it from the scene: its steady part (rad)
         self.k_lead = 1.0  # how much of its own delay the driver anticipates
         self.k_prev = 1.0
         self.lap_scale = 1.0
@@ -537,7 +559,7 @@ class Driver:
         lat, brk, ext = lat * g, brk * g, ext * g
         T = self.road.table
         self.plan = speed_plan(self.line, self.env, lat * self.lap_scale, brk, ext, T[:, D.T_GR], T[:, D.T_BK],
-                               self.road.closed, self.mass, self.vmax, trail)
+                               self.road.closed, self.mass, self.vmax, trail, kv=T[:, D.T_KV])
         self.trail_now = trail
 
     def tyre_feel(self) -> float:
@@ -614,6 +636,7 @@ class Driver:
                 sim.place(float(self.road.table[i, D.T_S]), float(self.line.n[i]), 0.0, gear=1)
                 self.thr = self.brk = self.steer = 0.0
                 self.thr_cap = self.brk_cap = 1.0
+                self.beta_seen = 0.0
                 self.mistake = None  # the mistake ended with the incident
                 self.slow_since = -1.0
                 if self.queue is not None:
@@ -659,7 +682,13 @@ class Driver:
         c0, s0 = math.cos(S[D.S_PSI]), math.sin(S[D.S_PSI])
         px = S[D.S_X] + tp * (S[D.S_VX] * c0 - S[D.S_VY] * s0)
         py = S[D.S_Y] + tp * (S[D.S_VX] * s0 + S[D.S_VY] * c0)
-        ppsi = S[D.S_PSI] + tp * S[D.S_R]
+        # aimed along the direction the car is travelling, as drivers judge it from the scene flowing past: their
+        # heading differs from it by the body sideslip, several degrees at speed, which over a preview of tens of
+        # metres would hold the car metres wide of its line. Only the steady part of the sideslip is read that way
+        # (about 0.6 s to take it in); a sudden slide still turns the view and is steered against.
+        b_now = math.atan2(float(S[D.S_VY]), max(float(S[D.S_VX]), 1.0)) if v > 3.0 else 0.0
+        self.beta_seen += (b_now - self.beta_seen) * min(self.dt / 0.6, 1.0)
+        ppsi = S[D.S_PSI] + float(np.clip(self.beta_seen, -0.1, 0.1)) + tp * S[D.S_R]
         # drivers with slower reactions look further ahead (a shorter preview with a long delay weaves)
         Lp = max(5.0, max(sk.preview, 2.2 * (sk.reaction + sk.lag)) * self.k_prev * v + 2.5)
         i_pred = self.station(s + tp * v)

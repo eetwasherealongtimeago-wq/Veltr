@@ -1,5 +1,46 @@
 # Changelog
 
+## [0.3.0]
+
+The virtual proving ground: drive the car yourself, or have automated drivers test it, on the same vehicle physics.
+
+- **Driving simulator** (Proving ground → Drive):
+  - A time-domain vehicle model: body motion with heave, roll and pitch, four unsprung masses, combined-slip tyres
+    with temperature, aero with wind, engine, clutch, gears, differentials, brakes, ABS and traction control. It uses
+    the vehicle's own geometry, weight distribution, suspension, tyres, aero and powertrain.
+  - A 3D view of the track with the car's imported model (steering, spinning wheels, body roll and pitch), five
+    cameras, and a HUD with timing, delta to a reference lap or ghost car, tyre temperatures, pedals, steering,
+    force feedback, gear, rpm and g-g.
+  - Keyboard, controller, or a steering wheel with pedals and shifter (Thrustmaster T300RS and others): bind each
+    control by moving it, set the wheel rotation (up to 1080° on a T300RS), and tune the force feedback. The force is
+    the model's steering torque from the tyres' aligning moment and the caster trail.
+  - Automatic, sequential or H-pattern gearbox, with an automatic or pedal clutch (the engine can stall).
+- **Automated drivers:** beginner, intermediate, advanced, professional and optimal. They differ in reaction time,
+  consistency, racing line, braking and throttle control, and make and recover from mistakes. Each learns the car lap
+  by lap; the results report **how long each driver took to get used to the car** (laps, driving time, distance and
+  lap time gained).
+- **Automated tests:** repeated runs across tracks, weather (dry to ice, wind) and vehicles. They score drivability,
+  stability, predictability, difficulty, mistake recovery and overall performance, each with its rule. Engineering
+  findings name the corner and phase. Suggested changes (brake balance, anti-roll bars, differential, gearing, aero
+  balance) are checked by driving the changed car again.
+- **Telemetry and lap comparison:** every lap is saved with full telemetry. Compare up to four laps (yours or the
+  automated drivers') for speed, time gained and lost, pedals, steering, lateral acceleration, sideslip and gear.
+- **Nordschleife:** the Nürburgring Nordschleife as a built-in track, from its OpenStreetMap centreline (within 0.3 %
+  of the published lap length), with its named sections shown while driving and in the results. Its elevation
+  profile is approximate (a 30 m satellite surface model): the big climbs and descents are right, but short crests
+  and compressions are not in it, and width, banking and kerbs are assumed. See the track's notes in the app.
+- Every result says what is calculated by the vehicle model, what comes from the model of a driver, and what is a
+  scoring judgement. The results are engineering estimates, not a safety certification.
+
+Also in this release:
+
+- The automated drivers steer along the direction the car is travelling, not where its nose points. At speed the
+  two differ by the body's sideslip, which held them a metre or more wide of their line. On the narrow Nordschleife
+  that was enough to put wheels on the grass.
+- The automated drivers slow for crests, where the tyres lose load.
+- Veltr stops on Ctrl+C and on a system shutdown again once a game controller or wheel has been looked for. The
+  controller library had taken over those signals.
+
 ## [0.2.1]
 
 Fixes for updating on Windows.

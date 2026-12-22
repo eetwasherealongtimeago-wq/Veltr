@@ -48,6 +48,35 @@ function genericBody(v: VehicleGeo): THREE.Group {
   return g;
 }
 
+/** The ground grid of a real track (display only), z in decimetres from the track's lowest point. */
+function terrainMesh(tr: NonNullable<TrackGeo["terrain"]>, mat: THREE.Material): THREE.Mesh {
+  const { x0, y0, dx, nx, ny, z_dm } = tr;
+  const pos = new Float32Array(nx * ny * 3), uv = new Float32Array(nx * ny * 2);
+  for (let j = 0; j < ny; j++) {
+    for (let i = 0; i < nx; i++) {
+      const k = j * nx + i;
+      pos[3 * k] = x0 + i * dx; pos[3 * k + 1] = y0 + j * dx; pos[3 * k + 2] = z_dm[k] / 10;
+      uv[2 * k] = i * dx / 30; uv[2 * k + 1] = j * dx / 30;
+    }
+  }
+  const idx = new Uint32Array((nx - 1) * (ny - 1) * 6);
+  let n = 0;
+  for (let j = 0; j < ny - 1; j++) {
+    for (let i = 0; i < nx - 1; i++) {
+      const a = j * nx + i, b = a + 1, c = a + nx, d = c + 1;
+      idx[n++] = a; idx[n++] = b; idx[n++] = d; idx[n++] = a; idx[n++] = d; idx[n++] = c;
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  g.setAttribute("uv", new THREE.BufferAttribute(uv, 2));
+  g.setIndex(new THREE.BufferAttribute(idx, 1));
+  g.computeVertexNormals();
+  const m = new THREE.Mesh(g, mat);
+  m.receiveShadow = true;
+  return m;
+}
+
 function tyreMesh(v: VehicleGeo): THREE.Object3D {
   const r = v.wheel_radius, w = v.tyre_width;
   const g = new THREE.Group();
@@ -125,9 +154,12 @@ export class DriveScene {
     mesh(ribbon(t, -hw, hw, { vScale: 12 }), asphalt);
     const grass = new THREE.MeshStandardMaterial({ color: snow ? 0xe4e8ec : 0x56683f, roughness: 1, map: noiseTexture(256, 40) });
     grass.map!.wrapS = grass.map!.wrapT = THREE.RepeatWrapping;
-    // grass from the kerb line out, 2 cm below the road (as in the vehicle model)
-    mesh(ribbon(t, hw, hw + 60, { dz0: -0.02, dz1: -0.3, vScale: 30 }), grass);
-    mesh(ribbon(t, -hw - 60, -hw, { dz0: -0.3, dz1: -0.02, vScale: 30 }), grass);
+    // grass from the kerb line out, 2 cm below the road (as in the vehicle model); with a terrain grid the ground
+    // beyond it is the terrain (held 0.35 m below the road within 16 m of the centreline)
+    const gw = t.terrain ? 12 : 60, gdz = t.terrain ? -0.33 : -0.3;
+    mesh(ribbon(t, hw, hw + gw, { dz0: -0.02, dz1: gdz, vScale: 30 }), grass);
+    mesh(ribbon(t, -hw - gw, -hw, { dz0: gdz, dz1: -0.02, vScale: 30 }), grass);
+    if (t.terrain) this.trackGroup.add(terrainMesh(t.terrain, grass));
     // white edge lines
     const line = new THREE.MeshStandardMaterial({ color: 0xe8e8e3, roughness: 0.7 });
     mesh(ribbon(t, hw - 0.35, hw - 0.2, { dz0: 0.004, dz1: 0.004 }), line);
@@ -154,7 +186,8 @@ export class DriveScene {
     sl.receiveShadow = true;
     this.trackGroup.add(sl);
     // ground far away
-    const zmin = Math.min(...t.z);
+    let zmin = t.z.reduce((m, v) => Math.min(m, v), Infinity);
+    if (t.terrain) zmin = Math.min(zmin, t.terrain.z_dm.reduce((m, v) => Math.min(m, v), Infinity) / 10) - 1;
     const ground = new THREE.Mesh(new THREE.PlaneGeometry(12000, 12000), new THREE.MeshStandardMaterial({ color: snow ? 0xd9dee2 : 0x4d5c39, roughness: 1 }));
     ground.position.set(t.x[0], t.y[0], zmin - 0.6);
     this.trackGroup.add(ground);

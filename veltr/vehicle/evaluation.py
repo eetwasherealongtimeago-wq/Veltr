@@ -392,7 +392,7 @@ def feedback(case: CaseResult) -> list[dict]:
     sf, sr = _saturation(cat, v)
     for ci, c in enumerate(corners):
         cid = c["id"]
-        where = f"corner {cid} ({c['direction']}, R{c['radius']:.0f} m)"
+        where = f"corner {cid} ({c['name'] + ', ' if c.get('name') else ''}{c['direction']}, R{c['radius']:.0f} m)"
         # entry: braking into the corner
         m = (z == ci) & ((ph == 1) | (ph == 2)) & (cat["brake"] > 0.1)
         if m.sum() > 5:
@@ -562,7 +562,7 @@ def _incident_findings(case: CaseResult, spots: list[dict], laps_total: int) -> 
         if base == "rear-led slide under power" and case.vehicle.powertrain.differential.kind != "open":
             sug = [x for x in sug if x != "lsd"]
         c = corners[sp["corner"] - 1] if sp["corner"] else None
-        where = f"corner {c['id']} ({c['direction']}, R{c['radius']:.0f} m)" if c else "a straight"
+        where = f"corner {c['id']} ({c['name'] + ', ' if c.get('name') else ''}{c['direction']}, R{c['radius']:.0f} m)" if c else "a straight"
         who = ", ".join(f"{n} by the {DR.SKILLS[k].name.lower()} driver" if k in DR.SKILLS else f"{n} ({k})"
                         for k, n in sp["by_skill"].items())
         out.append({"kind": "incident_hotspot", "title": f"Incidents at {where}",
