@@ -4,6 +4,11 @@ export interface TrackGeo {
   name: string; length_m: number; closed: boolean; width: number; half_width: number; kerb_width: number; kerb_height: number;
   s: number[]; x: number[]; y: number[]; z: number[]; heading: number[]; bank: number[]; grade: number[]; curvature: number[];
   kerb: number[]; line_n: number[];
+  /** Distances from the centreline to the left and right road edges at every station (m); without them the road is
+   *  half_width either side. */
+  edge_left?: number[]; edge_right?: number[];
+  /** Kerb widths beyond the left and right edges (m, 0 where there is none); ``kerb_map`` when they were surveyed. */
+  kerb_left?: number[]; kerb_right?: number[]; kerb_map?: boolean;
   /** Named parts of a real track (from its map data), in lap order. */
   sections?: { name: string; s_start: number; s_end: number }[];
   /** Ground around a real track for the view (display only): a grid with heights in decimetres. */
@@ -29,17 +34,34 @@ export function offsetPoint(t: TrackGeo, i: number, n: number, dz = 0): [number,
   return [t.x[i] - n * Math.sin(h), t.y[i] + n * Math.cos(h), t.z[i] - n * Math.tan(t.bank[i] || 0) + dz];
 }
 
+/** Signed offset of the road edge on one side (+1 left, -1 right) at station i. */
+export function edgeAt(t: TrackGeo, i: number, side: 1 | -1): number {
+  const e = side > 0 ? t.edge_left : t.edge_right;
+  return side * (e ? e[i] : t.half_width);
+}
+
+/** Width of the kerb beyond the edge on one side at station i (0 where there is none). */
+export function kerbAt(t: TrackGeo, i: number, side: 1 | -1): number {
+  const k = side > 0 ? t.kerb_left : t.kerb_right;
+  if (k) return k[i];
+  return t.kerb[i] > 0.5 ? t.kerb_width || 1.2 : 0;
+}
+
+export type Offset = number | ((i: number) => number);
+
 export interface Ribbon { positions: Float32Array; uv: Float32Array; indices: Uint32Array }
 
-/** A strip between lateral offsets n0 and n1 along the whole track (wrapping on closed tracks). ``mask`` keeps only
- *  stations where it is true (kerbs), ``dz`` lifts each side. UV: u across (0..1), v = distance / vScale. */
-export function ribbon(t: TrackGeo, n0: number, n1: number, opts: { dz0?: number; dz1?: number; mask?: (i: number) => boolean; vScale?: number } = {}): Ribbon {
+/** A strip between lateral offsets n0 and n1 (metres, or per station) along the whole track (wrapping on closed
+ *  tracks). ``mask`` keeps only stations where it is true (kerbs), ``dz`` lifts each side. UV: u across (0..1),
+ *  v = distance / vScale. */
+export function ribbon(t: TrackGeo, n0: Offset, n1: Offset, opts: { dz0?: number; dz1?: number; mask?: (i: number) => boolean; vScale?: number } = {}): Ribbon {
+  const f0 = typeof n0 === "number" ? () => n0 : n0, f1 = typeof n1 === "number" ? () => n1 : n1;
   const N = t.x.length, vS = opts.vScale ?? 10;
   const pos: number[] = [], uv: number[] = [], idx: number[] = [];
   const last = t.closed ? N : N - 1;
   let prevKept = false;
   const vert = (i: number, sv: number) => {
-    const a = offsetPoint(t, i, n0, opts.dz0 || 0), b = offsetPoint(t, i, n1, opts.dz1 || 0);
+    const a = offsetPoint(t, i, f0(i), opts.dz0 || 0), b = offsetPoint(t, i, f1(i), opts.dz1 || 0);
     pos.push(...a, ...b);
     uv.push(0, sv / vS, 1, sv / vS);
   };

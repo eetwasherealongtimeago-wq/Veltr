@@ -55,9 +55,13 @@ class Track:
     y: np.ndarray
     z: np.ndarray | None = None
     bank: np.ndarray | None = None  # rad, positive raises the outside of a left turn
-    width: float = 12.0
+    width: float = 12.0  # the road's width where no edges are given, otherwise its typical width
     closed: bool = True
     meta: dict = field(default_factory=dict)
+    edge_left: np.ndarray | None = None  # m from the centreline to the left edge of the road, at every point
+    edge_right: np.ndarray | None = None  # m from the centreline to the right edge
+    kerb_left: np.ndarray | None = None  # m, width of the kerb beyond the left edge (0 where there is none)
+    kerb_right: np.ndarray | None = None
 
     @classmethod
     def from_segments(cls, name: str, segments: list, ds: float = 1.0, closed: bool = True, width: float = 12.0) -> "Track":
@@ -147,9 +151,14 @@ class Track:
         return float(np.hypot(np.diff(x), np.diff(y)).sum())
 
     def to_dict(self) -> dict:
-        return {"name": self.name, "x": self.x.tolist(), "y": self.y.tolist(),
-                "z": None if self.z is None else self.z.tolist(), "bank": None if self.bank is None else self.bank.tolist(),
-                "width": self.width, "closed": self.closed, "meta": self.meta}
+        out = {"name": self.name, "x": self.x.tolist(), "y": self.y.tolist(),
+               "z": None if self.z is None else self.z.tolist(), "bank": None if self.bank is None else self.bank.tolist(),
+               "width": self.width, "closed": self.closed, "meta": self.meta}
+        for k in ("edge_left", "edge_right", "kerb_left", "kerb_right"):
+            a = getattr(self, k)
+            if a is not None:
+                out[k] = np.asarray(a, float).tolist()
+        return out
 
 
 def skidpad(radius: float = 30.0) -> Track:
@@ -227,21 +236,29 @@ def handling_circuit() -> Track:
 
 
 def nordschleife() -> Track:
-    """The Nürburgring Nordschleife from its OpenStreetMap centreline (built by tools/build_nordschleife.py).
+    """The Nürburgring Nordschleife (built by tools/build_nordschleife.py).
 
-    The layout is calculated from the mapped centreline; the elevation profile is approximate (a 30 m satellite
-    surface model); width, banking and kerbs are not in the source data. ``meta`` carries the named sections, the
-    checks against the published figures, what is accurate and what is not, and the data attributions.
+    The layout is the OpenStreetMap centreline moved onto the middle of the road as surveyed in the 2023 aerial photos
+    of Rhineland-Palatinate; the width, the kerbs and the banking are measured from those photos and the 1 m lidar
+    terrain model, and so is the elevation profile. ``meta`` carries the named sections, the checks against the
+    published figures, what is measured and what is estimated, and the data attributions.
     """
     import json
     import os
     with open(os.path.join(os.path.dirname(__file__), "tracks", "nordschleife.json"), encoding="utf-8") as f:
         d = json.load(f)
-    t = Track(d["name"], np.asarray(d["x"], float), np.asarray(d["y"], float), np.asarray(d["z"], float), None,
-              width=float(d["width_m"]), closed=True)
-    t.meta.update({"sections": d["sections"], "checks": d["checks"], "accuracy": d["accuracy"],
-                   "attribution": d["attribution"], "description": d["description"], "z_base_m": d["z_base_m"],
-                   "source": "OpenStreetMap (Daylight v1.58), Copernicus DEM GLO-30, Meta/WRI canopy height"})
+    arr = lambda k: np.asarray(d[k], float) if d.get(k) is not None else None
+    bank = arr("bank_deg")
+    t = Track(d["name"], arr("x"), arr("y"), arr("z"), None if bank is None else np.radians(bank),
+              width=float(d["width_m"]), closed=True, edge_left=arr("edge_left"), edge_right=arr("edge_right"),
+              kerb_left=arr("kerb_left"), kerb_right=arr("kerb_right"))
+    t.meta.update({k: d[k] for k in ("sections", "kerbs", "checks", "accuracy", "attribution", "description", "z_base_m")
+                   if k in d})
+    t.meta["source"] = d.get("source", "")
+    if d.get("vertical_curve_m"):
+        t.meta["vertical_curve_m"] = float(d["vertical_curve_m"])
+    if d.get("estimated"):
+        t.meta["estimated"] = d["estimated"]
     ter = os.path.join(os.path.dirname(__file__), "tracks", "nordschleife_terrain.json")
     if os.path.exists(ter):
         t.meta["terrain_file"] = ter

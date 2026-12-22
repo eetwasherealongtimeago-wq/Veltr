@@ -173,7 +173,7 @@ model, the same time step and the same road.
 | Optimal driver | Laps between 97% and 125% of the quasi-steady lap time | `test_optimal_driver_lap_is_slower_than_quasi_steady_but_close` |
 | Skill levels | Reaction time, scatter and target grip are ordered from beginner to optimal; a professional is faster than a beginner | `test_skill_table_is_ordered`, `test_skills_rank_and_adaptation_report` |
 | Adaptation report | On synthetic lap times the settled lap, the driving time and the distance to it are exact | `test_adaptation_on_synthetic_laps` |
-| Line holding on a narrow road | The optimal driver gets through the first 4 km of the Nordschleife (9 m wide) without an incident, within 1.5 m RMS of its line (95 % within 3 m) | `test_optimal_driver_holds_its_line_through_the_first_kilometres` |
+| Line holding on a narrow road | The optimal driver gets through the first 4 km of the Nordschleife without an incident, within 1.5 m RMS of its line (95 % within 3 m) | `test_optimal_driver_holds_its_line_through_the_first_kilometres`: **fails on the measured track** (see the Nordschleife section) |
 | Crests | Over an 80 m-radius crest the driver's speed plan keeps at least a quarter of the tyre load; the load gained in a dip is not counted on | `test_speed_plan_slows_for_a_crest` |
 | Wheel input and force feedback | Calibration with a virtual SDL wheel; steering angle and pedal mapping; force level, clipping, damping and soft lock | `tests/test_drive.py` |
 | Road display | Banked road strips, the ghost car, lap timing and gamepad mapping | `frontend/scripts/check-proving.mjs` (`npm test`) |
@@ -200,29 +200,44 @@ comparing designs and setups, not a safety certification.
 
 ### The Nordschleife track
 
-The built-in Nordschleife (`veltr/vehicle/tracks/`, built by `tools/build_nordschleife.py`) is checked against
-published figures (`tests/test_tracks.py`):
+The built-in Nordschleife (`veltr/vehicle/tracks/`, built by `tools/build_nordschleife.py` with the survey methods in
+`tools/nordschleife_survey.py`) is measured from the state survey of Rhineland-Palatinate: the 0.2 m aerial photos
+(DOP20, 2023) and the 1 m lidar terrain model (DGM1, 2025), ©GeoBasis-DE / LVermGeoRP, Data licence Germany –
+attribution – 2.0. Each survey tile is checked against the SHA-256 in the survey's download list. The layout starts
+from OpenStreetMap. Checks against published figures and against the survey (`tests/test_tracks.py`):
 
 | Check | Benchmark | Result |
 |---|---|---|
-| Lap length | 20.832 km (published) | 20.770 km, −0.3 % |
-| Centreline | The mapped OpenStreetMap nodes | Mean deviation 0.41 m, largest 1.21 m |
+| Lap length | 20.832 km (published) | 20.772 km, −0.3 % |
+| Centreline | The middle of the road between the measured edges | The mapped OpenStreetMap line was 0.75 m off on average, at most 4.2 m; moved onto the middle |
 | Direction | Clockwise | Clockwise |
-| Elevation range | About 300 m (published) | 290 m; lowest point at Breidscheid, highest by T13 |
-| Steepest climb and descent | About 17 % and 11 % (published) | 22.6 % and 14.7 %: **too steep** |
+| Width | About 8 to 12 m | 8.9 m typically, 7.6 to 12.0 m (5–95 %), 6.5 m at the narrowest; both edges seen on 70 % of the lap, one on 23 % |
+| Kerbs | Red-and-white kerbs in the photos | 128 kerbs, 4.7 km on the left and 3.9 km on the right; in two random samples of 24 on the final data, 43 of 48 were clearly kerbs and 5 could not be confirmed (deep shade, a junction) |
+| Elevation range | About 300 m (published) | 293 m; lowest point at Breidscheid, highest by T13 |
+| Steepest climb and descent | About 17 % and 11 % (published) | 14.9 % and 13.4 % over 50 m |
+| Crests | Cars go light at Pflanzgarten and Sprunghügel | The sharpest crests are Sprunghügel (R 347 m), Pflanzgarten (357 m) and Mini-Karussell (380 m) |
+| Banking | The Karussell is banked | Up to 10° at the Karussell; half the lap within 2° |
+| Bank cross-check | A planar crossfall | The lidar across the road fits a plane to 4–10 mm rms (spot checks), e.g. 14–15 % at Aremberg's exit |
 
-- **Calculated from mapped data:** the layout (OpenStreetMap, © OpenStreetMap contributors, ODbL) and the section
-  names.
-- **Approximation:** the elevation profile comes from a 30 m satellite surface model (Copernicus GLO-30), corrected
-  for the trees along the road and smoothed. The big climbs and descents are right, but crests and compressions
-  shorter than about 100 m are not in it, and local gradients come out steeper than the published ones. The flying
-  crests (Flugplatz, Pflanzgarten) and compressions (Fuchsröhre) are therefore missing or softened. The ground
-  around the track in the 3D view is for display only.
-- **Assumed:** a constant 9 m width, no banking, and kerbs.
+- **Measured:** the road edges every metre (painted edge lines, grass and soil beside the road, kerb paint, followed
+  along the lap by dynamic programming). The kerbs (their 4 m block repeat in brightness and redness, at the edge,
+  red in sunlight). The height (median of the lidar within 2 m of the centreline) and the crossfall (a plane across
+  the road).
+- **Placed, not seen:** where an edge is hidden (deep tree shade, overpasses) it is placed from the other edge and
+  the width measured either side, or interpolated where both are hidden. Those stretches are listed in the file
+  under `estimated`. Over the five bridges the height is interpolated (a bare-earth model has no decks). A kerb
+  whose red cannot be seen gets the typical width (1.0 m).
+- **Assumed:** the kerbs' height profile (25 mm, ribbed) and the road's roughness. The ground around the track in
+  the 3D view is for display; beyond the survey tiles it comes from the 30 m Copernicus model.
 
-With the coupe template the optimal driver went off once on its first lap, at Breidscheid: it braked in the fast
-kink before it, the rear stepped out, and it ran onto the grass. It drove a clean second lap in 9:35.2, within 0.1 %
-of the quasi-steady lap on the same line.
+With the coupe template the optimal driver, from a standing start, lapped in 9:24.6 and 9:26.1, but went off once
+on each lap. On the first it ran wide through Schwedenkreuz and left the road before Aremberg; on the second it went
+off at Breidscheid. So `test_optimal_driver_holds_its_line_through_the_first_kilometres` fails on the measured
+track. The track data does not explain it. The off at Schwedenkreuz stays with the banking, the kerbs or the extra
+height detail removed. On the 0.3.0 approximation the same driver also ran 3.8 m wide of its line there, wheels on
+the grass, and recovered. It is the driver's line holding near the limit, and it remains open. For comparison, the
+quasi-steady lap is 9:27.5 on the centreline and 8:22.4 on the driver's racing line. That figure is the limit at
+every point at once, which no transient driver reaches.
 
 ## Sound
 

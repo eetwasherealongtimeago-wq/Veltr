@@ -5,5 +5,5 @@ Python functions operating on numpy arrays so it can be used headless
 (scripts, tests, optimisation loops) as well as from the desktop UI.
 """
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 APP_NAME = "Veltr"

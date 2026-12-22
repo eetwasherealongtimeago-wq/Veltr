@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.3.1]
+
+The Nordschleife, measured. Its width, kerbs, height and banking now come from the state survey of
+Rhineland-Palatinate: 0.2 m aerial photos (2023) and a 1 m lidar terrain model (2025).
+
+- **Width:** the road edges are measured every metre between the painted edge lines: 8.9 m typically, 7.6 to
+  12.0 m (5–95 %), wider at hairpins such as Wehrseifen. The vehicle model, the automated drivers' racing line and
+  the 3D view use the width at each point; a wheel past the edge is on the grass there.
+- **Kerbs:** 128 real kerbs found by their red-and-white block pattern, 4.7 km on the left and 3.9 km on the right,
+  typically 1.0 m wide. A wheel is on a kerb only where the track has one, and the 3D view draws them there.
+- **Height and banking:** from the lidar instead of a 30 m satellite model. The range is 293 m (published 300 m), the
+  steepest 50 m are 14.9 % up and 13.4 % down (the old profile gave 22.6 % up), and the crests at Pflanzgarten,
+  Sprunghügel and Flugplatz are in it. The Karussell is banked up to 10°, and corners such as Aremberg have their
+  measured crossfall.
+- **Centreline:** moved onto the middle of the road; the mapped line was 0.75 m off on average and up to 4.2 m.
+- **Not surveyed:** where an edge is hidden by deep tree shade or an overpass it is placed from the other edge (those
+  stretches are listed in the track's notes). The five bridge decks are interpolated, and the kerbs' height profile
+  and the road's roughness are Veltr's. Other tracks keep their constant width and rule-placed kerbs.
+- **Known issue:** on the measured Nordschleife the optimal automated driver goes off once a lap with the coupe
+  template (Schwedenkreuz–Aremberg, Breidscheid), with laps of about 9:25. It already ran wide at Schwedenkreuz on
+  the 0.3.0 track and recovered there. Its line holding near the limit needs work.
+
+Data: ©GeoBasis-DE / LVermGeoRP 2023 and 2025, Data licence Germany – attribution – 2.0; map data © OpenStreetMap
+contributors, ODbL. How every number was measured: `veltr/vehicle/tracks/README.md`.
+
 ## [0.3.0]
 
 The virtual proving ground: drive the car yourself, or have automated drivers test it, on the same vehicle physics.

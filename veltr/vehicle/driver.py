@@ -128,8 +128,9 @@ def _path(road: D.Road, n: np.ndarray) -> Line:
     return Line(n, x, y, kap, ds, s)
 
 
-def _box_qp(H, g, lo: float, hi: float, fixed_zero=None, max_iter: int = 300) -> np.ndarray:
-    """min 1/2 x'Hx + g'x with lo <= x <= hi: primal active set with a sparse direct solve per iteration."""
+def _box_qp(H, g, lo, hi, fixed_zero=None, max_iter: int = 300) -> np.ndarray:
+    """min 1/2 x'Hx + g'x with lo <= x <= hi (scalars or one bound per variable, lo <= 0 <= hi): primal active set
+    with a sparse direct solve per iteration."""
     from scipy.sparse.linalg import spsolve
     m = H.shape[0]
     state = np.zeros(m, int)  # 0 free, -1 at lo, +1 at hi, 2 fixed at zero
@@ -168,8 +169,10 @@ def racing_line(road: D.Road, car_width: float = 1.9, margin: float = 0.4) -> Li
     step = max(int(round(3.0 / (road.length / N))), 1)  # optimise every ~3 m, interpolate between
     idx = np.arange(0, N, step)
     m = len(idx)
-    lim = max(road.half_width - 0.5 * car_width - margin, 0.0)
-    if lim < 0.05 or m < 8:
+    hl, hr = road.edges
+    lim_l = np.maximum(hl - 0.5 * car_width - margin, 0.0)
+    lim_r = np.maximum(hr - 0.5 * car_width - margin, 0.0)
+    if float(np.max(np.minimum(lim_l, lim_r))) < 0.05 or m < 8:
         return _path(road, np.zeros(N))
     nx, ny = -T[idx, D.T_SH], T[idx, D.T_CH]
     cx, cy = T[idx, D.T_X], T[idx, D.T_Y]
@@ -185,7 +188,7 @@ def racing_line(road: D.Road, car_width: float = 1.9, margin: float = 0.4) -> Li
     H = (A.T @ A).tocsc()
     H = H + 1e-9 * float(H.diagonal().max()) * identity(m, format="csc")
     g = A.T @ bvec
-    n = _box_qp(H, g, -lim, lim, fixed_zero=None if road.closed else [0])
+    n = _box_qp(H, g, -lim_r[idx], lim_l[idx], fixed_zero=None if road.closed else [0])
     s_opt = T[idx, D.T_S]
     s_all = T[:, D.T_S]
     # a cubic spline between the optimised stations: a piecewise-linear offset would put kinks (curvature spikes)
@@ -195,7 +198,7 @@ def racing_line(road: D.Road, car_width: float = 1.9, margin: float = 0.4) -> Li
         full = CubicSpline(np.append(s_opt, road.length), np.append(n, n[0]), bc_type="periodic")(s_all)
     else:
         full = CubicSpline(s_opt, n, bc_type="natural")(s_all)
-    return _path(road, np.clip(full, -lim, lim))
+    return _path(road, np.clip(full, -lim_r, lim_l))
 
 
 def blended_line(road: D.Road, best: Line, quality: float) -> Line:
@@ -589,6 +592,11 @@ class Driver:
     def _ahead(self, i: int, k: int) -> int:
         return (i + k) % self.N if self.road.closed else int(min(max(i + k, 0), self.N - 1))
 
+    def _outside(self, i: int, n: float) -> float:
+        """How far lateral offset ``n`` at station ``i`` is beyond the edge of the road (m, negative on the road)."""
+        row = self.road.table[i]
+        return float(n - row[D.T_HL]) if n > 0 else float(-n - row[D.T_HR])
+
     def grip_used(self, O) -> tuple[float, float, float, float]:
         """What the driver feels: the share of the grip in use on the front and rear axles, and how close the driven
         tyres are to wheelspin and any tyre to locking."""
@@ -644,7 +652,7 @@ class Driver:
                 return {"steer": 0.0, "throttle": 0.0, "brake": 0.0, "gear": 1}
             return {"steer": 0.0, "throttle": 0.0, "brake": 1.0, "gear": max(sim.gear, 1)}
         spun = S[D.S_SPIN] > 0.5 or (v > 2 and abs(beta) > math.radians(70))
-        far = abs(n_now) > self.road.half_width + 12.0
+        far = self._outside(i, n_now) > 12.0
         # stopped and not moving off (beached, stalled on a slope): treated like an incident
         if v < 0.5 and float(self.plan[i]) > 3.0:
             if self.slow_since < 0:
@@ -697,8 +705,8 @@ class Driver:
         n_t = self.line.n[j] + self.ou_line
         if mk == "line" and ph >= 2:
             n_t += self.mistake["offset"]
-        n_t = float(np.clip(n_t, -self.road.half_width + 0.6, self.road.half_width - 0.6))
         row = self.road.table[j]
+        n_t = float(np.clip(n_t, -row[D.T_HR] + 0.6, row[D.T_HL] - 0.6))
         tx, ty = row[D.T_X] - n_t * row[D.T_SH], row[D.T_Y] + n_t * row[D.T_CH]
         dx, dy = tx - px, ty - py
         c, sn_ = math.cos(ppsi), math.sin(ppsi)
@@ -826,7 +834,7 @@ class Driver:
                 # oversteer: off the brakes, a steady part throttle (not more) to settle the rear
                 brk *= 1.0 - sk.recovery
                 thr = min(max(thr, 0.15 * sk.recovery), 0.2 + 0.3 * sk.recovery)
-        if abs(n_now) > self.road.half_width + 1.0:
+        if self._outside(i, n_now) > 1.0:
             thr = min(thr, 0.3)  # off the road: come back gently
         if sk.pedal_noise > 0:
             thr = float(np.clip(thr + self.rng.normal(0, sk.pedal_noise) * (thr > 0), 0.0, 1.0))

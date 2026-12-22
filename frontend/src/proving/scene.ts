@@ -2,7 +2,7 @@
 // World axes follow the vehicle model: x, y on the ground, z up; the car's own x axis points forward.
 import * as THREE from "three";
 import { f32, u32 } from "../api";
-import { ghostAt, offsetPoint, ribbon, type TrackGeo } from "./math";
+import { edgeAt, ghostAt, kerbAt, offsetPoint, ribbon, type TrackGeo } from "./math";
 
 export type CameraMode = "chase" | "cockpit" | "bonnet" | "tv" | "top";
 export const CAMERAS: { id: CameraMode; label: string }[] = [
@@ -147,41 +147,49 @@ export class DriveScene {
       this.trackGroup.add(m);
       return m;
     };
-    const hw = t.half_width, kw = t.kerb_width || 1.2;
+    const eL = (i: number) => edgeAt(t, i, 1), eR = (i: number) => edgeAt(t, i, -1);
+    const off = (e: (i: number) => number, d: number) => (i: number) => e(i) + d;
     const asphalt = new THREE.MeshStandardMaterial({ color: this.wet ? 0x2c3034 : snow ? 0x7d8389 : 0x464b50, roughness: this.wet ? 0.28 : 0.92,
       metalness: this.wet ? 0.15 : 0, map: noiseTexture(256, this.wet ? 18 : 26) });
     asphalt.map!.wrapS = asphalt.map!.wrapT = THREE.RepeatWrapping;
-    mesh(ribbon(t, -hw, hw, { vScale: 12 }), asphalt);
+    mesh(ribbon(t, eR, eL, { vScale: 12 }), asphalt);
     const grass = new THREE.MeshStandardMaterial({ color: snow ? 0xe4e8ec : 0x56683f, roughness: 1, map: noiseTexture(256, 40) });
     grass.map!.wrapS = grass.map!.wrapT = THREE.RepeatWrapping;
     // grass from the kerb line out, 2 cm below the road (as in the vehicle model); with a terrain grid the ground
     // beyond it is the terrain (held 0.35 m below the road within 16 m of the centreline)
-    const gw = t.terrain ? 12 : 60, gdz = t.terrain ? -0.33 : -0.3;
-    mesh(ribbon(t, hw, hw + gw, { dz0: -0.02, dz1: gdz, vScale: 30 }), grass);
-    mesh(ribbon(t, -hw - gw, -hw, { dz0: gdz, dz1: -0.02, vScale: 30 }), grass);
+    // (the terrain is held there to 16 m from the centreline, so with it the grass ends at 16 m)
+    const gdz = t.terrain ? -0.33 : -0.3;
+    const gOut = (side: 1 | -1) => (i: number) => t.terrain ? side * Math.max(16, Math.abs(edgeAt(t, i, side)) + 1) : edgeAt(t, i, side) + side * 60;
+    mesh(ribbon(t, eL, gOut(1), { dz0: -0.02, dz1: gdz, vScale: 30 }), grass);
+    mesh(ribbon(t, gOut(-1), eR, { dz0: gdz, dz1: -0.02, vScale: 30 }), grass);
     if (t.terrain) this.trackGroup.add(terrainMesh(t.terrain, grass));
     // white edge lines
     const line = new THREE.MeshStandardMaterial({ color: 0xe8e8e3, roughness: 0.7 });
-    mesh(ribbon(t, hw - 0.35, hw - 0.2, { dz0: 0.004, dz1: 0.004 }), line);
-    mesh(ribbon(t, -hw + 0.2, -hw + 0.35, { dz0: 0.004, dz1: 0.004 }), line);
-    // kerbs: red and white blocks every 1.5 m, raised at the outside as in the model
-    const kerbMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.6 });
-    for (const side of [1, -1]) {
-      const r = ribbon(t, side > 0 ? hw : -hw - kw, side > 0 ? hw + kw : -hw,
-        { dz0: side > 0 ? 0.003 : t.kerb_height, dz1: side > 0 ? t.kerb_height : 0.003, mask: (i) => t.kerb[i] > 0.5, vScale: 1 });
-      const nv = r.positions.length / 3, col = new Float32Array(nv * 3);
-      for (let k = 0; k < nv; k++) {
-        const v = r.uv[2 * k + 1];
-        const red = Math.floor(v / 1.5) % 2 === 0;
-        col.set(red ? [0.62, 0.1, 0.08] : [0.85, 0.85, 0.82], 3 * k);
-      }
-      const m = mesh(r, kerbMat);
-      m.geometry.setAttribute("color", new THREE.BufferAttribute(col, 3));
+    mesh(ribbon(t, off(eL, -0.3), off(eL, -0.15), { dz0: 0.004, dz1: 0.004 }), line);
+    mesh(ribbon(t, off(eR, 0.15), off(eR, 0.3), { dz0: 0.004, dz1: 0.004 }), line);
+    // kerbs where the track has them (surveyed: red and white blocks of 2 m; by rule: 1.5 m), raised at the outside
+    // as in the model
+    // the blocks come from a two-texel texture repeated along the distance (uv v in metres), sampled without
+    // filtering so each block has a sharp end whatever the station spacing
+    const block = t.kerb_map ? 2.0 : 1.5;
+    const tex = new THREE.DataTexture(new Uint8Array([158, 26, 20, 255, 217, 217, 209, 255]), 1, 2);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.magFilter = tex.minFilter = THREE.NearestFilter;
+    tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+    tex.repeat.set(1, 1 / (2 * block));
+    tex.needsUpdate = true;
+    const kerbMat = new THREE.MeshStandardMaterial({ map: tex, roughness: 0.6 });
+    for (const side of [1, -1] as const) {
+      const outer = (i: number) => edgeAt(t, i, side) + side * kerbAt(t, i, side);
+      const r = ribbon(t, side > 0 ? eL : outer, side > 0 ? outer : eR,
+        { dz0: side > 0 ? 0.003 : t.kerb_height, dz1: side > 0 ? t.kerb_height : 0.003, mask: (i) => kerbAt(t, i, side) > 0, vScale: 1 });
+      mesh(r, kerbMat);
     }
     // start line
     const i0 = 0, h0 = t.heading[i0];
-    const sl = new THREE.Mesh(new THREE.PlaneGeometry(0.6, 2 * hw), new THREE.MeshStandardMaterial({ color: 0xf2f2ee, roughness: 0.6 }));
-    sl.position.set(t.x[i0], t.y[i0], t.z[i0] + 0.006);
+    const sl = new THREE.Mesh(new THREE.PlaneGeometry(0.6, eL(i0) - eR(i0)), new THREE.MeshStandardMaterial({ color: 0xf2f2ee, roughness: 0.6 }));
+    const mid = offsetPoint(t, i0, 0.5 * (eL(i0) + eR(i0)), 0.006);
+    sl.position.set(mid[0], mid[1], mid[2]);
     sl.rotation.z = h0;
     sl.receiveShadow = true;
     this.trackGroup.add(sl);
@@ -196,7 +204,7 @@ export class DriveScene {
     const step = Math.max(1, Math.round(220 / (t.length_m / t.x.length)));
     for (let i = 0; i < t.x.length; i += step) {
       const side = (t.curvature[i] || 0) > 0 ? -1 : 1; // outside of the bend
-      const p = offsetPoint(t, i, side * (hw + 18), 5);
+      const p = offsetPoint(t, i, edgeAt(t, i, side as 1 | -1) + side * 18, 5);
       this.tvCams.push(new THREE.Vector3(...p));
     }
   }
@@ -214,7 +222,7 @@ export class DriveScene {
         if (s < 0) continue;
         const i = Math.min(t.x.length - 1, Math.round(s / ds));
         const side = c.direction === "left" ? -1 : 1; // outside of the coming bend
-        const p = offsetPoint(t, i, side * (t.half_width + t.kerb_width + 2.5));
+        const p = offsetPoint(t, i, edgeAt(t, i, side as 1 | -1) + side * (kerbAt(t, i, side as 1 | -1) + 2.5));
         const b = new THREE.Group();
         const board = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.7, 0.5 + d / 300), mat);
         board.position.z = 1.0;

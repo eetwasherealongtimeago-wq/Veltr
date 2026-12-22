@@ -252,7 +252,7 @@ class DriveSession:
     def describe(self) -> dict:
         r, v = self.road, self.vehicle
         every = max(1, len(r.table) // 3000)
-        geo = r.geometry(every)
+        geo = r.geometry(every, self.opts.kerb_width)
         ref = None
         if self.reference:
             k = max(1, len(self.reference["s"]) // 2000)

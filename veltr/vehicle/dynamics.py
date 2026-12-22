@@ -156,7 +156,8 @@ NI = 12
  P_EV, P_IE, P_IDLE, P_RED, P_FRIC, P_EVT, P_EVP, P_EVMAX, P_EVREG,
  P_FD, P_ETA, P_SHIFT, P_DRIVEN, P_AWDF, P_DIFF, P_DPRE, P_DLP, P_DLC, P_CLCAP, P_KDL, P_KDIFF,
  P_RHO, P_AREF, P_CS, P_WX, P_WY, P_MU, P_MUG, P_RRG, P_TAMB, P_TTRK, P_VAQ, P_THERM,
- P_G, P_RHF, P_RHR, P_MTRAIL, P_HALFW, P_RDX, P_CLOSED, P_LEN, P_KERBH, P_NGEAR, P_SRATIO, P_MUKERB, P_ROUGH, P_KERBW) = range(78)
+ P_G, P_RHF, P_RHR, P_MTRAIL, P_HALFW, P_RDX, P_CLOSED, P_LEN, P_KERBH, P_NGEAR, P_SRATIO, P_MUKERB, P_ROUGH, P_KERBW,
+ P_KERBMAP) = range(79)
 NP = 80
 
 # outputs (the state of the last step, for drivers, telemetry and the renderer)
@@ -166,9 +167,11 @@ NP = 80
 O_FZ, O_FX, O_FY, O_ALPHA, O_KAPPA, O_SURF, O_TT, O_DEFL, O_WSPD, O_SLIDE, O_STOP = 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72
 NO = 76
 
-# track table columns
-T_S, T_X, T_Y, T_Z, T_HD, T_K, T_GR, T_BK, T_KV, T_KERB, T_CH, T_SH = range(12)
-NTC = 12
+# track table columns: T_HL/T_HR are the distances from the centreline to the left and right edges of the road,
+# T_KL/T_KR the widths of the kerbs beyond them (0 where there is none; with rule-placed kerbs a 1/0 flag, the width
+# then being P_KERBW)
+T_S, T_X, T_Y, T_Z, T_HD, T_K, T_GR, T_BK, T_KV, T_KERB, T_CH, T_SH, T_HL, T_HR, T_KL, T_KR = range(16)
+NTC = 16
 
 SURF_ROAD, SURF_KERB, SURF_GRASS = 0, 1, 2
 
@@ -400,17 +403,25 @@ def advance(S, P, TF, TR, GR, ENG, AM, TRK, RG, INP, nsteps, dt, OUT):
         Fs[2] += P[P_KAR] * da
         Fs[3] -= P[P_KAR] * da
         # ------------------------------------------------ the road under each wheel, tyre loads
-        halfw = P[P_HALFW]
+        hl = TRK[idx, T_HL]
+        hr = TRK[idx, T_HR]
         off_count = 0
         for i in range(4):
             front = i < 2
             s_i = s_loc + xw[i] * cpr - yw[i] * spr
             n_i = n_loc + xw[i] * spr + yw[i] * cpr
             hz = _rough(RG, P, s_i, n_i)
-            an = abs(n_i)
             surf[i] = SURF_ROAD
-            if an > halfw:
-                kerb = TRK[idx, T_KERB] > 0.5 and an < halfw + P[P_KERBW]
+            if n_i > hl or n_i < -hr:
+                if n_i > 0.0:
+                    over = n_i - hl
+                    kw = TRK[idx, T_KL]
+                else:
+                    over = -n_i - hr
+                    kw = TRK[idx, T_KR]
+                if kw > 0.0 and P[P_KERBMAP] < 0.5:
+                    kw = P[P_KERBW] if kw > 0.5 else 0.0
+                kerb = over < kw
                 if kerb:
                     surf[i] = SURF_KERB
                     ph = (s_i % 1.2) / 1.2
@@ -989,9 +1000,15 @@ class Road:
     rough_dx: float
     length: float
     closed: bool
-    half_width: float
+    half_width: float  # typical (median) half width; the edges at each station are the table's T_HL and T_HR
     roughness_class: str | None
     meta: dict = field(default_factory=dict)
+    kerb_map: bool = False  # T_KL/T_KR hold surveyed kerb widths (m) rather than rule-placed 1/0 flags
+
+    @property
+    def edges(self) -> tuple[np.ndarray, np.ndarray]:
+        """Distances from the centreline to the left and right road edges at every station (m)."""
+        return self.table[:, T_HL], self.table[:, T_HR]
 
     def station(self, s: float) -> int:
         i = int(round((s % self.length if self.closed else min(max(s, 0.0), self.length)) / (self.length / len(self.table))))
@@ -1002,11 +1019,21 @@ class Road:
         row = self.table[i]
         return (float(row[T_X] - n * row[T_SH]), float(row[T_Y] + n * row[T_CH]), float(row[T_HD]))
 
-    def geometry(self, every: int = 1) -> dict:
+    def kerb_widths(self, rule_width: float = 1.2) -> tuple[np.ndarray, np.ndarray]:
+        """Kerb widths left and right of the road at every station (m, 0 where there is none)."""
+        kl, kr = self.table[:, T_KL], self.table[:, T_KR]
+        if self.kerb_map:
+            return kl, kr
+        return (kl > 0.5) * rule_width, (kr > 0.5) * rule_width
+
+    def geometry(self, every: int = 1, kerb_width: float = 1.2) -> dict:
         t = self.table[::every]
+        kl, kr = self.kerb_widths(kerb_width)
         return {"name": self.name, "length_m": self.length, "closed": self.closed, "width": 2 * self.half_width,
                 "s": t[:, T_S], "x": t[:, T_X], "y": t[:, T_Y], "z": t[:, T_Z], "heading": t[:, T_HD], "bank": t[:, T_BK],
-                "grade": t[:, T_GR], "curvature": t[:, T_K], "kerb": t[:, T_KERB]}
+                "grade": t[:, T_GR], "curvature": t[:, T_K], "kerb": t[:, T_KERB],
+                "edge_left": t[:, T_HL], "edge_right": t[:, T_HR], "kerb_left": kl[::every], "kerb_right": kr[::every],
+                "kerb_map": self.kerb_map}
 
 
 def _periodic_smooth(a: np.ndarray, n: int, closed: bool) -> np.ndarray:
@@ -1039,17 +1066,32 @@ def periodic_road_profile(road_class: str, length: float, dx: float, seed: int) 
 
 
 def road_from_track(track, ds: float = 1.0, roughness: str | None = "A", kerbs: bool = True, seed: int = 7,
-                    vertical_curve_m: float = 25.0) -> Road:
-    """Stations along the centreline with heading, curvature, grade, banking, vertical curvature and kerb zones.
+                    vertical_curve_m: float | None = None) -> Road:
+    """Stations along the centreline with heading, curvature, grade, banking, vertical curvature, the road edges and
+    the kerbs.
 
     Grade changes between straight-and-corner segments are rounded over ``vertical_curve_m`` (a vertical curve), so
-    the road surface the wheels roll over has no kinks.
+    the road surface the wheels roll over has no kinks: 25 m unless the track gives its own (a surveyed profile that is
+    already smooth keeps its shorter crests). A track with surveyed edges (``edge_left``/``edge_right``) and kerbs
+    (``kerb_left``/``kerb_right``, widths in metres) keeps them; otherwise the road is ``width`` wide everywhere and,
+    with ``kerbs``, kerbs are placed by rule on both sides through the corners.
     """
+    if vertical_curve_m is None:
+        vertical_curve_m = float((getattr(track, "meta", None) or {}).get("vertical_curve_m", 25.0))
     x, y = np.asarray(track.x, float), np.asarray(track.y, float)
     z = np.zeros_like(x) if track.z is None else np.asarray(track.z, float)
     b = np.zeros_like(x) if track.bank is None else np.asarray(track.bank, float)
+    hw = 0.5 * float(track.width)
+    el = getattr(track, "edge_left", None)
+    er = getattr(track, "edge_right", None)
+    el = np.full_like(x, hw) if el is None else np.asarray(el, float)
+    er = np.full_like(x, hw) if er is None else np.asarray(er, float)
+    kl0, kr0 = getattr(track, "kerb_left", None), getattr(track, "kerb_right", None)
+    kerb_map = kl0 is not None and kr0 is not None
+    kl0 = np.zeros_like(x) if kl0 is None else np.asarray(kl0, float)
+    kr0 = np.zeros_like(x) if kr0 is None else np.asarray(kr0, float)
     if track.closed:
-        x, y, z, b = (np.append(a, a[0]) for a in (x, y, z, b))
+        x, y, z, b, el, er, kl0, kr0 = (np.append(a, a[0]) for a in (x, y, z, b, el, er, kl0, kr0))
     s0 = np.concatenate([[0.0], np.cumsum(np.hypot(np.diff(x), np.diff(y)))])
     L = float(s0[-1])
     if L < 20:
@@ -1057,7 +1099,12 @@ def road_from_track(track, ds: float = 1.0, roughness: str | None = "A", kerbs: 
     n = max(int(round(L / ds)), 32)
     su = np.linspace(0.0, L, n, endpoint=not track.closed)
     step = L / n if track.closed else L / (n - 1)
-    xu, yu, zu, bu = (np.interp(su, s0, a) for a in (x, y, z, b))
+    xu, yu, zu, bu, hlu, hru = (np.interp(su, s0, a) for a in (x, y, z, b, el, er))
+    # kerbs keep their ends: the width of the nearest point, not a blend into the stretch without kerb
+    near = np.clip(np.searchsorted(s0, su + 1e-9) - 1, 0, len(s0) - 1)
+    near = np.where((near + 1 < len(s0)) & (su - s0[near] > 0.5 * (s0[np.minimum(near + 1, len(s0) - 1)] - s0[near])),
+                    near + 1, near)
+    klu, kru = kl0[near], kr0[near]
     win = max(int(round(vertical_curve_m / step)), 1)
     zu = _periodic_smooth(zu, win, track.closed)
     bu = _periodic_smooth(bu, max(win // 2, 1), track.closed)
@@ -1081,12 +1128,19 @@ def road_from_track(track, ds: float = 1.0, roughness: str | None = "A", kerbs: 
     d2z = _periodic_smooth(d2z, max(win // 3, 1), track.closed)
     grade = np.arctan(dz)
     kerb = np.zeros(n)
-    if kerbs:
+    if kerb_map:
+        if not kerbs:
+            klu, kru = np.zeros(n), np.zeros(n)
+        kerb = ((klu > 0) | (kru > 0)).astype(float)
+    elif kerbs:
         corner = np.abs(kap) > 1 / 300.0
         pad = max(int(round(12.0 / step)), 1)
         k2 = np.convolve(np.concatenate([corner[-pad:], corner, corner[:pad]]) if track.closed else
                          np.concatenate([np.zeros(pad), corner, np.zeros(pad)]), np.ones(2 * pad + 1), "same")[pad:-pad]
         kerb = (k2 > 0).astype(float)
+        klu, kru = kerb.copy(), kerb.copy()
+    else:
+        klu, kru = np.zeros(n), np.zeros(n)
     table = np.zeros((n, NTC))
     table[:, T_S] = su
     table[:, T_X] = xu
@@ -1100,14 +1154,18 @@ def road_from_track(track, ds: float = 1.0, roughness: str | None = "A", kerbs: 
     table[:, T_KERB] = kerb
     table[:, T_CH] = np.cos(hd)
     table[:, T_SH] = np.sin(hd)
+    table[:, T_HL] = hlu
+    table[:, T_HR] = hru
+    table[:, T_KL] = klu
+    table[:, T_KR] = kru
     rdx = 0.05
     if roughness:
         rough = np.stack([periodic_road_profile(roughness, L, rdx, seed), periodic_road_profile(roughness, L, rdx, seed + 1)])
     else:
         rough = np.zeros((2, 4))
-    return Road(track.name, table, rough, rdx, L, bool(track.closed), float(track.width) / 2, roughness,
+    return Road(track.name, table, rough, rdx, L, bool(track.closed), float(np.median(0.5 * (hlu + hru))), roughness,
                 {"segments": track.meta.get("segments"), "warnings": list(track.meta.get("warnings", [])),
-                 "sections": track.meta.get("sections")})
+                 "sections": track.meta.get("sections")}, kerb_map=kerb_map)
 
 
 # ------------------------------------------------------------------ vehicle parameters
@@ -1237,6 +1295,7 @@ def vehicle_params(v: Vehicle, weather: Weather, road: Road, opts: Options) -> d
     P[P_CLOSED] = 1.0 if road.closed else 0.0
     P[P_LEN] = road.length
     P[P_KERBH], P[P_KERBW] = opts.kerb_height, opts.kerb_width
+    P[P_KERBMAP] = 1.0 if road.kerb_map else 0.0
     P[P_ROUGH] = 1.0 if road.roughness_class else 0.0
     ratios = list(map(float, pt.gear_ratios))
     P[P_NGEAR] = len(ratios)

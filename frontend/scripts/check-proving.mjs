@@ -48,6 +48,23 @@ for (let i = 0; i < N; i++) {
   const want = t.kerb.reduce((n, k, i) => n + (k > 0.5 && t.kerb[(i + 1) % N] > 0.5 ? 1 : 0), 0);
   ok(pieces === want, `kerb strip only where kerbs are: ${pieces} pieces for ${want} kerb steps`);
   ok(Math.abs(kerbs.uv[1] * 10 - 0) < 1e-9, "uv v follows the distance along the track");
+  // without surveyed edges and kerbs: half_width either side, rule kerbs kerb_width wide
+  ok(M.edgeAt(t, 3, 1) === 6 && M.edgeAt(t, 3, -1) === -6, "edges default to half_width either side");
+  ok(M.kerbAt(t, 10, 1) === 1.2 && M.kerbAt(t, 50, -1) === 0, "rule kerbs: kerb_width where the track has a kerb, else none");
+}
+{
+  // surveyed edges and kerbs: a road 4 m to the left and 5 m to the right, a 1 m kerb on the left only
+  const ts = { ...t, edge_left: t.s.map(() => 4), edge_right: t.s.map(() => 5), kerb_left: t.s.map((s) => (s < 20 ? 1 : 0)),
+    kerb_right: t.s.map(() => 0), kerb_map: true };
+  ok(M.edgeAt(ts, 7, 1) === 4 && M.edgeAt(ts, 7, -1) === -5, "surveyed edges per station");
+  ok(M.kerbAt(ts, 5, 1) === 1 && M.kerbAt(ts, 5, -1) === 0 && M.kerbAt(ts, 30, 1) === 0, "surveyed kerbs per side");
+  const r = M.ribbon(ts, (i) => M.edgeAt(ts, i, -1), (i) => M.edgeAt(ts, i, 1));
+  let worst = 0;
+  for (let k = 0; k < 20; k++) {
+    const p = r.positions.slice(6 * k, 6 * k + 6);
+    worst = Math.max(worst, Math.abs(Math.hypot(p[3] - p[0], p[4] - p[1]) - 9));
+  }
+  ok(worst < 1e-3, `a strip between per-station offsets is 9 m wide in plan (within ${worst.toExponential(1)} m)`);
 }
 {
   const ref = { t: [0, 1, 2, 3], x: [0, 10, 20, 30], y: [0, 0, 10, 10] };
