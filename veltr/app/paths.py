@@ -73,6 +73,19 @@ DEFAULT_SETTINGS = {
     "calculix": {"path": None},  # None: look for ccx on PATH (and in WSL on Windows)
     "updates": {"channel": "stable", "auto_check": True, "last_check": None},
     "ui": {"theme": "dark", "level": "beginner", "units": "SI", "visual_quality": "medium", "layout": None},
+    # driving simulator: input devices, calibration and force feedback (see veltr/app/devices.py)
+    "drive": {
+        "input": "keyboard",  # keyboard | device (wheel, pedals or controller through SDL) | gamepad (browser)
+        "device_rotation_deg": 900.0,  # the wheel's rotation as set in its own driver (T300RS: up to 1080)
+        "gearbox": "sequential",  # automatic | sequential | h_pattern
+        "auto_clutch": True,
+        "bindings": {},
+        "ffb": {"enabled": True, "gain": 0.7, "full_scale_nm": 8.0, "damping": 0.08, "friction": 0.02,
+                "min_force": 0.0, "soft_lock": True, "invert": False, "road_detail": 0.5},
+        "gamepad": {"deadzone": 0.06, "gamma": 1.6, "speed_sensitivity": 0.5, "steer_rate_dps": 400.0},
+        "keyboard": {"steer_rate_dps": 250.0, "return_rate_dps": 400.0, "pedal_rise_s": 0.15},
+        "camera": "chase",
+    },
 }
 
 

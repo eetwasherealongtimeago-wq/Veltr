@@ -858,6 +858,97 @@ def create_app(state: AppState | None = None, require_token: bool = True) -> Fas
     def job_cancel(jid: str):
         return J({"cancelled": st.jobs.cancel(jid)})
 
+    # ---------------------------------------------------------------- driving simulator
+    @app.get("/api/drive/devices")
+    def drive_devices():
+        from . import devices as DV
+        svc = DV.service()
+        return J({"available": svc.available, "error": svc.error, "sdl": svc.sdl_version, "devices": svc.devices(),
+                  "controls": {"axes": list(DV.AXIS_CONTROLS), "buttons": list(DV.BUTTON_CONTROLS), "labels": DV.CONTROL_LABELS},
+                  "settings": st.settings.get("drive", {})})
+
+    @app.get("/api/drive/devices/raw")
+    def drive_devices_raw():
+        from . import devices as DV
+        svc = DV.service()
+        snap = svc.snapshot()
+        bindings = st.settings.get("drive", {}).get("bindings") or {}
+        return J({"raw": snap, "controls": DV.read_controls(snap, bindings), "calibration": svc.calibration_status()})
+
+    @app.post("/api/drive/calibrate")
+    def drive_calibrate(body: dict = Body(...)):
+        """Bind a control: ``start`` records the devices at rest, the user moves the control (or presses the button),
+        ``finish`` binds the axis or button that moved and saves it; ``cancel`` stops without saving."""
+        from . import devices as DV
+        svc = DV.service()
+        action, control = body.get("action", "start"), body.get("control")
+        if action == "start":
+            if not svc.available:
+                raise HTTPException(409, svc.error or "no input devices")
+            svc.start_calibration(control)
+            return J({"started": control})
+        if action == "status":
+            return J(svc.calibration_status() or {})
+        if action == "cancel":
+            svc.finish_calibration()
+            return J({"cancelled": True})
+        res = svc.finish_calibration()
+        if res is None:
+            raise HTTPException(422, "nothing moved: move the control through its whole travel (or press the button) and try again")
+        st.update_settings({"drive": {"bindings": {control: res}}})
+        return J({"binding": res, "settings": st.settings.get("drive", {})})
+
+    @app.post("/api/drive/unbind")
+    def drive_unbind(body: dict = Body(...)):
+        b = dict(st.settings.get("drive", {}).get("bindings") or {})
+        b.pop(body.get("control"), None)
+        s2 = dict(st.settings)
+        s2["drive"] = {**s2.get("drive", {}), "bindings": b}
+        from . import paths as _paths
+        st.settings = _paths.save_settings(s2)
+        return J(st.settings.get("drive", {}))
+
+    @app.post("/api/drive/ffb-test")
+    def drive_ffb_test(body: dict = Body(...)):
+        from . import devices as DV
+        lvl = max(-1.0, min(1.0, float(body.get("level", 0.3))))
+        DV.service().test_force(body["device"], -lvl if (st.settings.get("drive", {}).get("ffb") or {}).get("invert") else lvl,
+                                float(body.get("seconds", 0.6)))
+        return J({"ok": True})
+
+    @app.get("/api/drive/laps")
+    def drive_laps():
+        from . import drive as DRV
+        return J(DRV.list_laps(proj()))
+
+    @app.get("/api/drive/laps/{lid}")
+    def drive_lap(lid: str):
+        from . import drive as DRV
+        try:
+            return J(DRV.load_lap(proj(), lid))
+        except (OSError, ValueError):
+            raise HTTPException(404, "lap not found") from None
+
+    @app.delete("/api/drive/laps/{lid}")
+    def drive_lap_delete(lid: str):
+        from . import drive as DRV
+        try:
+            DRV.delete_lap(proj(), lid)
+        except ValueError:
+            raise HTTPException(404, "lap not found") from None
+        return J({"deleted": lid})
+
+    @app.websocket("/api/drive/ws")
+    async def drive_ws(ws: WebSocket):
+        host = host_only(ws.headers.get("host") or "")
+        tok = ws.query_params.get("token") or ws.cookies.get("veltr_token")
+        if (require_token and tok != st.token) or (host not in LOCAL_HOSTS and host != "testserver"):
+            await ws.close(code=4401)
+            return
+        await ws.accept()
+        from . import drive as DRV
+        await DRV.serve(ws, st)
+
     # ---------------------------------------------------------------- events
     @app.websocket("/api/events")
     async def events(ws: WebSocket):

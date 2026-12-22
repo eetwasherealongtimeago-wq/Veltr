@@ -147,6 +147,9 @@ class AppState:
     def shutdown(self):
         self._stop.set()
         self.jobs.shutdown()
+        import sys as _sys
+        if "veltr.app.devices" in _sys.modules:  # release wheels and stop any force feedback
+            _sys.modules["veltr.app.devices"].shutdown_service()
         if self.project:
             self.project.close()
 

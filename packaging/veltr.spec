@@ -21,11 +21,31 @@ ICON = {"win32": os.path.join(ICONS, "icon.ico"), "darwin": os.path.join(ICONS, 
 hidden = collect_submodules("veltr") + collect_submodules("uvicorn") + collect_submodules("websockets")
 hidden += ["multipart", "python_multipart", "webview"]
 datas = collect_data_files("veltr", excludes=["**/__pycache__/**", "**/*.pyc"])
+binaries = []
+try:  # SDL2 for wheels, pedals and controllers: PySDL2 and the core SDL2 library from pysdl2-dll (not its image,
+    # sound and font libraries, which Veltr does not use)
+    import sdl2dll
+    hidden += [m for m in collect_submodules("sdl2") if not m.startswith(("sdl2.ext", "sdl2.sdlimage", "sdl2.sdlmixer",
+                                                                             "sdl2.sdlttf", "sdl2.sdlgfx", "sdl2.test"))]
+    hidden += ["sdl2dll"]
+    dll_dir = os.path.join(os.path.dirname(sdl2dll.__file__), "dll")
+    for root, _dirs, files in os.walk(dll_dir):
+        for f in files:
+            src = os.path.join(root, f)
+            rel = os.path.relpath(root, os.path.dirname(dll_dir))
+            core = f in ("SDL2.dll", "libSDL2-2.0.so", "libSDL2-2.0.so.0", "libSDL2.dylib") or "SDL2.framework" in src
+            if core:
+                binaries.append((src, os.path.join("sdl2dll", rel)))
+    if not binaries:
+        print("SDL2 library not found in pysdl2-dll; wheels will not be available")
+except Exception as e:  # the app still runs without it: keyboard and browser gamepad input
+    print("SDL2 not bundled:", e)
 
 a = Analysis(  # noqa: F821
     [os.path.join(SPECPATH, "entry.py")],  # noqa: F821
     pathex=[ROOT],
     datas=datas,
+    binaries=binaries,
     hiddenimports=hidden,
     excludes=["tkinter", "_tkinter", "pytest", "playwright", "IPython", "matplotlib", "notebook", "jupyter", "PIL"],
     module_collection_mode={"veltr": "py"},
