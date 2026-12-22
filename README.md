@@ -189,3 +189,7 @@ without Node.js.
    with the install scripts, runs its self-test and uninstalls it again.
 4. It then publishes the packages with `install.sh`, `install.ps1` and `SHA256SUMS.txt`. Versions with a hyphen
    (`0.2.0-beta.1`) are published as pre-releases, which the Beta update channel picks up.
+5. A package that fails its build or self-test stops the release. A package whose build never ran (GitHub had no
+   machine free for it) does not: the release goes out without it, its notes say so, and the **release-add**
+   workflow starts on the new tag to build that package and add it, with its checksum. If that build cannot get a
+   machine either, run **release-add** again from the Actions tab on the release's tag.
