@@ -642,11 +642,55 @@ VERIFY_SKILL = DR.Skill(**{**DR.SKILLS["professional"].to_dict(), "key": "verifi
                            "steer_noise": 0.0, "pedal_noise": 0.0, "consistency": 0.0, "mistakes": 0.0, "perception": 0.0})
 
 
+def verify_drive(vehicle: Vehicle, road: D.Road, weather: D.Weather, belief: DR.Belief | None, laps: int = 4,
+                 seed: int = 11, aids: dict | None = None, tyres: str = "warm", line=None, corners=None,
+                 options: D.Options | None = None, progress=None, stop=None) -> dict:
+    """One verification drive: the professional without random variation, starting from what was learned about the
+    base car; summarised over its last two laps (after re-adapting to any change)."""
+    r = DR.drive(vehicle, road, weather, VERIFY_SKILL, laps=laps, seed=seed, options=options, line=line, corners=corners,
+                 belief=belief.copy() if belief is not None else None, aids=aids, tyres=tyres, stop=stop, progress=progress)
+    last = r.laps[-min(2, len(r.laps)):] if r.laps else []
+    zone, phase = DR.zones(road, r.corners)
+    ms = [lap_measures(lp, vehicle, road, zone, phase) for lp in last]
+    bal = [m["grip_front_mid"] - m["grip_rear_mid"] for m in ms if m["grip_front_mid"] is not None]
+    return {"lap_times": [lp.time for lp in r.laps], "mean_last": float(np.mean([lp.time for lp in last])) if last else None,
+            "incidents": int(sum(lp.incidents for lp in r.laps)),
+            "beta_p95": float(np.median([m["beta_p95_deg"] for m in ms])) if ms else None,
+            "rear_slide_s": float(np.median([m["rear_slide_s"] for m in ms])) if ms else None,
+            "balance_mid": float(np.median(bal)) if bal else None}
+
+
+def verdict(base_run: dict, cand: dict, run: dict) -> dict:
+    """Compare a changed car's verification drive with the base car's."""
+    dt = (run["mean_last"] - base_run["mean_last"]) if (run["mean_last"] and base_run["mean_last"]) else None
+    if dt is None:
+        word = "no clean laps"
+    elif run["incidents"] > base_run["incidents"]:
+        word = "worse (more incidents)"
+    elif dt < -0.002 * base_run["mean_last"]:
+        word = "faster"
+    elif dt > 0.003 * base_run["mean_last"]:
+        word = "slower"
+    elif (run["rear_slide_s"] is not None and base_run["rear_slide_s"] is not None
+          and run["rear_slide_s"] < base_run["rear_slide_s"] - 0.3):
+        word = "same pace, more stable"
+    elif run["incidents"] < base_run["incidents"]:
+        word = "same pace, fewer incidents"
+    else:
+        word = "no clear effect"
+    c2 = dict(cand)
+    c2["verified"] = {**run, "delta_s": dt, "verdict": word, "basis": "calculated"}
+    return c2
+
+
+VERIFY_NOTE = ("Professional without random variation (steering and pedal noise, lap-to-lap scatter and mistakes off), "
+               "starting from what was learned about the base car; the last two laps of each drive are compared.")
+
+
 def verify(base: Vehicle, road: D.Road, weather: D.Weather, candidates: list[dict], belief: DR.Belief | None,
            laps: int = 4, seed: int = 11, aids: dict | None = None, tyres: str = "warm", line=None, corners=None,
            options: D.Options | None = None, progress=None, stop=None) -> dict:
-    """Drive the base car and each changed car with the same driver: the professional without random variation,
-    starting from what the drivers learned about the base car. Compares the last laps (after re-adapting)."""
+    """Drive the base car and each changed car with the same driver (sequentially; see ``verify_drive``)."""
     aids = aids or {}
     if line is None:
         line = DR.racing_line(road, car_width=max(base.track_front, base.track_rear) + 0.25)
@@ -654,43 +698,16 @@ def verify(base: Vehicle, road: D.Road, weather: D.Weather, candidates: list[dic
     n = len(candidates) + 1
 
     def run(v, a, k):
-        r = DR.drive(v, road, weather, VERIFY_SKILL, laps=laps, seed=seed, options=options, line=line, corners=corners,
-                     belief=belief.copy() if belief is not None else None, aids=a, tyres=tyres, stop=stop,
-                     progress=(lambda f, m: progress((k + f) / n, m)) if progress else None)
-        last = r.laps[-min(2, len(r.laps)):] if r.laps else []
-        zone, phase = DR.zones(road, corners)
-        ms = [lap_measures(lp, v, road, zone, phase) for lp in last]
-        return {"lap_times": [lp.time for lp in r.laps], "mean_last": float(np.mean([lp.time for lp in last])) if last else None,
-                "incidents": int(sum(lp.incidents for lp in r.laps)),
-                "beta_p95": float(np.median([m["beta_p95_deg"] for m in ms])) if ms else None,
-                "rear_slide_s": float(np.median([m["rear_slide_s"] for m in ms])) if ms else None,
-                "balance_mid": float(np.median([m["grip_front_mid"] - m["grip_rear_mid"] for m in ms
-                                                if m["grip_front_mid"] is not None])) if ms else None}
+        return verify_drive(v, road, weather, belief, laps, seed, a, tyres, line, corners, options, stop=stop,
+                            progress=(lambda f, m: progress((k + f) / n, m)) if progress else None)
 
     base_run = run(base, aids, 0)
-    out = {"driver": "Professional without random variation (steering and pedal noise, lap-to-lap scatter and mistakes "
-                     "off), starting from what was learned about the base car", "laps": laps, "base": base_run, "candidates": []}
+    out = {"driver": VERIFY_NOTE, "laps": laps, "base": base_run, "candidates": []}
     for k, c in enumerate(candidates, start=1):
         if stop is not None and stop():
             break
         v2, a2 = apply_changes(base, c["changes"], aids)
-        r = run(v2, a2, k)
-        dt = (r["mean_last"] - base_run["mean_last"]) if (r["mean_last"] and base_run["mean_last"]) else None
-        if dt is None:
-            verdict = "no clean laps"
-        elif r["incidents"] > base_run["incidents"]:
-            verdict = "worse (more incidents)"
-        elif dt < -0.002 * base_run["mean_last"]:
-            verdict = "faster"
-        elif dt > 0.003 * base_run["mean_last"]:
-            verdict = "slower"
-        elif r["rear_slide_s"] is not None and base_run["rear_slide_s"] is not None and r["rear_slide_s"] < base_run["rear_slide_s"] - 0.3:
-            verdict = "same pace, more stable"
-        else:
-            verdict = "no clear effect"
-        c2 = dict(c)
-        c2["verified"] = {**r, "delta_s": dt, "verdict": verdict, "basis": "calculated"}
-        out["candidates"].append(c2)
+        out["candidates"].append(verdict(base_run, c, run(v2, a2, k)))
     return out
 
 

@@ -643,9 +643,10 @@ class Driver:
                 if int(self.phase[i]) in (1, 2) and len(self.corners) > 1 and (self.road.closed or self.cur_zone > 0):
                     pz = (self.cur_zone - 1) % len(self.corners)
                     b = self.belief
-                    b.brake[pz] *= 0.96
-                    b.exit[pz] *= 0.97
-                    b.entry[pz] *= 0.8
+                    b.brake[pz] *= 0.95
+                    b.exit[pz] *= 0.95
+                    b.lat[pz] *= 0.97
+                    b.entry[pz] *= 0.7
                     self.replan()
             return {"steer": 0.0, "throttle": 0.0, "brake": 1.0, "gear": max(sim.gear, 1)}
         zi = int(self.zone[i])
@@ -891,9 +892,10 @@ class Driver:
             return val * min(max(ratio, 0.8), 1.25) ** sk.learn
 
         if ob["incident"]:
-            b.lat[ci] *= 0.92
-            b.exit[ci] *= 0.95
-            b.brake[ci] *= 0.95
+            # a spin or an off makes any driver markedly more careful at that corner for a while
+            b.lat[ci] *= 0.9
+            b.exit[ci] *= 0.93
+            b.brake[ci] *= 0.93
         elif not mistake:
             fright = ob["wide"] > 1.5 or ob["rear"] > 1.35 or ob["beta"] > math.radians(12)
             if fright:

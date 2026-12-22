@@ -110,7 +110,7 @@ _loaded = False
 def _load():
     global _loaded
     if not _loaded:
-        from . import aero, roads, solid, vehicle  # noqa: F401  (registration side effects)
+        from . import aero, proving, roads, solid, vehicle  # noqa: F401  (registration side effects)
         _loaded = True
 
 
