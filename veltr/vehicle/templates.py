@@ -16,7 +16,7 @@ def _hatch() -> Vehicle:
     v = Vehicle(name="Compact hatchback", mass=1250.0, weight_front=0.62, cg_height=0.53, wheelbase=2.55, track_front=1.52,
                 track_rear=1.50, roll_stiffness_front=0.62, wheel_rate_front=26000.0, wheel_rate_rear=24000.0, arb_front=450.0,
                 arb_rear=120.0, damping_ratio=0.30, unsprung_mass_front=36.0, unsprung_mass_rear=30.0, bump_travel_front=0.075,
-                bump_travel_rear=0.085, steering_ratio=15.5, brake_bias_front=0.72, max_brake_torque=3200.0)
+                bump_travel_rear=0.085, steering_ratio=15.5, brake_bias_front=0.78, max_brake_torque=3200.0)
     v.powertrain = Powertrain(unit=Engine(rpm=[1000, 1500, 2000, 3000, 4000, 5000, 6000, 6500],
                                           torque=[130, 200, 250, 250, 245, 225, 190, 165], redline_rpm=6500.0, friction_torque=20.0),
                               gear_ratios=[3.62, 1.95, 1.28, 0.97, 0.78, 0.65], final_drive=4.06, driven_axle="front")
@@ -27,7 +27,7 @@ def _hatch() -> Vehicle:
 def _coupe() -> Vehicle:
     v = Vehicle(name="Sports coupe", mass=1450.0, weight_front=0.52, cg_height=0.47, wheelbase=2.65, track_front=1.58,
                 track_rear=1.56, roll_stiffness_front=0.58, wheel_rate_front=34000.0, wheel_rate_rear=38000.0, arb_front=700.0,
-                arb_rear=350.0, damping_ratio=0.35, steering_ratio=13.5, brake_bias_front=0.64, max_brake_torque=5000.0)
+                arb_rear=350.0, damping_ratio=0.35, steering_ratio=13.5, brake_bias_front=0.68, max_brake_torque=5000.0)
     v.tire_front = MagicFormulaTire(R0=0.33, width=0.245)
     v.tire_rear = MagicFormulaTire(R0=0.335, width=0.275)
     v.tire_rear.pKy1 *= 1.12  # the wider rear tyre has more cornering stiffness
@@ -54,7 +54,7 @@ def _suv() -> Vehicle:
     v = Vehicle(name="Mid-size SUV", mass=2100.0, weight_front=0.55, cg_height=0.68, wheelbase=2.90, track_front=1.64,
                 track_rear=1.65, roll_stiffness_front=0.60, wheel_rate_front=36000.0, wheel_rate_rear=40000.0, arb_front=900.0,
                 arb_rear=450.0, damping_ratio=0.30, unsprung_mass_front=55.0, unsprung_mass_rear=58.0, bump_travel_front=0.10,
-                bump_travel_rear=0.11, steering_ratio=16.0, brake_bias_front=0.68, max_brake_torque=6500.0)
+                bump_travel_rear=0.11, steering_ratio=16.0, brake_bias_front=0.74, max_brake_torque=6500.0)
     v.tire_front = MagicFormulaTire(R0=0.37, width=0.255, Fz0=5500.0)
     v.tire_rear = MagicFormulaTire(R0=0.37, width=0.255, Fz0=5500.0)
     v.powertrain = Powertrain(unit=Engine(rpm=[1000, 1500, 2000, 2500, 3000, 3500, 4000, 4500],

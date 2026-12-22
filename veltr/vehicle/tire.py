@@ -110,9 +110,9 @@ class MagicFormulaTire:
     T_window: float = 60.0  # C half-width where grip falls by `T_loss`
     T_loss: float = 0.15
     thermal_capacity: float = 9000.0  # J/K (tread + carcass lumped)
-    thermal_h0: float = 25.0  # W/K at standstill
-    thermal_h1: float = 4.0  # W/K per m/s
-    heat_fraction: float = 0.6  # share of sliding power entering the tread
+    thermal_h0: float = 15.0  # W/K at standstill (to the air and the road)
+    thermal_h1: float = 2.2  # W/K per m/s (forced convection)
+    heat_fraction: float = 0.6  # share of sliding power entering the tread (the rolling loss is added in full)
     lambda_mu: float = 1.0  # road friction scaling (1 dry asphalt, ~0.6 wet, ~0.1 ice)
     notes: str = ("Representative passenger tyre (~205/60R15): MF 5.2 structure with coefficients tuned to typical "
                   "behaviour (cornering stiffness ~1050 N/deg and peak slip angle ~9 deg at 4 kN, mu ~1.0 lateral / "
@@ -240,10 +240,10 @@ class MagicFormulaTire:
         k = np.abs(V) / max(sigma, 1e-3) * dt
         return alpha_lag + (alpha - alpha_lag) * (1 - np.exp(-k))
 
-    def temperature_step(self, T, sliding_power, V, T_ambient, dt):
-        """Lumped tread temperature: C dT/dt = f P_slide - h(V)(T - T_amb). Empirical."""
+    def temperature_step(self, T, sliding_power, V, T_ambient, dt, rolling_power=0.0):
+        """Lumped tread temperature: C dT/dt = f P_slide + P_roll - h(V)(T - T_amb). Empirical."""
         h = self.thermal_h0 + self.thermal_h1 * abs(V)
-        dT = (self.heat_fraction * sliding_power - h * (T - T_ambient)) / self.thermal_capacity
+        dT = (self.heat_fraction * sliding_power + rolling_power - h * (T - T_ambient)) / self.thermal_capacity
         return T + dT * dt
 
     def to_dict(self) -> dict:
@@ -302,7 +302,8 @@ def racing_slick() -> MagicFormulaTire:
     return MagicFormulaTire(
         name="Racing slick (generic, illustrative)", Fz0=3000.0, R0=0.33, width=0.305, kz=280000.0,
         pDx1=1.65, pDx2=-0.10, pKx1=30.0, pDy1=1.60, pDy2=-0.12, pDy3=4.0, pKy1=22.0, pKy2=2.6, pCy1=1.35,
-        pEy1=-0.6, pEy2=-0.3, pVy3=0.30, relaxation_length_y=0.35, T_opt=90.0, T_window=35.0, T_loss=0.25,
+        pEy1=-0.6, pEy2=-0.3, pVy3=0.30, relaxation_length_y=0.35, T_opt=90.0, T_window=45.0, T_loss=0.25,
+        thermal_capacity=12000.0, thermal_h0=20.0, thermal_h1=3.6,
         qsy1=0.015, notes="Illustrative slick parameters; replace with measured data for quantitative work.")
 
 
