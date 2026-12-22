@@ -229,6 +229,42 @@ function Say($m) {
 }
 trap { Say "error: $_ (line $($_.InvocationInfo.ScriptLineNumber))"; continue }
 Say "$(Get-Date -Format s) mode=$Mode installDir=$InstallDir previous=$Previous pid=$PID"
+
+# A small window while Veltr is closed, so it's clear that it will open again by itself. (Started from its
+# shortcut while the new version is half copied, Veltr can't run.) Where Windows Forms is missing, no window.
+$script:ui = $null
+function Show-Status($text) {
+  try {
+    if (-not $script:ui) {
+      Add-Type -AssemblyName System.Windows.Forms, System.Drawing -ErrorAction Stop
+      [System.Windows.Forms.Application]::EnableVisualStyles()
+      $f = New-Object System.Windows.Forms.Form
+      $f.Text = 'Veltr'; $f.FormBorderStyle = 'FixedDialog'; $f.ControlBox = $false; $f.ShowInTaskbar = $true
+      $f.StartPosition = 'CenterScreen'; $f.TopMost = $true; $f.ClientSize = New-Object System.Drawing.Size(400, 92)
+      $l = New-Object System.Windows.Forms.Label; $l.SetBounds(16, 14, 368, 40); $f.Controls.Add($l)
+      $b = New-Object System.Windows.Forms.ProgressBar; $b.Style = 'Marquee'; $b.MarqueeAnimationSpeed = 30
+      $b.SetBounds(16, 60, 368, 14); $f.Controls.Add($b)
+      $f.Show()
+      $script:ui = @{ Form = $f; Label = $l }
+    }
+    $script:ui.Label.Text = $text
+    [System.Windows.Forms.Application]::DoEvents()
+  } catch { $script:ui = $null }
+}
+function Hide-Status { if ($script:ui) { try { $script:ui.Form.Close(); $script:ui.Form.Dispose() } catch { }; $script:ui = $null } }
+# Wait while keeping the window responsive.
+function Pause-Ui([int]$ms) {
+  $end = [DateTime]::UtcNow.AddMilliseconds($ms)
+  do {
+    if ($script:ui) { try { [System.Windows.Forms.Application]::DoEvents() } catch { } }
+    Start-Sleep -Milliseconds 50
+  } while ([DateTime]::UtcNow -lt $end)
+}
+# The new copy starts as a program of its own: without PyInstaller's variables from the old copy, which
+# would otherwise make it treat itself as one of the old copy's worker processes.
+Get-ChildItem Env: | Where-Object { $_.Name -like '_PYI_*' -or $_.Name -eq '_MEIPASS2' } | ForEach-Object { Remove-Item -LiteralPath "Env:\$($_.Name)" -ErrorAction SilentlyContinue }
+$env:PYINSTALLER_RESET_ENVIRONMENT = '1'
+
 # The uninstall entry is only changed if it belongs to this install folder, as the uninstaller does.
 function Own-Key {
   try { $loc = (Get-ItemProperty -LiteralPath $key -ErrorAction Stop).InstallLocation } catch { return $false }
@@ -236,31 +272,49 @@ function Own-Key {
 }
 
 function Wait-Quit {
-  if ($AppPid) { Wait-Process -Id $AppPid -Timeout 120 -ErrorAction SilentlyContinue }
+  if ($AppPid) {
+    $app = Get-Process -Id $AppPid -ErrorAction SilentlyContinue
+    if ($app) { for ($i = 0; $i -lt 1200 -and -not $app.HasExited; $i++) { Pause-Ui 100 } }
+  }
   for ($i = 0; $i -lt 60; $i++) {
     $left = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($inside, [StringComparison]::OrdinalIgnoreCase) }
     if (-not $left) { return $true }
-    Start-Sleep -Milliseconds 500
+    Pause-Ui 500
   }
   Say 'Veltr is still running'; return $false
 }
 function Move-Retry($from, $to) {
   for ($i = 0; $i -lt 20; $i++) {
-    try { Move-Item -LiteralPath $from -Destination $to -ErrorAction Stop; return $true } catch { Start-Sleep -Milliseconds 500 }
+    try { Move-Item -LiteralPath $from -Destination $to -ErrorAction Stop; return $true } catch { Pause-Ui 500 }
   }
   Say "could not move $from to $to"; return $false
 }
+# Moves a folder into a place that must be free first (Move-Item would otherwise put it inside a leftover).
+function Replace-Dir($from, $to) {
+  if (Test-Path -LiteralPath $to) {
+    $aside = "$to.failed"
+    Remove-Item -LiteralPath $aside -Recurse -Force -ErrorAction SilentlyContinue
+    if (-not (Move-Retry $to $aside)) { Remove-Item -LiteralPath $to -Recurse -Force -ErrorAction SilentlyContinue }
+    Remove-Item -LiteralPath $aside -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $to) { Say "could not clear $to"; return $false }
+  }
+  return (Move-Retry $from $to)
+}
 function Set-Version($v) { if ($v -and (Own-Key)) { Set-ItemProperty -LiteralPath $key -Name DisplayVersion -Value $v -ErrorAction SilentlyContinue } }
 function Wait-Healthy {
+  Show-Status "Starting Veltr $NewVersion..."
   Start-Process -FilePath $exe
-  for ($t = 0; $t -lt $Timeout; $t++) { if (Test-Path -LiteralPath $Marker) { return $true }; Start-Sleep -Seconds 1 }
+  for ($t = 0; $t -lt $Timeout; $t++) { if (Test-Path -LiteralPath $Marker) { Hide-Status; return $true }; Pause-Ui 1000 }
   Say 'the new version did not report healthy'
+  Show-Status "Veltr $NewVersion didn't start. Putting $OldVersion back..."
   Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe } | Stop-Process -Force -ErrorAction SilentlyContinue
-  Start-Sleep -Seconds 2
+  Pause-Ui 2000
   return $false
 }
 
-if (-not (Wait-Quit)) { Start-Process -FilePath $exe; exit 1 }
+if ($Mode -eq 'install') { Show-Status "Updating Veltr to $NewVersion. It opens again by itself when it's ready." }
+if ($Mode -eq 'swap') { Show-Status "Switching to Veltr $NewVersion. It opens again by itself when it's ready." }
+if (-not (Wait-Quit)) { Hide-Status; Start-Process -FilePath $exe; exit 1 }
 Remove-Item -LiteralPath $Marker, $Failed -ErrorAction SilentlyContinue
 
 if ($Mode -eq 'uninstall') {
@@ -279,32 +333,35 @@ if ($Mode -eq 'uninstall') {
 if ($Mode -eq 'swap') {
   $tmp = "$InstallDir.swap"
   Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
-  if (-not (Move-Retry $InstallDir $tmp)) { Start-Process -FilePath $exe; exit 1 }
-  if (-not (Move-Retry $Previous $InstallDir)) { Move-Retry $tmp $InstallDir | Out-Null; Start-Process -FilePath $exe; exit 1 }
+  if (-not (Move-Retry $InstallDir $tmp)) { Hide-Status; Start-Process -FilePath $exe; exit 1 }
+  if (-not (Move-Retry $Previous $InstallDir)) { Move-Retry $tmp $InstallDir | Out-Null; Hide-Status; Start-Process -FilePath $exe; exit 1 }
   Move-Retry $tmp $Previous | Out-Null
   Set-Version $NewVersion
   if (Wait-Healthy) { Say 'ok'; exit 0 }
   Move-Retry $InstallDir $tmp | Out-Null; Move-Retry $Previous $InstallDir | Out-Null; Move-Retry $tmp $Previous | Out-Null
   Set-Version $OldVersion
   Set-Content -LiteralPath $Failed -Value "Veltr $NewVersion didn't start, so $OldVersion was put back."
-  Start-Process -FilePath $exe; exit 1
+  Hide-Status; Start-Process -FilePath $exe; exit 1
 }
 
 # install: keep the current copy as the previous version, then run the new installer silently
 Remove-Item -LiteralPath $Previous -Recurse -Force -ErrorAction SilentlyContinue
 $kept = Move-Retry $InstallDir $Previous
-$p = Start-Process -FilePath $Installer -ArgumentList '/S' -Wait -PassThru
+$p = Start-Process -FilePath $Installer -ArgumentList '/S' -PassThru
+try { $null = $p.Handle } catch { }  # keeps the exit code readable once it has ended
+while (-not $p.HasExited) { Pause-Ui 100 }
+$p.WaitForExit()
 Say "installer exit code $($p.ExitCode)"
 if ($p.ExitCode -eq 0 -and (Test-Path -LiteralPath $exe)) {
   if (Wait-Healthy) { Remove-Item -LiteralPath $Installer -Force -ErrorAction SilentlyContinue; Say 'ok'; exit 0 }
 }
 if ($kept) {
   Say 'restoring the previous version'
-  Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
-  Move-Retry $Previous $InstallDir | Out-Null
+  Replace-Dir $Previous $InstallDir | Out-Null
   Set-Version $OldVersion
   Set-Content -LiteralPath $Failed -Value "Veltr $NewVersion didn't pass its start-up check, so $OldVersion was put back."
 }
+Hide-Status
 Start-Process -FilePath $exe
 exit 1
 """

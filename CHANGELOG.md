@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.1]
+
+Fixes for updating on Windows.
+
+- Opening Veltr while an update was installing (from its shortcut or the taskbar) could stop with
+  "No module named 'veltr'". The installer copied Veltr.exe first and its program files after it, so Veltr could start
+  from a half-copied folder. It now copies Veltr.exe last.
+- A small window shows that Veltr is updating and will open again by itself.
+- If a new version doesn't start, the previous one is put back without the risk of ending up inside the failed copy's
+  folder.
+- The new version starts as a program of its own, without the old copy's launcher settings.
+
 ## [0.2.0]
 
 - **Import:**

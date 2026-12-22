@@ -90,6 +90,21 @@ jobs:
           [ ! -e "$VELTR_HOME" ] || { echo "::error::$VELTR_HOME is still there"; exit 1; }
           echo "Removed the app and its data"
 
+      - name: Installer copies the programs last (Windows)
+        # Veltr.exe started from a half-copied folder (during an update) stops with "No module named 'veltr'"
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $setup = (Get-ChildItem dist\Veltr-*-win-x64-setup.exe).FullName
+          $7z = (Get-Command 7z -ErrorAction SilentlyContinue).Source
+          if (-not $7z) { $7z = Join-Path $env:ProgramFiles '7-Zip\7z.exe' }
+          if (-not (Test-Path $7z)) { Write-Host '::warning::7-Zip not found, so the installer order was not checked'; exit 0 }
+          $paths = @(& $7z l -slt $setup | Where-Object { $_ -like 'Path = *' } | ForEach-Object { $_.Substring(7) } |
+            Select-Object -Skip 1 | Where-Object { $_ -notlike '$PLUGINSDIR*' -and $_ -ne 'Uninstall Veltr.exe' })
+          $last = $paths[-2..-1] -join ', '
+          Write-Host "$($paths.Count) files, the last ones: $last"
+          if ($last -ne 'veltr-cli.exe, Veltr.exe') { throw "the installer must copy veltr-cli.exe and Veltr.exe last, not $last" }
+
       - name: Install with install.ps1, self-test (Windows)
         if: runner.os == 'Windows'
         shell: powershell

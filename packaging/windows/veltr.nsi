@@ -95,7 +95,13 @@ Section "Veltr" SecMain
   RMDir /r "$INSTDIR\_internal"
   Delete "$INSTDIR\Veltr.exe"
   Delete "$INSTDIR\veltr-cli.exe"
-  File /r "${SRC}\*.*"
+  ; The program files first and the two programs last. Started from a half-copied folder (by its shortcut,
+  ; while an update installs), Veltr.exe stops with "No module named 'veltr'"; this way there is no
+  ; Veltr.exe to start until everything it needs is in place. packaging/build.py checks that the
+  ; PyInstaller folder holds nothing else.
+  File /r "${SRC}\_internal"
+  File "${SRC}\veltr-cli.exe"
+  File "${SRC}\Veltr.exe"
   WriteUninstaller "$INSTDIR\${UNINSTALLER}"
 
   CreateShortcut "$SMPROGRAMS\Veltr.lnk" "$INSTDIR\Veltr.exe" "" "$INSTDIR\Veltr.exe" 0 SW_SHOWNORMAL "" "Veltr engineering and vehicle simulation"

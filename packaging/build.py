@@ -169,6 +169,11 @@ def main() -> None:
 
     if sys.platform == "win32":
         folder = os.path.join(WORK, "dist", "Veltr")
+        # veltr.nsi installs these by name (the programs last), so anything else would be left out
+        expected = {"_internal", "Veltr.exe", "veltr-cli.exe"}
+        found = set(os.listdir(folder))
+        if found != expected:
+            sys.exit(f"build failed: the PyInstaller folder holds {sorted(found)}, but veltr.nsi installs {sorted(expected)}")
         if args.self_test:
             self_test(os.path.join(folder, "veltr-cli.exe"))
         makensis = find_makensis()

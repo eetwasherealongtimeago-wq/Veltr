@@ -225,6 +225,13 @@ public static class FakeVeltr {
       foreach (string f in Directory.GetFiles(l[0])) File.Copy(f, Path.Combine(l[1], Path.GetFileName(f)), true);
       return 0;
     }
+    string envOut = Environment.GetEnvironmentVariable("ENV_OUT");  // what this copy inherited, for the tests
+    if (!string.IsNullOrEmpty(envOut)) {
+      string text = "";
+      foreach (string k in new string[] { "_PYI_ARCHIVE_FILE", "_PYI_PARENT_PROCESS_LEVEL", "PYINSTALLER_RESET_ENVIRONMENT" })
+        text += k + "=" + (Environment.GetEnvironmentVariable(k) ?? "") + "\n";
+      File.WriteAllText(envOut, text);
+    }
     if (File.Exists(Path.Combine(dir, "healthy"))) File.WriteAllText(Environment.GetEnvironmentVariable("MARKER"), "ok");
     return 0;
   }
@@ -253,7 +260,9 @@ def _fake_exe(path, healthy: bool, binary):
         if healthy:
             (path.parent / "healthy").write_text("1")
     else:
-        path.write_text("#!/bin/sh\n" + ('touch "$MARKER"\n' if healthy else "true\n"))
+        env_out = ('[ -z "$ENV_OUT" ] || printf "_PYI_ARCHIVE_FILE=%s\\n_PYI_PARENT_PROCESS_LEVEL=%s\\nPYINSTALLER_RESET_ENVIRONMENT=%s\\n" '
+                   '"$_PYI_ARCHIVE_FILE" "$_PYI_PARENT_PROCESS_LEVEL" "$PYINSTALLER_RESET_ENVIRONMENT" > "$ENV_OUT"\n')
+        path.write_text("#!/bin/sh\n" + env_out + ('touch "$MARKER"\n' if healthy else "true\n"))
         path.chmod(0o755)
 
 
@@ -267,7 +276,7 @@ def _fake_installer(path, payload, inst, binary):
         path.chmod(0o755)
 
 
-def _run_win_helper(tmp_path, mode, inst, prev, installer, marker, failed, new, data, purge=False, pid=0):
+def _run_win_helper(tmp_path, mode, inst, prev, installer, marker, failed, new, data, purge=False, pid=0, env=None):
     script = tmp_path / "helper.ps1"
     script.write_text(U.WIN_HELPER, encoding="utf-8-sig")
     argv = [_PS, "-NoProfile", "-NonInteractive"] + (["-ExecutionPolicy", "Bypass"] if sys.platform == "win32" else [])
@@ -275,7 +284,7 @@ def _run_win_helper(tmp_path, mode, inst, prev, installer, marker, failed, new, 
              "-Installer", str(installer), "-Marker", str(marker), "-Failed", str(failed), "-Timeout", "5",
              "-OldVersion", "1.0", "-NewVersion", new, "-DataDir", str(data), "-Purge", "1" if purge else "0",
              "-RegKey", TEST_KEY]
-    return subprocess.run(argv, env={**os.environ, "MARKER": str(marker)}, capture_output=True, text=True, timeout=180)
+    return subprocess.run(argv, env={**os.environ, "MARKER": str(marker), **(env or {})}, capture_output=True, text=True, timeout=180)
 
 
 @needs_ps
@@ -313,6 +322,56 @@ def test_windows_helper_swaps_and_restores(tmp_path, healthy, mode, fake_exe_bin
         if mode == "swap":
             assert (prev / "version").read_text() == "0.9"
     assert not (tmp_path / "Programs" / "Veltr.swap").exists()
+
+
+@needs_ps
+def test_windows_helper_starts_the_new_version_as_a_program_of_its_own(tmp_path, fake_exe_bin):
+    """The helper inherits the old copy's environment, PyInstaller's variables included. With the same executable
+    path, the new copy would take itself for one of the old copy's worker processes; the helper drops them."""
+    inst, prev = tmp_path / "Programs" / "Veltr", tmp_path / "Programs" / "Veltr.previous"
+    _fake_exe(inst / "Veltr.exe", True, fake_exe_bin)
+    payload = tmp_path / "payload"
+    _fake_exe(payload / "Veltr.exe", True, fake_exe_bin)
+    installer = tmp_path / "setup" / "setup.exe"
+    os.makedirs(installer.parent)
+    _fake_installer(installer, payload, inst, fake_exe_bin)
+    seen = tmp_path / "env.txt"
+    inherited = {"ENV_OUT": str(seen), "_PYI_ARCHIVE_FILE": str(inst / "Veltr.exe"), "_PYI_PARENT_PROCESS_LEVEL": "1"}
+    r = _run_win_helper(tmp_path, "install", inst, prev, installer, tmp_path / "m", tmp_path / "f", "2.0", tmp_path / "data",
+                        env=inherited)
+    assert r.returncode == 0, r.stdout + r.stderr
+    env = dict(line.split("=", 1) for line in seen.read_text().splitlines() if "=" in line)
+    assert env["_PYI_ARCHIVE_FILE"] == "" and env["_PYI_PARENT_PROCESS_LEVEL"] == ""
+    assert env["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
+
+
+# ----------------------------------------------------------------- Windows installer
+NSI = os.path.join(os.path.dirname(__file__), "..", "packaging", "windows", "veltr.nsi")
+
+
+def test_installer_copies_the_programs_last():
+    """Veltr.exe without its _internal folder stops with "No module named 'veltr'". Started from its shortcut while
+    an update installs, it must find either no Veltr.exe or a complete copy, so the programs are copied last."""
+    files = [ln.strip() for ln in open(NSI, encoding="utf-8") if ln.strip().startswith("File ")]
+    assert files == ['File /r "${SRC}\\_internal"', 'File "${SRC}\\veltr-cli.exe"', 'File "${SRC}\\Veltr.exe"']
+
+
+@pytest.mark.skipif(not (shutil.which("makensis") and shutil.which("7z")), reason="needs NSIS (makensis) and 7-Zip")
+def test_built_installer_copies_the_programs_last(tmp_path):
+    src = tmp_path / "Veltr"
+    for rel in ("_internal/python312.dll", "_internal/base_library.zip", "_internal/veltr/__init__.py",
+                "_internal/veltr/__main__.py", "_internal/webview/lib/WebView2Loader.dll", "Veltr.exe", "veltr-cli.exe"):
+        (src / rel).parent.mkdir(parents=True, exist_ok=True)
+        (src / rel).write_text(rel)
+    out = tmp_path / "Veltr-9.9.9-win-x64-setup.exe"
+    r = subprocess.run(["makensis", "-V2", "-DVERSION=9.9.9", "-DVIVERSION=9.9.9.0", f"-DSRC={src}", f"-DOUTFILE={out}",
+                        os.path.basename(NSI)], cwd=os.path.dirname(NSI), capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, r.stdout + r.stderr
+    listing = subprocess.run(["7z", "l", "-slt", str(out)], capture_output=True, text=True, timeout=60).stdout
+    paths = [ln[7:].replace("\\", "/") for ln in listing.splitlines() if ln.startswith("Path = ")][1:]  # [0] is the archive
+    paths = [p for p in paths if not p.startswith("$PLUGINSDIR") and p != "Uninstall Veltr.exe"]  # the uninstaller is written last
+    assert paths[-2:] == ["veltr-cli.exe", "Veltr.exe"], paths
+    assert {"_internal/veltr/__init__.py", "_internal/python312.dll"} <= set(paths)
 
 
 @needs_ps
