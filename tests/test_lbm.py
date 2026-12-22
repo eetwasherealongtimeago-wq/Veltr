@@ -195,3 +195,97 @@ def test_fieldgrid_vorticity_solid_body_rotation():
     g = _grid(lambda X, Y, Z: {"ux": -Y, "uy": X, "uz": np.zeros_like(X)})
     g.ensure_vorticity()
     assert np.allclose(g.fields["vorticity"][2:-2, 2:-2, 2:-2], 2.0, atol=1e-5)
+
+
+def test_plane_arrows_rotate_into_the_body_frame_and_skip_solids():
+    # linear velocity field in the grid frame; the body is yawed 30 degrees relative to the grid
+    g = _grid(lambda X, Y, Z: {"ux": 1 + 0.2 * Z, "uy": 0.1 * X, "uz": -0.05 * Y})
+    c, s = np.cos(np.radians(30)), np.sin(np.radians(30))
+    T = np.eye(4)
+    T[:3, :3] = [[c, -s, 0], [s, c, 0], [0, 0, 1]]
+    T[:3, 3] = [0.1, -0.05, 0.0]
+    g.T = T
+    g.solid[8:12, 4:8, :5] = True
+    for f in ("ux", "uy", "uz"):
+        g.fields[f] = np.where(g.solid, np.nan, g.fields[f])
+    d = g.plane_arrows(1, 0.0, spacing=0.15)
+    assert len(d["points"]) > 20 and d["points"].shape == d["vectors"].shape
+    q = g.to_grid(d["points"]) * g.dx + g.origin  # back in the grid frame: on the plane y = 0
+    assert np.allclose(q[:, 1], 0.0, atol=1e-5)
+    vg = np.stack([1 + 0.2 * q[:, 2], 0.1 * q[:, 0], -0.05 * q[:, 1]], 1)
+    assert np.allclose(d["vectors"], vg @ T[:3, :3], atol=1e-5)  # v_body = R^T v_grid
+    assert np.allclose(d["speed"], np.linalg.norm(vg, axis=1), atol=1e-5)
+    idx = np.floor(g.to_grid(d["points"])).astype(int)
+    blocked = np.zeros(len(idx), bool)
+    for di in (0, 1):
+        for dk in (0, 1):
+            blocked |= g.solid[idx[:, 0] + di, idx[:, 1], idx[:, 2] + dk]
+    assert not blocked.any()  # nothing sampled from inside the body
+
+
+def test_volume_arrows_show_only_the_disturbed_air():
+    shape = (40, 20, 16)
+
+    def fn(X, Y, Z):
+        # free stream (1, 0, 0) with a wake behind x = 0.6 m, |y| < 0.3, z < 0.6
+        wake = (X > 0.6) & (np.abs(Y) < 0.3) & (Z < 0.6)
+        return {"ux": np.where(wake, 0.4, 1.0), "uy": np.zeros_like(X), "uz": np.where(wake, 0.1, 0.0)}
+    g = _grid(fn, shape=shape)
+    g.solid[14:16, 4:16, :6] = True
+    d = g.volume_arrows(count=3000)
+    assert np.allclose(g.freestream(), [1, 0, 0])
+    assert len(d["points"]) > 10
+    dev = np.linalg.norm(d["vectors"] - [1, 0, 0], axis=1)
+    assert (dev >= 0.04).all()  # free-stream air is left out
+    assert (d["points"][:, 0] > 0.5).all()  # every arrow kept is in (or at the edge of) the wake
+
+
+def test_live_data_while_running():
+    """A run reports live coefficients with their convergence and a flow picture placed in the body frame."""
+    D, yaw = 1.0, 20.0
+    sph = P.icosphere(D / 2, 3, center=(0.0, 0.0, 0.0))
+    s = LBMSettings(air_speed=1.0, nu=D / 100.0, cells_per_length=8, ref_length=D, upstream=1.5, downstream=3,
+                    lateral=1.0, top=1.0, ground="none", lateral_bc="slip", u_lattice=0.05, ref_area=np.pi * D ** 2 / 4,
+                    warmup_lengths=0.6, average_lengths=0.6, yaw_deg=yaw)
+    sim = LBMSimulation([FlowObject("sphere", sph)], s)
+    lives = []
+    sim.run(progress=lambda f, m, live=None: live and lives.append(live))
+    flows = [x["flow"] for x in lives if "flow" in x]
+    assert flows and lives[-1]["coeffs"]["step"] == sim.step_count
+    c = lives[-1]["coeffs"]
+    assert len(c["t"]) == len(c["Cd"]) <= 300 and np.all(np.diff(c["t"]) > 0)
+    assert c["conv"]["Cd"]["state"] in ("converged", "oscillating", "drifting", "insufficient")
+    assert np.isfinite(c["conv"]["Cd"]["mean"])
+    f = sim.live_flow()  # a picture of the final state, to compare with the lattice
+    assert set(f) == set(flows[-1])
+    n0, n1 = f["shape"]
+    assert f["speed"].size == n0 * n1
+    # the speed plane is the lattice x-z plane through the middle of the body
+    c0 = np.asarray(f["corner"]) @ sim.T[:3, :3].T + sim.T[:3, 3]
+    assert abs(c0[1] - sim.pivot[1]) <= 0.5 * sim.dx
+    # arrows all round the body (not just on the plane), on lattice nodes, outside the sphere, close to it or in its wake
+    pts, vec = f["points"].astype(float), f["vectors"].astype(float)
+    g = (pts @ sim.T[:3, :3].T + sim.T[:3, 3] - sim.origin) / sim.dx
+    assert len(pts) > 20 and np.allclose(g, np.round(g), atol=1e-3)
+    assert np.ptp(g[:, 1]) > 3 and np.ptp(g[:, 2]) > 3  # spread in 3D
+    assert (np.linalg.norm(pts, axis=1) > D / 2).all()
+    near = np.linalg.norm(pts, axis=1) <= D / 2 + 0.3 * D + 2 * sim.dx
+    behind = (pts @ sim.R.T)[:, 0] > 0  # downstream of the centre, along the wind
+    assert (near | behind).all()
+    # each arrow is the lattice velocity at its node, rotated into the body frame, and differs from the free stream
+    I = np.round(g).astype(int)
+    vl = np.stack([a[I[:, 0], I[:, 1], I[:, 2]] for a in (sim.ux, sim.uy, sim.uz)], 1) / sim.u_lb
+    assert np.allclose(vec, vl @ sim.R, atol=1e-5)
+    assert (np.linalg.norm(vl - [1, 0, 0], axis=1) >= 0.04 - 1e-6).all()
+
+
+def test_body_bounds_in_the_body_frame():
+    g = _grid(lambda X, Y, Z: {"ux": np.ones_like(X), "uy": np.zeros_like(X), "uz": np.zeros_like(X)})
+    assert g.body_bounds() is None
+    g.solid[5:9, 3:7, 0:4] = True
+    T = np.eye(4)
+    T[:3, 3] = [0.2, 0.0, 0.0]  # body frame shifted 0.2 m upstream of the grid frame
+    g.T = T
+    lo, hi = g.body_bounds()
+    assert np.allclose(lo, g.origin + np.array([5, 3, 0]) * g.dx - [0.2, 0, 0])
+    assert np.allclose(hi, g.origin + np.array([8, 6, 3]) * g.dx - [0.2, 0, 0])

@@ -274,6 +274,8 @@ export interface Job {
   elapsed_s: number;
   meta: Record<string, any>;
   log?: string[];
+  /** Live data of a running job (merged from its progress events). */
+  live?: Record<string, any>;
 }
 
 export interface MeshPayload {

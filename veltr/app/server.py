@@ -735,7 +735,14 @@ def create_app(state: AppState | None = None, require_token: bool = True) -> Fas
         return J({"points": pts, "values": {n: g.sample(n, pts) for n in names if n in g.fields}})
 
     @app.get("/api/runs/{rid}/streamlines")
-    def run_streamlines(rid: str):
+    def run_streamlines(rid: str, ny: int = 0, nz: int = 0):
+        """The run's stored streamlines, or (with ny and nz) new ones from an ny x nz rake upstream of the bodies."""
+        if ny > 0 and nz > 0:
+            g = st.grid(rid)
+            bb = g.body_bounds()
+            if bb is not None and "ux" in g.fields:
+                seeds = g.seed_rake(bb[0], bb[1], int(min(ny, 80)), int(min(nz, 60)))
+                return J(results.streamlines_payload(g.streamlines(seeds)))
         return J(results.streamlines_payload(_run_file(rid, "streamlines.npz")))
 
     @app.post("/api/runs/{rid}/streamlines")
@@ -750,6 +757,16 @@ def create_app(state: AppState | None = None, require_token: bool = True) -> Fas
             else:
                 seeds = g.seed_rake(r["lo"], r["hi"], int(r.get("ny", 14)), int(r.get("nz", 9)), r.get("upstream", 0.3))
         return J(results.streamlines_payload(g.streamlines(seeds, body.get("step_cells", 0.5), int(body.get("max_points", 2000)))))
+
+    @app.get("/api/runs/{rid}/arrows")
+    def run_arrows(rid: str, axis: int = -1, position: float = 0.0, spacing: float = 0.0, count: int = 2500):
+        """Velocity arrows on the section plane (axis 0-2, grid frame) or, with axis -1, round the bodies."""
+        g = st.grid(rid)
+        if "ux" not in g.fields:
+            raise ValueError("this run stored no velocity field")
+        count = int(min(max(count, 50), 20000))
+        d = g.plane_arrows(axis, position, spacing or None, count) if axis in (0, 1, 2) else g.volume_arrows(count)
+        return J(results.arrows_payload(d))
 
     @app.get("/api/runs/{rid}/volume")
     def run_volume(rid: str, field: str = "speed", max_dim: int = 128):

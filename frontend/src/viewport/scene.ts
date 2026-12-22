@@ -3,7 +3,9 @@
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
 import { colorize, type MapSpec } from "../viz/colormaps";
+import { gridIsolines, meshIsolines } from "../viz/contours";
 
 export type Quality = "low" | "medium" | "high";
 export type ViewPreset = "iso" | "front" | "rear" | "left" | "right" | "top" | "bottom";
@@ -383,13 +385,7 @@ export class ViewportScene {
 
   /** Coloured slice plane. corner: world position of node (0,0); du/dv: world step per cell; values (n0 x n1, row-major i0*n1+i1). */
   setSlice(corner: THREE.Vector3, du: THREE.Vector3, dv: THREE.Vector3, n0: number, n1: number, values: Float32Array, spec: MapSpec, matrix?: THREE.Matrix4) {
-    for (const o of [...this.flow.children]) if (o.userData.kind === "slice") {
-      (o as THREE.Mesh).geometry.dispose();
-      const mat = (o as THREE.Mesh).material as THREE.MeshBasicMaterial;
-      mat.map?.dispose();
-      mat.dispose();
-      this.flow.remove(o);
-    }
+    this.clearFlowKind("slice");
     const rgb = new Float32Array(n0 * n1 * 3);
     colorize(values, spec, rgb);
     const tex = new Uint8Array(n0 * n1 * 4);
@@ -430,8 +426,132 @@ export class ViewportScene {
     this.needsRender = true;
   }
 
+  /**
+   * Contour lines (isolines) of a scalar field on the result surfaces, at ``levels``; null or no levels removes them.
+   * The lines sit a hair off the surface along its normals so the coloured surface does not hide them.
+   */
+  setSurfaceContours(name: string | null, levels: number[]) {
+    for (const s of this.surfaces.values()) {
+      for (const c of [...s.mesh.children]) if (c.userData.kind === "contours") {
+        (c as THREE.LineSegments).geometry.dispose();
+        ((c as THREE.LineSegments).material as THREE.Material).dispose();
+        s.mesh.remove(c);
+      }
+      const vals = name ? s.data.scalars?.[name] : undefined;
+      if (s.mesh.parent !== this.results || !vals || !levels.length) continue;
+      const geo = s.mesh.geometry;
+      geo.computeBoundingSphere();
+      const off = 0.0025 * (geo.boundingSphere?.radius || 1);
+      const pos = (geo.getAttribute("position") as THREE.BufferAttribute).array as Float32Array;
+      const nrm = (geo.getAttribute("normal") as THREE.BufferAttribute).array as Float32Array;
+      const seg = meshIsolines(pos, s.data.indices, vals, levels, nrm, off);
+      if (!seg.length) continue;
+      const lg = new THREE.BufferGeometry();
+      lg.setAttribute("position", new THREE.BufferAttribute(seg, 3));
+      const lines = new THREE.LineSegments(lg, new THREE.LineBasicMaterial({ color: "#0e1114", transparent: true, opacity: 0.8 }));
+      lines.userData.kind = "contours";
+      lines.raycast = () => {};
+      s.mesh.add(lines);
+    }
+    this.needsRender = true;
+  }
+
+  /** Contour lines of the slice's values at ``levels`` (drawn on the slice plane); no levels removes them. */
+  setSliceContours(levels: number[]) {
+    const sl = this.flow.children.find((o) => o.userData.kind === "slice") as THREE.Mesh | undefined;
+    if (!sl) return;
+    for (const c of [...sl.children]) {
+      (c as THREE.LineSegments).geometry.dispose();
+      ((c as THREE.LineSegments).material as THREE.Material).dispose();
+      sl.remove(c);
+    }
+    const { values, n0, n1, corner, du, dv } = sl.userData as { values: Float32Array; n0: number; n1: number; corner: THREE.Vector3; du: THREE.Vector3; dv: THREE.Vector3 };
+    if (levels.length) {
+      const uv = gridIsolines(values, n0, n1, levels);
+      const p = new Float32Array((uv.length / 2) * 3);
+      for (let i = 0, k = 0; i < uv.length; i += 2, k += 3) {
+        p[k] = corner.x + du.x * uv[i] + dv.x * uv[i + 1];
+        p[k + 1] = corner.y + du.y * uv[i] + dv.y * uv[i + 1];
+        p[k + 2] = corner.z + du.z * uv[i] + dv.z * uv[i + 1];
+      }
+      const lg = new THREE.BufferGeometry();
+      lg.setAttribute("position", new THREE.BufferAttribute(p, 3));
+      const lines = new THREE.LineSegments(lg, new THREE.LineBasicMaterial({ color: "#0e1114", transparent: true, opacity: 0.85, depthWrite: false }));
+      lines.renderOrder = 4;
+      lines.raycast = () => {};
+      sl.add(lines);  // the slice's own matrix places it
+    }
+    this.needsRender = true;
+  }
+
+  /** Remove the flow objects of one kind ("slice", "lines", "particles", "arrows"). */
+  clearFlowKind(kind: string) {
+    for (const o of [...this.flow.children]) if (o.userData.kind === kind) {
+      o.traverse((c) => {
+        const m = c as THREE.Mesh;
+        m.geometry?.dispose();
+        const mat = m.material as THREE.MeshBasicMaterial | undefined;
+        mat?.map?.dispose();
+        mat?.dispose();
+      });
+      this.flow.remove(o);
+    }
+    if (kind === "particles") this.particles = null;
+    this.needsRender = true;
+  }
+
+  /**
+   * Velocity arrows (vector glyphs), one instanced mesh. Each arrow is centred on its point and points along the
+   * local velocity; its length grows with the speed, reaching ``length`` at the top of the colour scale. The colour
+   * is the speed on ``spec``, or a single neutral colour when ``spec`` is null (arrows over a speed slice).
+   */
+  setArrows(points: Float32Array, vectors: Float32Array, speed: Float32Array, spec: MapSpec | null, length: number, matrix?: THREE.Matrix4) {
+    this.clearFlowKind("arrows");
+    const n = speed.length;
+    if (!n || !(length > 0)) return;
+    const shaft = new THREE.CylinderGeometry(0.045, 0.045, 0.62, 6, 1, true).translate(0, 0.31 - 0.5, 0);
+    const head = new THREE.ConeGeometry(0.14, 0.38, 8).translate(0, 0.62 + 0.19 - 0.5, 0);
+    const geo = mergeGeometries([shaft.toNonIndexed(), head.toNonIndexed()])!;
+    shaft.dispose(); head.dispose();
+    const mat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+    mat.toneMapped = false;
+    const mesh = new THREE.InstancedMesh(geo, mat, n);
+    const top = spec ? Math.max(spec.max, 1e-6) : Math.max(...Array.from(speed), 1e-6);
+    const rgb = new Float32Array(n * 3);
+    if (spec) colorize(speed, spec, rgb);
+    const up = new THREE.Vector3(0, 1, 0), dir = new THREE.Vector3(), q = new THREE.Quaternion(), p = new THREE.Vector3(), sc = new THREE.Vector3();
+    const m4 = new THREE.Matrix4(), col = new THREE.Color();
+    const neutral = new THREE.Color("#eef0f2");
+    for (let i = 0; i < n; i++) {
+      dir.set(vectors[i * 3], vectors[i * 3 + 1], vectors[i * 3 + 2]);
+      const mag = dir.length();
+      if (mag > 1e-9) dir.multiplyScalar(1 / mag); else dir.copy(up);
+      q.setFromUnitVectors(up, dir);
+      const r = Math.min(Math.max(mag / top, 0.12), 1.15);
+      const L = length * r, W = length * (0.45 + 0.55 * Math.min(r, 1));
+      sc.set(W, L, W);
+      p.set(points[i * 3], points[i * 3 + 1], points[i * 3 + 2]);
+      mesh.setMatrixAt(i, m4.compose(p, q, sc));
+      if (spec) col.setRGB(srgbToLinear(rgb[i * 3]), srgbToLinear(rgb[i * 3 + 1]), srgbToLinear(rgb[i * 3 + 2]));
+      else col.copy(neutral);
+      mesh.setColorAt(i, col);
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    mesh.userData.kind = "arrows";
+    mesh.frustumCulled = false;
+    if (matrix) {
+      mesh.matrixAutoUpdate = false;
+      mesh.matrix.copy(matrix);
+    }
+    mesh.renderOrder = 3;
+    this.flow.add(mesh);
+    this.needsRender = true;
+  }
+
   /** Streamlines as coloured polylines, optionally with particles moving along them. */
-  setStreamlines(points: Float32Array, speed: Float32Array, offsets: Uint32Array, spec: MapSpec, particles: boolean, matrix?: THREE.Matrix4) {
+  setStreamlines(points: Float32Array, speed: Float32Array, offsets: Uint32Array, spec: MapSpec, particles: boolean, matrix?: THREE.Matrix4,
+    opts: { perLine?: number; rate?: number; size?: number } = {}) {
     for (const o of [...this.flow.children]) if (o.userData.kind === "lines" || o.userData.kind === "particles") {
       (o as THREE.LineSegments).geometry.dispose();
       ((o as THREE.LineSegments).material as THREE.Material).dispose();
@@ -470,7 +590,7 @@ export class ViewportScene {
     this.flow.add(lines);
 
     if (particles && nLines > 0) {
-      const per = 6;
+      const per = Math.max(1, Math.round(opts.perLine ?? 6));
       const n = nLines * per;
       const ppos = new Float32Array(n * 3);
       const pcol = new Float32Array(n * 3).fill(0.95);
@@ -484,7 +604,7 @@ export class ViewportScene {
       const pg = new THREE.BufferGeometry();
       pg.setAttribute("position", new THREE.BufferAttribute(ppos, 3));
       pg.setAttribute("color", new THREE.BufferAttribute(pcol, 3));
-      const pm = new THREE.PointsMaterial({ size: 3, sizeAttenuation: false, vertexColors: true, transparent: true, opacity: 0.95 });
+      const pm = new THREE.PointsMaterial({ size: opts.size ?? 3, sizeAttenuation: false, vertexColors: true, transparent: true, opacity: 0.95 });
       pm.toneMapped = false;
       const pts = new THREE.Points(pg, pm);
       pts.userData.kind = "particles";
@@ -493,8 +613,8 @@ export class ViewportScene {
         pts.matrix.copy(matrix);
       }
       this.flow.add(pts);
-      const sMax = spec.max || 1;
-      this.particles = { points: pts, lines: points, offsets, speed: speed.map((s) => s / sMax) as Float32Array, t, line, rate: 0.12 };
+      // particles advance at the local speed (|u| / U along lines stepped evenly), so their motion is the flow's in slow motion
+      this.particles = { points: pts, lines: points, offsets, speed: speed.slice(), t, line, rate: 0.12 * (opts.rate ?? 1) };
     }
     this.needsRender = true;
   }
@@ -511,8 +631,8 @@ export class ViewportScene {
       const fi = P.t[i] * (n - 1);
       const j = Math.min(Math.floor(fi), n - 2);
       const f = fi - j;
-      const s = P.speed[a + j] || 0.2;
-      P.t[i] += (dt * P.rate * Math.max(s, 0.15) * 40) / n;
+      const s0 = P.speed[a + j], s = Number.isFinite(s0) ? s0 : 0.2;
+      P.t[i] += (dt * P.rate * Math.max(s, 0.05) * 40) / n;
       if (P.t[i] >= 1) P.t[i] -= 1;
       const p0 = (a + j) * 3, p1 = (a + j + 1) * 3;
       arr[i * 3] = P.lines[p0] + (P.lines[p1] - P.lines[p0]) * f;

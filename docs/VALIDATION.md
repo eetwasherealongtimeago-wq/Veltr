@@ -89,6 +89,26 @@ to reach that, beyond a laptop's memory, so car underbody forces from the LBM sh
 **Use:** wakes, drafting and dirty-air trends, relative comparisons between nearby configurations. Use OpenFOAM for
 drag, downforce and balance numbers.
 
+### Flow display (arrows, streamlines, particles, contours)
+
+These draw the stored solver field without changing it. They are only as accurate as the run behind them.
+
+| What is shown | How it is computed | Check |
+|---|---|---|
+| Arrows on a slice | Trilinear velocity at evenly spaced points, rotated from the solver grid into the body frame | `test_plane_arrows_rotate_into_the_body_frame_and_skip_solids`: linear field on a grid yawed 30°, exact to 1e-5; no value is taken from cells touching a solid |
+| Arrows round the body | Fluid grid nodes within 0.3 body lengths of the surface or in the wake, kept where the velocity differs from the free stream by at least 4% of U | `test_volume_arrows_show_only_the_disturbed_air`, and the server route in `test_server_flow_arrows_and_streamline_density` |
+| Live arrows and plane while an LBM run computes | Instantaneous lattice velocity every 1.5 s, before time averaging | `test_live_data_while_running`: arrows equal the lattice values rotated into the body frame, lie outside the body and near it or behind it |
+| Streamlines | 4th-order Runge–Kutta on the trilinear field, half-cell steps, stopped at solids and at the domain edge | `test_fieldgrid_streamlines_follow_uniform_flow` |
+| Particles | Move along the streamlines in proportion to the local speed. The panel states how much slower than real they are shown | Same streamlines |
+| Contour lines | Marching triangles on the values the colour map shows, on the surface mesh and on the slice | `frontend/scripts/check-viz.mjs`: isolines of linear fields land exactly on their level; cells with missing values are skipped |
+
+Limitations:
+
+- Arrows and contours resolve no finer than the solver grid. On a coarse LBM run the surface pressure is a voxel
+  staircase, so its contour lines are jagged. That is the data, not a drawing error.
+- Live pictures are not time-averaged. They show the unsteady flow at that step, so they differ from the final result.
+- Arrows and streamlines show the mean velocity of a RANS run. They do not show turbulent fluctuations.
+
 ---
 
 ## Structures

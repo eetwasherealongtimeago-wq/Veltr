@@ -184,6 +184,19 @@ def lbm_estimate(project, setup, p):
             "grid": [e["nx"], e["ny"], e["nz"]], "dx_m": e["dx"], "assumed_mlups": e["assumed_mlups"]}
 
 
+def _live_flow_payload(f: dict) -> dict:
+    """The solver's live flow picture for the job event: arrays as base64 float32, ranges for the colour map."""
+    from ..results import b64
+    out = {k: v for k, v in f.items() if not isinstance(v, np.ndarray)}
+    for k, v in f.items():
+        if isinstance(v, np.ndarray):
+            out[k] = b64(np.asarray(v, np.float32).reshape(-1))
+    sp = np.asarray(f["speed"], float)
+    sp = sp[np.isfinite(sp)]
+    out["speed_range"] = [float(np.percentile(sp, 1)), float(np.percentile(sp, 99))] if sp.size else [0.0, 1.0]
+    return out
+
+
 def lbm_run(rc) -> RunOutput:
     from ...cfd.fields import FieldGrid
     from ...cfd.lbm import LBMSimulation
@@ -206,6 +219,8 @@ def lbm_run(rc) -> RunOutput:
     import time as _t
 
     def progress(frac, msg, live=None):
+        if live and "flow" in live:
+            live = {**live, "flow": _live_flow_payload(live["flow"])}
         rc.progress(0.02 + 0.9 * frac, msg, live)
         if p["checkpoint_minutes"] > 0 and _t.time() - max(last_ck[0], 0) > 60 * p["checkpoint_minutes"]:
             sim.save_checkpoint(ck)
@@ -393,6 +408,20 @@ def foam_estimate(project, setup, p):
             **{k: v for k, v in e.items() if k not in ("cells",)}}
 
 
+def _foam_live_coeffs(hist: list, average_fraction: float) -> dict:
+    """Coefficient history of the writes so far, with the convergence of the window the result will average."""
+    from ...cfd.stats import history_convergence
+    it = [h["iteration"] for h in hist]
+    out = {"t": it, "Cd": [h["Cd"] for h in hist], "Cl": [h["Cl"] for h in hist], "x_label": "Iteration",
+           "warm_t": it[int(len(it) * (1 - average_fraction))] if len(it) > 1 else None}
+    if len(it) >= 6:
+        out["conv"] = {}
+        for k in ("Cd", "Cl"):
+            c = history_convergence(it, out[k], average_fraction)
+            out["conv"][k] = {kk: c.get(kk) for kk in ("state", "mean", "std", "sem", "drift", "oscillation", "samples")}
+    return out
+
+
 def foam_run(rc) -> RunOutput:
     from ...cfd.openfoam import post
     from ...cfd.openfoam.runner import run_case
@@ -414,7 +443,7 @@ def foam_run(rc) -> RunOutput:
             rc.log(f"force evaluation at t={t} skipped: {e}")
             return
         hist.append(post.history_entry(f))
-        live[:] = [{"iteration": f["iteration"], "Cd": f["Cd"], "Cl": f["Cl"]}]
+        live[:] = [{"iteration": f["iteration"], "Cd": f["Cd"], "Cl": f["Cl"], "coeffs": _foam_live_coeffs(hist, p["average_fraction"])}]
 
     live: list = []
 

@@ -12,6 +12,7 @@ import { bytes, duration, fmt, when } from "../viz/format";
 import { modelVersion } from "./Model";
 import { BoundaryConditions, MeshQuality, isSolid, meshSetup, useSimUi } from "./Boundary";
 import { openDock } from "../App";
+import { LiveFlowLayer, LiveRunPanel, useSetupJob } from "./LiveRun";
 import type { WorkspaceDef } from "./types";
 
 function useSetup() {
@@ -231,7 +232,8 @@ function SimScene() {
     else if (!items.length) empty = { title: "No geometry", text: "Choose a model or an environment with objects in the setup." };
     useVp.getState().set({ empty });
   }, [s, st, items.length]);
-  return null;
+  const job = useSetupJob(s?.id);
+  return s?.type === "aero.lbm" ? <LiveFlowLayer job={job} /> : null;
 }
 
 // ------------------------------------------------------------------ inspector
@@ -377,6 +379,7 @@ function SimInspector() {
   const select = useStore((x) => x.select);
   const [name, setName] = useState("");
   const tracks = useFetch<Record<string, { name: string }>>(st?.needs.includes("track") ? "/tracks/builtin" : null);
+  const job = useSetupJob(s?.id);
   useEffect(() => setName(s?.name || ""), [s?.name]);
   if (!s) return <Empty title="No setup selected">Select a setup in the outline, or create one with the + button.</Empty>;
   if (!st) return <Empty title={s.name}>Unknown analysis type {s.type}.</Empty>;
@@ -399,6 +402,11 @@ function SimInspector() {
             detail={<div className="hint">Its runs stay in Analytics.</div>} />
         </div>
       </Section>
+      {job && (
+        <Section title="Running now">
+          <LiveRunPanel job={job} hasFlow={s.type === "aero.lbm"} />
+        </Section>
+      )}
       <Section title="Inputs">
         <div className="props">
           {st.needs.includes("model") && (

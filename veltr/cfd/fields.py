@@ -21,6 +21,34 @@ import numpy as np
 from . import lbm_kernels as K
 
 
+def near_body_nodes(solid: np.ndarray, L_cells: float, target: int, near: float = 0.3, wake: float = 0.9) -> tuple[np.ndarray, int]:
+    """Grid nodes for velocity arrows round bodies: fluid within ``near`` body lengths of a surface, and the wake up
+    to ``wake`` lengths behind them, on a regular sub-lattice of about ``target`` nodes. Returns (nodes, stride).
+
+    The distance to the surfaces comes from a Euclidean distance transform of a coarse copy of the solid mask
+    (at most ~160 cells along the box), so memory stays bounded on large grids."""
+    from scipy import ndimage
+    idx = np.argwhere(solid)
+    if not len(idx):
+        return np.zeros((0, 3), np.int64), 1
+    n = np.asarray(solid.shape)
+    lo, hi = idx.min(0), idx.max(0)
+    b0 = np.maximum(np.floor(lo - np.array([0.25, near, near]) * L_cells), 0).astype(int)
+    b1 = np.minimum(np.ceil(hi + np.array([wake, near, near + 0.05]) * L_cells), n - 1).astype(int) + 1
+    c = max(1, int(np.ceil((b1 - b0).max() / 160)))
+    sub = solid[b0[0]:b1[0]:c, b0[1]:b1[1]:c, b0[2]:b1[2]:c]
+    dist = ndimage.distance_transform_edt(~sub) * c  # in grid cells
+    I = (b0[0] + c * np.arange(sub.shape[0]))[:, None, None]
+    J = (b0[1] + c * np.arange(sub.shape[1]))[None, :, None]
+    K = (b0[2] + c * np.arange(sub.shape[2]))[None, None, :]
+    wk = (I >= hi[0]) & (np.abs(J - 0.5 * (lo[1] + hi[1])) <= 0.5 * (hi[1] - lo[1]) + 0.15 * L_cells) & (K <= hi[2] + 0.15 * L_cells)
+    cand = (dist >= 1.0) & ((dist <= near * L_cells) | wk)
+    k = max(1, int(round((cand.sum() / max(target, 1)) ** (1 / 3))))
+    on = ((np.arange(sub.shape[0]) % k == k // 2)[:, None, None] & (np.arange(sub.shape[1]) % k == k // 2)[None, :, None]
+          & (np.arange(sub.shape[2]) % k == k // 2)[None, None, :])
+    return b0 + np.argwhere(cand & on) * c, k * c
+
+
 @dataclass
 class FieldGrid:
     origin: np.ndarray  # grid-frame coordinate of node (0,0,0)
@@ -58,8 +86,11 @@ class FieldGrid:
 
     def sample(self, name: str, points) -> np.ndarray:
         """Trilinear probe of a field at body-frame points (NaN inside solids/outside grid)."""
+        return self._sample_index(name, self.to_grid(np.atleast_2d(np.asarray(points, float))))
+
+    def _sample_index(self, name: str, g: np.ndarray) -> np.ndarray:
+        """Trilinear probe at fractional grid indices ``g`` (n x 3)."""
         a = self.fields[name]
-        g = self.to_grid(np.atleast_2d(np.asarray(points, float)))
         out = np.full(len(g), np.nan)
         i0 = np.floor(g).astype(int)
         inside = np.all((i0 >= 0) & (i0 < np.array(self.shape) - 1), axis=1)
@@ -77,6 +108,64 @@ class FieldGrid:
                     val += wx * wy * wz * a[i + di, j + dj, k + dk]  # NaN corner (solid) -> NaN result
         out[inside] = val
         return out
+
+    # -------------------------------------------------------- arrows (vector glyphs)
+    def freestream(self) -> np.ndarray:
+        """Undisturbed velocity / U in the grid frame: the median over the first two planes upstream."""
+        v = np.array([np.nanmedian(self.fields[k][:2]) for k in ("ux", "uy", "uz")])
+        return np.nan_to_num(v, nan=0.0) if np.isfinite(v).any() else np.array([1.0, 0.0, 0.0])
+
+    def _arrows(self, g: np.ndarray, spacing: float) -> dict:
+        """Velocity at fractional grid indices ``g``: body-frame points, body-frame velocity / U, speed / U.
+
+        Points inside solids or outside the grid are dropped."""
+        v = np.stack([self._sample_index(k, g) for k in ("ux", "uy", "uz")], 1)
+        ok = np.isfinite(v).all(1)
+        R = np.asarray(self.T, float)[:3, :3]  # body -> grid rotation: v_body = R^T v_grid
+        vb = v[ok] @ R
+        return {"points": self.to_body(g[ok]).astype(np.float32), "vectors": vb.astype(np.float32),
+                "speed": np.linalg.norm(vb, axis=1).astype(np.float32), "spacing": float(spacing)}
+
+    def plane_arrows(self, axis: int, position: float, spacing: float | None = None, max_arrows: int = 2500) -> dict:
+        """Arrows on a regular lattice in the plane normal to grid ``axis`` at grid-frame coordinate ``position``."""
+        a = [0, 1, 2]
+        a.remove(axis)
+        # the part of the plane round the bodies: a little upstream, the near wake, beside and above them
+        lo_i, hi_i = np.zeros(3), np.asarray(self.shape, float) - 1
+        idx = np.argwhere(self.solid)
+        if len(idx):
+            Lc = self.L / self.dx
+            lo_i = np.maximum(idx.min(0) - np.array([0.35, 0.5, 0.5]) * Lc, lo_i)
+            hi_i = np.minimum(idx.max(0) + np.array([1.6, 0.5, 0.7]) * Lc, hi_i)
+        ext = (hi_i - lo_i) * self.dx
+        if not spacing or spacing <= 0:
+            spacing = max(2 * self.dx, float(np.sqrt(ext[a[0]] * ext[a[1]] / max(max_arrows, 1))))
+        while (ext[a[0]] // spacing + 1) * (ext[a[1]] // spacing + 1) > 4 * max_arrows:  # never an absurd count
+            spacing *= 1.5
+        u = lo_i[a[0]] + np.arange(0.5 * spacing, ext[a[0]], spacing) / self.dx
+        w = lo_i[a[1]] + np.arange(0.5 * spacing, ext[a[1]], spacing) / self.dx
+        U, W = np.meshgrid(u, w, indexing="ij")
+        g = np.zeros((U.size, 3))
+        g[:, axis] = (position - self.origin[axis]) / self.dx
+        g[:, a[0]], g[:, a[1]] = U.ravel(), W.ravel()
+        return self._arrows(g, spacing)
+
+    def volume_arrows(self, count: int = 2500, min_disturbance: float = 0.04) -> dict:
+        """Arrows all round the bodies: close to their surfaces (within 0.3 body lengths) and in the near wake,
+        leaving out air that still moves as the free stream (velocity within ``min_disturbance`` of U of it)."""
+        nodes, stride = near_body_nodes(self.solid, self.L / self.dx, int(2.5 * count))
+        if not len(nodes):  # no bodies in the grid: an even lattice over the whole domain
+            n = np.asarray(self.shape)
+            k = max(1, int(round((np.prod(n) / max(count, 1)) ** (1 / 3))))
+            nodes = np.argwhere(np.ones(tuple(int(np.ceil(x / k)) for x in n), bool)) * k + k // 2
+            nodes = nodes[(nodes < n).all(1)]
+            stride = k
+        v = np.stack([self.fields[f][nodes[:, 0], nodes[:, 1], nodes[:, 2]] for f in ("ux", "uy", "uz")], 1).astype(float)
+        dev = np.linalg.norm(v - self.freestream(), axis=1)
+        keep = np.flatnonzero(np.isfinite(dev) & (dev >= min_disturbance))
+        if len(keep) > count:  # thin evenly, so the arrows stay spread over the whole region
+            keep = keep[np.round(np.linspace(0, len(keep) - 1, count)).astype(int)]
+        return self._arrows(nodes[keep].astype(float), stride * self.dx)
 
     def field_range(self, name: str, robust: bool = True) -> tuple[float, float]:
         a = self.fields[name]
@@ -148,6 +237,16 @@ class FieldGrid:
                 out.append({"points": self.to_body(pts[i, :ln[i]]).astype(np.float32),
                             "speed": spd[i, :ln[i]].astype(np.float32)})
         return out
+
+    def body_bounds(self):
+        """Body-frame bounding box of the solid cells (the bodies), or None when the grid has none."""
+        idx = np.argwhere(self.solid)
+        if not len(idx):
+            return None
+        lo, hi = idx.min(0), idx.max(0)
+        corners = np.array([[a, b, c] for a in (lo[0], hi[0]) for b in (lo[1], hi[1]) for c in (lo[2], hi[2])], float)
+        p = self.to_body(corners)
+        return p.min(0), p.max(0)
 
     def seed_rake(self, body_lo, body_hi, n_y: int = 14, n_z: int = 9, upstream: float = 0.3) -> np.ndarray:
         lo, hi = np.asarray(body_lo, float), np.asarray(body_hi, float)

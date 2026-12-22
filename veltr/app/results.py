@@ -150,6 +150,13 @@ def slice_payload(grid, axis: int, position: float, names: list[str]) -> dict:
             "info": {k: FIELD_INFO.get(k, {"label": k}) for k in sl["fields"]}}
 
 
+def arrows_payload(d: dict) -> dict:
+    """Vector glyphs: body-frame points and velocity / U (float32), with the speed range for the colour map."""
+    return {"points": b64(np.asarray(d["points"], np.float32).reshape(-1)), "vectors": b64(np.asarray(d["vectors"], np.float32).reshape(-1)),
+            "speed": b64(np.asarray(d["speed"], np.float32)), "n": int(len(d["speed"])), "spacing": d["spacing"],
+            "speed_range": _range(d["speed"])}
+
+
 def volume_payload(grid, name: str, max_dim: int = 128) -> dict:
     v = grid.volume(name, max_dim)
     return {**{k: v[k] for k in ("name", "shape", "dx", "origin", "T")}, "data": b64(v["data"]), "range": _range(v["data"]),

@@ -11,6 +11,7 @@ import { Icon } from "../components/Icon";
 import { Chart } from "../components/Chart";
 import { DeleteButton, Empty, MetricRow, RunState, Section, Severity, SimStatus } from "../components/ui";
 import { colorize, mapFor, paintLegend, type MapSpec } from "../viz/colormaps";
+import { contourLevels } from "../viz/contours";
 import { displayUnit, duration, fmt, when } from "../viz/format";
 import { CopyStats, type StatRow } from "../components/CopyStats";
 import { EngineSoundButton } from "../sound/SoundPanel";
@@ -26,6 +27,15 @@ interface AnUi {
   streamlines: boolean;
   particles: boolean;
   slice: Slice | null;
+  arrows: boolean;
+  arrowCount: number;
+  arrowScale: number;
+  lineDensity: "stored" | "sparse" | "medium" | "dense" | "dense2";
+  particleCount: number;
+  particleSpeed: number;
+  contours: boolean;
+  sliceContours: boolean;
+  contourCount: number;
   frame: number;
   playing: boolean;
   level: "beginner" | "advanced";
@@ -34,9 +44,13 @@ interface AnUi {
 }
 export const useAn = create<AnUi>((set) => ({
   field: null, deform: 1, trueScale: false, mode: 1, animate: true, streamlines: false, particles: true, slice: null,
-  frame: 0, playing: false, level: "beginner", tab: "results",
+  arrows: false, arrowCount: 2500, arrowScale: 1, lineDensity: "stored", particleCount: 6, particleSpeed: 1,
+  contours: false, sliceContours: false, contourCount: 12, frame: 0, playing: false, level: "beginner", tab: "results",
   set: (p) => set(p),
 }));
+
+/** Streamline rake sizes (columns x rows) for the density choices; "stored" is the rake the run used. */
+const RAKES: Record<Exclude<AnUi["lineDensity"], "stored">, [number, number]> = { sparse: [8, 5], medium: [14, 9], dense: [24, 14], dense2: [36, 20] };
 
 const SEVERITY_ORDER: Record<string, number> = { critical: 0, warning: 1, advisory: 2, info: 3 };
 
@@ -214,10 +228,16 @@ function AnalyticsScene() {
   }, [scene, surf, an.mode, an.deform, an.trueScale, an.animate, run?.viewport?.modes]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // streamlines
-  const lines = useFetch<{ points: string; speed: string; offsets: string; n_lines: number; speed_range: number[] | null }>(an.streamlines && run?.viewport?.streamlines ? `/runs/${run.id}/streamlines` : null);
+  const rake = an.lineDensity === "stored" ? "" : `?ny=${RAKES[an.lineDensity][0]}&nz=${RAKES[an.lineDensity][1]}`;
+  const lines = useFetch<{ points: string; speed: string; offsets: string; n_lines: number; speed_range: number[] | null }>(an.streamlines && run?.viewport?.streamlines ? `/runs/${run.id}/streamlines${rake}` : null);
   const slice = useFetch<{ axis: number; origin: number[]; dx: number; shape: [number, number]; T: number[][]; fields: Record<string, string>; ranges: Record<string, number[] | null>; info: Record<string, FieldInfo>; position: number }>(
     an.slice && run?.viewport?.field ? `/runs/${run.id}/slice?axis=${an.slice.axis}&position=${an.slice.pos}&fields=${an.slice.field}` : null,
   );
+  type Arrows = { points: string; vectors: string; speed: string; n: number; spacing: number; speed_range: number[] | null };
+  const arrowUrl = an.arrows && run?.viewport?.field
+    ? `/runs/${run.id}/arrows?count=${an.arrowCount}` + (an.slice ? `&axis=${an.slice.axis}&position=${an.slice.pos}` : "&axis=-1")
+    : null;
+  const arrows = useFetch<Arrows>(arrowUrl);
   const toBody = useMemo(() => (slice.data?.T ? new THREE.Matrix4().set(...(slice.data.T.flat() as [number, number, number, number, number, number, number, number, number, number, number, number, number, number, number, number])).invert() : undefined), [slice.data]);
 
   // flow legends
@@ -231,8 +251,13 @@ function AnalyticsScene() {
       const l = legendFor(slice.data.info[an.slice.field], an.slice.field, slice.data.ranges[an.slice.field]);
       if (l) ex.push({ ...l, title: `Slice: ${l.title}` });
     }
+    // over a slice coloured by speed, the arrows are drawn in one colour (their length still shows the speed)
+    if (an.arrows && arrows.data?.speed_range && !(an.slice?.field === "speed")) {
+      const l = legendFor({ label: "Arrow speed / U∞", unit: "", colormap: "sequential" }, "speed", arrows.data.speed_range, "");
+      if (l) ex.push({ ...l, title: "Arrows: local speed / U∞", note: undefined });
+    }
     useVp.getState().set({ extra: ex });
-  }, [an.streamlines, an.slice, lines.data, slice.data]);
+  }, [an.streamlines, an.slice, an.arrows, lines.data, slice.data, arrows.data]);
 
   useEffect(() => {
     if (!scene) return;
@@ -241,7 +266,8 @@ function AnalyticsScene() {
     const ls = ex.find((l) => l.title.startsWith("Streamlines"));
     if (an.streamlines && lines.data && ls) {
       // grid velocities are stored relative to the free stream, so the line speed is |u| / U∞
-      scene.setStreamlines(f32(lines.data.points), f32(lines.data.speed), u32(lines.data.offsets), ls.spec, an.particles);
+      scene.setStreamlines(f32(lines.data.points), f32(lines.data.speed), u32(lines.data.offsets), ls.spec, an.particles, undefined,
+        { perLine: an.particleCount, rate: an.particleSpeed });
     }
     const sl = ex.find((l) => l.title.startsWith("Slice"));
     if (an.slice && slice.data && sl && slice.data.fields[an.slice.field]) {
@@ -250,8 +276,22 @@ function AnalyticsScene() {
       const du = new THREE.Vector3().setComponent(ax[0], d.dx);
       const dv = new THREE.Vector3().setComponent(ax[1], d.dx);
       scene.setSlice(new THREE.Vector3(...(d.origin as [number, number, number])), du, dv, d.shape[0], d.shape[1], f32(d.fields[an.slice.field]), sl.spec, toBody);
+      scene.setSliceContours(an.sliceContours ? contourLevels(sl.spec.min, sl.spec.max, an.contourCount) : []);
     }
-  }, [scene, extra, an.streamlines, an.particles, an.slice, lines.data, slice.data, toBody]); // eslint-disable-line react-hooks/exhaustive-deps
+    const la = ex.find((l) => l.title.startsWith("Arrows"));
+    if (an.arrows && arrows.data && arrows.data.n > 0) {
+      // arrows come in the body frame already (no grid transform)
+      scene.setArrows(f32(arrows.data.points), f32(arrows.data.vectors), f32(arrows.data.speed), la ? la.spec : null, 0.9 * arrows.data.spacing * an.arrowScale);
+    }
+  }, [scene, extra, an.streamlines, an.particles, an.particleCount, an.particleSpeed, an.slice, an.sliceContours, an.contourCount,
+    an.arrows, an.arrowScale, lines.data, slice.data, arrows.data, toBody]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // contour lines of the surface field
+  useEffect(() => {
+    if (!scene || !surf) return;
+    const on = an.contours && field && legend && !showFrames;
+    scene.setSurfaceContours(on ? field : null, on ? contourLevels(legend!.spec.min, legend!.spec.max, an.contourCount) : []);
+  }, [scene, surf, field, legend, showFrames, an.contours, an.contourCount]);
 
   // transient playback
   useEffect(() => {
@@ -432,6 +472,13 @@ function FlowTools({ run }: { run: RunRecord }) {
           {an.streamlines && <button className="icon-btn text" aria-pressed={an.particles} title="Animated particles moving with the local speed" onClick={() => an.set({ particles: !an.particles })}>Particles</button>}
         </div>
       )}
+      {g && g.fields.ux && (
+        <div className="group">
+          <button className="icon-btn text" aria-pressed={an.arrows}
+            title={an.slice ? "Velocity arrows on the slice plane, sized and coloured by the local speed" : "Velocity arrows round the body where the air is disturbed (free-stream air is left out), sized and coloured by the local speed"}
+            onClick={() => an.set({ arrows: !an.arrows })}>Arrows</button>
+        </div>
+      )}
       {g && (
         <div className="group">
           <span className="label">Slice</span>
@@ -463,6 +510,98 @@ function FlowTools({ run }: { run: RunRecord }) {
 }
 
 // ------------------------------------------------------------------ inspector
+/** Flow visualisation controls: arrows, streamlines, particles and contour lines, with their density and scale. */
+function FlowDisplay({ run }: { run: RunRecord }) {
+  const an = useAn();
+  const grid = useFetch<{ dx: number; speed: number; fields: Record<string, FieldInfo> }>(`/runs/${run.id}/field`);
+  const g = grid.data;
+  const hasVel = !!g?.fields?.ux;
+  // particles step 0.5 grid cells per streamline point at 40 x rate points/s per unit speed: shown speed / true speed
+  const slow = g && g.speed > 0 ? g.speed / (20 * 0.12 * an.particleSpeed * g.dx) : null;
+  const id = (k: string) => `fd-${k}`;
+  return (
+    <Section title="Flow display">
+      <div className="props">
+        {hasVel && (
+          <>
+            <label htmlFor={id("arrows")}>Velocity arrows</label>
+            <input id={id("arrows")} type="checkbox" checked={an.arrows} onChange={(e) => an.set({ arrows: e.target.checked })} />
+            {an.arrows && (
+              <>
+                <label htmlFor={id("ad")}>Arrow density</label>
+                <select id={id("ad")} value={an.arrowCount} onChange={(e) => an.set({ arrowCount: +e.target.value })}>
+                  <option value={900}>Sparse</option>
+                  <option value={2500}>Medium</option>
+                  <option value={6000}>Dense</option>
+                  <option value={12000}>Very dense</option>
+                </select>
+                <label htmlFor={id("as")}>Arrow scale</label>
+                <div className="row" style={{ gap: 6 }}>
+                  <input id={id("as")} type="range" min={0.3} max={3} step={0.05} value={an.arrowScale} onChange={(e) => an.set({ arrowScale: +e.target.value })} style={{ flex: 1 }} />
+                  <span className="mono-num hint" style={{ width: 40, textAlign: "right" }}>{fmt(an.arrowScale, 2)}×</span>
+                </div>
+              </>
+            )}
+          </>
+        )}
+        {run.viewport?.streamlines && (
+          <>
+            <label htmlFor={id("sl")}>Streamlines</label>
+            <input id={id("sl")} type="checkbox" checked={an.streamlines} onChange={(e) => an.set({ streamlines: e.target.checked })} />
+            {an.streamlines && (
+              <>
+                <label htmlFor={id("sd")}>Streamline density</label>
+                <select id={id("sd")} value={an.lineDensity} onChange={(e) => an.set({ lineDensity: e.target.value as AnUi["lineDensity"] })}>
+                  <option value="stored">As run</option>
+                  <option value="sparse">Sparse (8 × 5)</option>
+                  <option value="medium">Medium (14 × 9)</option>
+                  <option value="dense">Dense (24 × 14)</option>
+                  <option value="dense2">Very dense (36 × 20)</option>
+                </select>
+                <label htmlFor={id("pt")}>Particles</label>
+                <input id={id("pt")} type="checkbox" checked={an.particles} onChange={(e) => an.set({ particles: e.target.checked })} />
+                {an.particles && (
+                  <>
+                    <label htmlFor={id("pc")}>Particles per line</label>
+                    <div className="row" style={{ gap: 6 }}>
+                      <input id={id("pc")} type="range" min={1} max={24} step={1} value={an.particleCount} onChange={(e) => an.set({ particleCount: +e.target.value })} style={{ flex: 1 }} />
+                      <span className="mono-num hint" style={{ width: 40, textAlign: "right" }}>{an.particleCount}</span>
+                    </div>
+                    <label htmlFor={id("ps")}>Particle speed</label>
+                    <div className="row" style={{ gap: 6 }}>
+                      <input id={id("ps")} type="range" min={0.25} max={4} step={0.05} value={an.particleSpeed} onChange={(e) => an.set({ particleSpeed: +e.target.value })} style={{ flex: 1 }} />
+                      <span className="mono-num hint" style={{ width: 40, textAlign: "right" }}>{fmt(an.particleSpeed, 2)}×</span>
+                    </div>
+                  </>
+                )}
+              </>
+            )}
+          </>
+        )}
+        <label htmlFor={id("ct")}>Contour lines</label>
+        <input id={id("ct")} type="checkbox" checked={an.contours} onChange={(e) => an.set({ contours: e.target.checked })} />
+        <label htmlFor={id("cs")}>Contours on the slice</label>
+        <input id={id("cs")} type="checkbox" checked={an.sliceContours} disabled={!an.slice} onChange={(e) => an.set({ sliceContours: e.target.checked })} />
+        {(an.contours || an.sliceContours) && (
+          <>
+            <label htmlFor={id("cl")}>Contour levels</label>
+            <div className="row" style={{ gap: 6 }}>
+              <input id={id("cl")} type="range" min={4} max={30} step={1} value={an.contourCount} onChange={(e) => an.set({ contourCount: +e.target.value })} style={{ flex: 1 }} />
+              <span className="mono-num hint" style={{ width: 40, textAlign: "right" }}>~{an.contourCount}</span>
+            </div>
+          </>
+        )}
+      </div>
+      <div className="help" style={{ marginTop: 6 }}>
+        Arrows point along the local velocity, their length and colour follow its speed; they fill the air close to the body and its wake
+        (air still moving as the free stream is left out), or the slice plane when a slice is shown.
+        {an.particles && an.streamlines && slow && slow > 1 && <> Particles move along the streamlines at the local air speed, shown about {fmt(slow, 2)} times slower than real.</>}
+        {" "}Contour lines follow the field shown on the surface (choose pressure coefficient for pressure contours) and on the slice, at round values of its colour scale.
+      </div>
+    </Section>
+  );
+}
+
 function ConvergenceView({ c }: { c: Record<string, any> }) {
   const states: Record<string, [string, string, string]> = {
     converged: ["good", "check", "Converged"], oscillating: ["warning", "warn", "Oscillating"], drifting: ["serious", "warn", "Still drifting"], insufficient: ["serious", "warn", "Too few samples"],
@@ -600,6 +739,7 @@ function AnalyticsInspector() {
             </div>
             {base && base.type !== run.type && <div className="callout warning" style={{ marginTop: 6 }}>Different analysis types: only shared quantities are compared.</div>}
           </div>
+          {run.viewport?.field && <FlowDisplay run={run} />}
           {run.stale && <div className="callout warning" style={{ margin: "0 10px 8px" }}>The model or setup changed after this run. These numbers describe the earlier inputs.</div>}
           {run.status === "partial" && <div className="callout warning" style={{ margin: "0 10px 8px" }}>Partial result: the run stopped early. Values are from the last completed step.</div>}
           {groupMetrics(run.metrics || {}).map(([g, ms]) => {

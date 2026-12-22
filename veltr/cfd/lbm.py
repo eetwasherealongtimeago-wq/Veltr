@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 import time
+import warnings
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -299,6 +300,7 @@ class LBMSimulation:
         cells = int(np.prod(self.shape))
         fluid_cells = int((~self.solid).sum())
         status = "completed"
+        sent = [0.0, 0.0]  # wall time of the last live coefficients and the last live flow picture
         while self.step_count < total:
             n = min(chunk, total - self.step_count)
             ts = time.time()
@@ -309,8 +311,16 @@ class LBMSimulation:
                 el = time.time() - t0
                 rem = el / max(self.step_count, 1) * (total - self.step_count)
                 phase = "start-up transient" if self.step_count < warm else "averaging"
+                # live data for watching the run: coefficients a few times a second, a flow picture every 1.5 s
+                live, now = None, time.time()
+                if now - sent[0] >= 0.4 or self.step_count >= total:
+                    live = {"coeffs": self.live_coeffs(warm), "mlups": self.mlups}
+                    sent[0] = now
+                    if now - sent[1] >= 1.5:
+                        live["flow"] = self.live_flow()
+                        sent[1] = now
                 progress(self.step_count / total, f"step {self.step_count}/{total} ({phase}), {self.mlups:.1f} MLUPS, ~{rem:.0f}s left",
-                         {"history": self._live_coeffs()})
+                         live)
             if cancel and cancel():
                 status = "cancelled"
                 break
@@ -322,12 +332,88 @@ class LBMSimulation:
                          "warmup_steps": warm, "mlups": getattr(self, "mlups", None), "fluid_cells": fluid_cells})
         return res
 
-    def _live_coeffs(self):
+    def live_coeffs(self, warm: int, max_points: int = 300) -> dict:
+        """Instantaneous drag and lift coefficients so far (wind axes, the subject's bodies summed), bin-averaged
+        to at most ``max_points``, with the convergence of the averaging window once averaging has started (the
+        same test the finished run reports)."""
+        from .stats import history_convergence
+        steps = np.asarray(self.history["step"], float)
+        if not len(steps):
+            return {}
+        names = (self.s.totals or {}).get("subject") or [next(iter(self.groups))]
         q = 0.5 * self.u_lb ** 2 * (self.ref_area / self.dx ** 2)
-        g = next(iter(self.groups))
-        n = min(len(self.history[f"{g}.Fx"]), 400)
-        return {"Cd": (np.array(self.history[f"{g}.Fx"][-n:]) / q).tolist()[-1:],
-                "Cl": (np.array(self.history[f"{g}.Fz"][-n:]) / q).tolist()[-1:]}
+        cd = np.sum([np.asarray(self.history[f"{g}.Fx"], float) for g in names], axis=0) / q
+        cl = np.sum([np.asarray(self.history[f"{g}.Fz"], float) for g in names], axis=0) / q
+        n = len(steps)
+        edges = np.unique(np.linspace(0, n, min(n, max_points) + 1).astype(int))
+        cnt = np.diff(edges)
+
+        def binned(a):
+            return (np.add.reduceat(np.asarray(a, float), edges[:-1]) / cnt).tolist()
+        out = {"t": binned(self.history["t"]), "Cd": binned(cd), "Cl": binned(cl), "warm_t": warm * self.dt,
+               "step": int(self.step_count), "bodies": names}
+        if self.step_count > warm and n >= 8:
+            frac = (self.step_count - warm) / self.step_count
+            out["conv"] = {}
+            for k, v in (("Cd", cd), ("Cl", cl)):
+                c = history_convergence(steps, v, frac)
+                out["conv"][k] = {kk: c.get(kk) for kk in ("state", "mean", "std", "sem", "drift", "oscillation", "samples")}
+        return out
+
+    def _live_nodes(self, n_arrows: int):
+        """Lattice nodes for live arrows round the bodies (see ``fields.near_body_nodes``); computed once."""
+        if getattr(self, "_live_cache", None) and self._live_cache[0] == n_arrows:
+            return self._live_cache[1], self._live_cache[2]
+        from .fields import near_body_nodes
+        nodes, k = near_body_nodes(self.solid, self.L / self.dx, int(2.5 * n_arrows))
+        self._live_cache = (n_arrows, nodes, k)
+        return nodes, k
+
+    def live_flow(self, max_cells: int = 160, n_arrows: int = 1600) -> dict:
+        """The instantaneous flow for watching a run, placed in the body frame for the viewer: velocity arrows all
+        round the bodies (close to the surfaces and in the near wake, leaving out air that still moves as the free
+        stream), and speed / U on the bodies' centre plane (x-z through their middle) on a coarse grid."""
+        nx, ny, nz = self.shape
+        j = int(np.clip(round((self.pivot[1] - self.origin[1]) / self.dx), 0, ny - 1))
+        # the region that shows the flow round the bodies: a little upstream, the near wake, up to above the roof
+        if not hasattr(self, "_live_box"):
+            idx = np.argwhere(self.solid)
+            Lc = self.L / self.dx
+            if len(idx):
+                lo, hi = idx.min(0), idx.max(0)
+                i0, i1 = int(max(lo[0] - 0.35 * Lc, 0)), int(min(hi[0] + 1.6 * Lc, nx - 1))
+                k1 = int(min(hi[2] + 0.7 * Lc, nz - 1))
+                self._live_box = (i0, i1 + 1, 0, k1 + 1)
+            else:
+                self._live_box = (0, nx, 0, nz)
+        i0, i1, k0, k1 = self._live_box
+        sol = self.solid[i0:i1, j, k0:k1]
+        u = np.stack([np.where(sol, np.nan, a[i0:i1, j, k0:k1]) for a in (self.ux, self.uy, self.uz)], -1) / self.u_lb
+        sp = np.linalg.norm(u, axis=-1)
+        mx, mz = i1 - i0, k1 - k0
+        f = max(1, int(np.ceil(max(mx, mz) / max_cells)))
+        n0, n1 = mx // f, mz // f
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)  # all-solid blocks are NaN
+            blk = np.nanmean(sp[:n0 * f, :n1 * f].reshape(n0, f, n1, f), axis=(1, 3)) if f > 1 else sp[:n0, :n1]
+        Ti = np.linalg.inv(self.T)
+        Rb = Ti[:3, :3]
+        corner = self.origin + np.array([i0 + 0.5 * (f - 1), j, k0 + 0.5 * (f - 1)]) * self.dx
+        # arrows: disturbed air round the bodies (|u - U| >= 4 % of U), thinned evenly to at most n_arrows
+        nodes, k = self._live_nodes(n_arrows)
+        v = np.stack([a[nodes[:, 0], nodes[:, 1], nodes[:, 2]] for a in (self.ux, self.uy, self.uz)], 1) / self.u_lb
+        dev = np.linalg.norm(v - self.u_in / self.u_lb, axis=1)
+        keep = np.flatnonzero(np.isfinite(dev) & (dev >= 0.04))
+        if len(keep) > n_arrows:
+            keep = keep[np.round(np.linspace(0, len(keep) - 1, n_arrows)).astype(int)]
+        pg = self.origin + nodes[keep] * self.dx
+        vb = v[keep] @ self.R  # body frame: v_body = R^T v_lattice
+        return {"step": int(self.step_count), "t": self.step_count * self.dt, "plane": "xz",
+                "corner": (Rb @ corner + Ti[:3, 3]).tolist(), "du": (Rb @ np.array([f * self.dx, 0, 0])).tolist(),
+                "dv": (Rb @ np.array([0, 0, f * self.dx])).tolist(), "shape": [int(n0), int(n1)],
+                "speed": blk.astype(np.float32),
+                "points": (pg @ Rb.T + Ti[:3, 3]).astype(np.float32), "vectors": vb.astype(np.float32),
+                "arrow_speed": np.linalg.norm(vb, axis=1).astype(np.float32), "spacing": k * self.dx}
 
     # --------------------------------------------------------- post-process
     def result(self, warm: int) -> LBMResult:

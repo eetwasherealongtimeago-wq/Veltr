@@ -194,7 +194,9 @@ export function connectEvents() {
           if (typeof ev.type === "string" && ev.type.startsWith("job.")) {
             if (ev.data) jobs[ev.job] = ev.data;
             else if (ev.type === "job.progress" && jobs[ev.job]) {
-              jobs[ev.job] = { ...jobs[ev.job], progress: ev.progress, message: ev.message, eta_s: ev.eta_s, ...(ev.live ? { live: ev.live } : {}) } as Job;
+              // live data arrives in parts (coefficients often, a flow picture now and then): merge, do not replace
+              const prev = (jobs[ev.job] as Job & { live?: Record<string, unknown> }).live;
+              jobs[ev.job] = { ...jobs[ev.job], progress: ev.progress, message: ev.message, eta_s: ev.eta_s, ...(ev.live ? { live: { ...(prev || {}), ...ev.live } } : {}) } as Job;
             } else if (ev.type === "job.log" && jobs[ev.job]) {
               const log = [...(jobs[ev.job].log || []), ev.line].slice(-400);
               jobs[ev.job] = { ...jobs[ev.job], log };

@@ -277,6 +277,45 @@ def test_server_project_flow(client, home):
     assert client.get("/api/runs/nope").status_code == 404
 
 
+def test_server_flow_arrows_and_streamline_density(client, state, home):
+    """Arrows round the body and on a plane, and streamlines from a rake of the asked density, served from a run's field."""
+    import base64
+
+    from veltr.cfd.fields import FieldGrid
+
+    def dec(s, dt=np.float32):
+        return np.frombuffer(base64.b64decode(s), dt)
+
+    assert client.post("/api/projects", json={"name": "Flow", "folder": str(home / "projects")}).status_code == 200
+    shape, dx = (48, 24, 16), 0.05
+    origin = np.array([-0.6, -0.6, 0.0])
+    X, Y, Z = np.meshgrid(*(origin[i] + np.arange(shape[i]) * dx for i in range(3)), indexing="ij")
+    solid = (np.abs(X) < 0.2) & (np.abs(Y) < 0.15) & (Z < 0.25)
+    wake = (X > 0.2) & (np.abs(Y) < 0.25) & (Z < 0.35)
+    ux = np.where(wake, 0.4, 1.0)
+    uy, uz = np.zeros(shape), np.where(wake, 0.05, 0.0)
+    fields = {k: np.where(solid, np.nan, v) for k, v in {"ux": ux, "uy": uy, "uz": uz, "speed": np.sqrt(ux ** 2 + uz ** 2)}.items()}
+    g = FieldGrid(origin=origin, dx=dx, shape=shape, fields=fields, solid=solid, L=0.4, speed=30.0)
+    state.grids[(state.require_project().path, "r_flow")] = g
+
+    d = client.get("/api/runs/r_flow/arrows", params={"count": 300}).json()
+    n = d["n"]
+    pts, vec = dec(d["points"]).reshape(-1, 3), dec(d["vectors"]).reshape(-1, 3)
+    assert 50 <= n <= 300 and pts.shape == vec.shape == (n, 3)
+    assert np.allclose(vec[:, 0], 0.4, atol=1e-6)  # only the disturbed (wake) air, pointing downstream
+    assert (pts[:, 0] > 0.2 - dx).all()
+    d = client.get("/api/runs/r_flow/arrows", params={"axis": 1, "position": 0.4, "count": 200}).json()
+    assert d["n"] > 20 and np.allclose(dec(d["points"]).reshape(-1, 3)[:, 1], 0.4, atol=1e-5)
+    assert client.get("/api/runs/r_flow/arrows", params={"count": 10}).json()["n"] <= 50  # count clamped, never below 50 asked
+
+    sparse = client.get("/api/runs/r_flow/streamlines", params={"ny": 4, "nz": 3}).json()
+    dense = client.get("/api/runs/r_flow/streamlines", params={"ny": 8, "nz": 5}).json()
+    assert 0 < sparse["n_lines"] <= 12 and sparse["n_lines"] < dense["n_lines"] <= 40
+    p = dec(dense["points"]).reshape(-1, 3)
+    # seeded 0.3 body lengths upstream and carried downstream (this made-up flow does not go round the body, so they stop at it)
+    assert p[:, 0].min() < -0.2 - 0.25 * 0.35 and p[:, 0].max() > p[:, 0].min() + dx
+
+
 def test_server_events_websocket(client, state):
     with client.websocket_connect(f"/api/events?token={state.token}") as ws:
         hello = ws.receive_json()
