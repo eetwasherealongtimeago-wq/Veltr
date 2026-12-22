@@ -1,5 +1,46 @@
 # Changelog
 
+## [0.2.0]
+
+- **Import:**
+  - A car exported as one mesh (a single STL, an OBJ without groups) now comes in as its separate bodies.
+  - 3MF component trees keep their transforms; glTF and GLB are read with their node tree; STEP surfaces outside
+    solids become one part per connected surface body.
+  - Structural and thermal meshing of STEP models works again.
+- **Model workspace:**
+  - *Find wheels* names the four wheels, attaches rims, discs and bolts to them, and makes the caliper a brake
+    part.
+  - Select parts in the viewport or outline, then isolate, rename, group, split, merge or delete them.
+  - Every part edit is a revision that can be reverted, and re-importing a file replays the edits.
+- **Vehicle components:**
+  - Parts can be assigned as wheel, brake disc or caliper, engine, gearbox, differential, seat, fuel tank, battery,
+    body panel and more, each with its own settings (torque curve, gear ratios, caliper pistons, tank fill).
+  - Components build or update the vehicle's mass, centre of gravity, wheelbase, brakes and powertrain.
+- **Vehicles workspace:**
+  - Start a vehicle from a template and edit it with live characteristics (ride frequency, understeer gradient,
+    roll gradient, power-to-mass, top speed).
+  - Tracks and roads with grade and banking, shown in plan, elevation, banking and curvature charts.
+- **Road scenarios:**
+  - Cornering at the limit, with braking or throttle mid-corner.
+  - Hill climbing, hill starts, parking-brake hold and long descents with brake temperatures.
+  - Ride over ISO 8608 roads with ISO 2631 comfort, bumps and potholes.
+  - Dry, wet, gravel, snow and ice surfaces for lap, performance and brake simulations.
+- **Engine sound:**
+  - Play back recorded engine loops, any number of them, placed by engine speed.
+  - A physical sound model computed from the engine, exhaust, intake and drivetrain design (firing order, pipe
+    lengths and diameters, mufflers and resonators, gear ratios, turbo). It runs in real time with lap and
+    straight-line playback. Its method, checks and limits are in docs/SOUND_MODEL.md.
+- **Flow display in Analytics:**
+  - Velocity arrows round the body or on a slice, with adjustable density and scale.
+  - Streamlines with a choice of rake density, and particles moving at the local air speed.
+  - Contour lines of the surface field (pressure coefficient) and of the slice.
+- **Live run view:** a lattice Boltzmann run shows its drag and lift coefficients, the averaging window's
+  convergence and the flow round the body (arrows and an optional centre-plane slice) while it computes. OpenFOAM
+  runs show their coefficients at each written solution.
+- **Copy stats:** copy every value of a model, part, component, vehicle, run or the whole project to the clipboard as
+  a table.
+- Deleting anything asks first and lists what depends on it.
+
 ## [0.1.0]
 
 First release.
