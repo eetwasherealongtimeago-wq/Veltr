@@ -560,7 +560,7 @@ def create_app(state: AppState | None = None, require_token: bool = True) -> Fas
             if isinstance(col, (list, tuple)) and len(col) >= 3:  # file colours: sRGB 0..1 floats
                 col = "#" + "".join(f"{int(round(max(0.0, min(1.0, float(x))) * 255)):02x}" for x in col[:3])
             out.append({"key": c["key"], "name": c["name"], "role": c.get("role"), "material": c.get("material"),
-                        "visible": c.get("visible", True), "color": col, **m.to_payload()})
+                        "wheel": c.get("wheel"), "visible": c.get("visible", True), "color": col, **m.to_payload()})
         return J({"model": mid, "revision": p.get("models", mid)["revision"], "components": out})
 
     @app.get("/api/models/{mid}/inspect")
@@ -928,6 +928,14 @@ def create_app(state: AppState | None = None, require_token: bool = True) -> Fas
             return J(DRV.load_lap(proj(), lid))
         except (OSError, ValueError):
             raise HTTPException(404, "lap not found") from None
+
+    @app.get("/api/runs/{rid}/driver-lap")
+    def run_driver_lap(rid: str, case: int = 0, skill: str = "optimal", repeat: int = 0, lap: str = "best"):
+        from . import drive as DRV
+        try:
+            return J(DRV.run_lap(proj(), rid, case, skill, repeat, lap))
+        except (OSError, ValueError, KeyError) as e:
+            raise HTTPException(404, str(e)) from None
 
     @app.delete("/api/drive/laps/{lid}")
     def drive_lap_delete(lid: str):

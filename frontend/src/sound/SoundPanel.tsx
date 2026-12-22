@@ -9,7 +9,7 @@ import { synthPlayer } from "./synth/player";
 
 const usePlaying = () => useSyncExternalStore((f) => sound.subscribe(f), () => sound.owner);
 
-function engineRange(v: any): { idle: number; max: number } {
+export function engineRange(v: any): { idle: number; max: number } {
   const u = v?.powertrain?.unit || {};
   return u.kind === "ev" ? { idle: 0, max: u.max_rpm || 16000 } : { idle: u.idle_rpm || 900, max: u.redline_rpm || 7000 };
 }

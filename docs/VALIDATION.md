@@ -151,6 +151,51 @@ The road-scenario models are quasi-static (hills), steady-state (cornering) or l
 implementation against closed-form physics; they are not correlated with vehicle tests. Road-surface grip factors are
 typical published ranges, not measurements: real grip depends on the tyre, temperature, water depth and speed.
 
+## Driving simulator and automated drivers (**experimental**)
+
+The proving ground drives the vehicle model in the time domain: longitudinal, lateral and yaw motion in the road
+plane, heave, roll and pitch of the sprung mass, four unsprung masses on their springs, dampers, anti-roll bars and
+tyre springs, each wheel's spin, the engine inertia with a friction clutch, gears and differentials, combined-slip
+tyres with temperature, aerodynamic forces with wind, and brakes with ABS and traction control. What the model leaves
+out (camber change, steering compliance, anti-dive and anti-squat geometry, and others) is listed at the top of
+`veltr/vehicle/dynamics.py` and with every result. A person at the wheel and the automated drivers use the same
+model, the same time step and the same road.
+
+| Check | Benchmark | Test |
+|---|---|---|
+| Tyre forces in the time-domain kernel | Equal to the reference tyre model within 1e-6 N over slip, load and camber | `test_tyre_kernel_matches_reference` |
+| Static wheel loads | Sum equals the weight within 1%; front share equals the set weight distribution within 1 point | `test_static_loads` |
+| Straight-line braking | Mean deceleration within 15% of the quasi-steady value on the same road | `test_straight_line_braking_close_to_quasi_steady` |
+| Steady cornering limit (skidpad) | The best transient lap is between 85% and 103% of the quasi-steady limit lap | `test_skidpad_lateral_limit_below_quasi_steady` |
+| Time-step convergence | Halving the time step changes the distance covered and the end speed of a 4 s run by less than 0.3% | `test_time_step_convergence` |
+| Weather | Grip falls in the order dry, wet, snow, ice | `test_weather_lowers_grip` |
+| Racing line | Stays inside the road edges with a smooth curvature | `test_racing_line_stays_on_the_road_and_is_smooth` |
+| Optimal driver | Laps between 97% and 125% of the quasi-steady lap time | `test_optimal_driver_lap_is_slower_than_quasi_steady_but_close` |
+| Skill levels | Reaction time, scatter and target grip are ordered from beginner to optimal; a professional is faster than a beginner | `test_skill_table_is_ordered`, `test_skills_rank_and_adaptation_report` |
+| Adaptation report | On synthetic lap times the settled lap, the driving time and the distance to it are exact | `test_adaptation_on_synthetic_laps` |
+| Wheel input and force feedback | Calibration with a virtual SDL wheel; steering angle and pedal mapping; force level, clipping, damping and soft lock | `tests/test_drive.py` |
+| Road display | Banked road strips, the ghost car, lap timing and gamepad mapping | `frontend/scripts/check-proving.mjs` (`npm test`) |
+
+What is calculated and what is an approximation:
+
+- **Calculated by the vehicle model:** speeds, lap and corner times, accelerations, tyre slip and temperatures, wheel
+  loads, steering torque and every telemetry channel. They are as good as the vehicle data (mass, tyres, suspension,
+  aero, powertrain) that go in.
+- **A model of a driver (approximation):** how an automated driver reacts, how consistent it is, how much grip it uses
+  and how it learns the car. The skill levels are parameter sets chosen to span the range from a novice to an
+  optimal driver; they are not fitted to measured people. "Time to get used to the car" is the lap after which the
+  driver's lap times stop improving beyond their own scatter; it is calculated from the simulated laps, but the
+  learning it measures is this model's learning.
+- **Judgement:** the scores (drivability, stability, predictability, difficulty, mistake recovery, overall) combine
+  calculated measures by stated rules; each score shows its rule. Findings say which measure crossed which threshold.
+  Suggested changes are checked by driving the changed car once more; a check shows the direction of a change on that
+  track, not a guaranteed gain.
+- **Force feedback** is the model's steering torque (aligning moment and caster trail) at the wheel. Power steering,
+  column friction and compliance are represented only by the user's settings.
+
+The transient model has not been correlated with measured vehicle data. Its results are engineering estimates for
+comparing designs and setups, not a safety certification.
+
 ## Sound
 
 The physical vehicle sound model checks its pipe acoustics against closed-form results (pipe resonances within 1.5%,

@@ -90,6 +90,30 @@ def delete_lap(project, lap_id: str) -> None:
             os.remove(p)
 
 
+def run_lap(project, rid: str, case: int = 0, skill: str = "optimal", repeat: int = 0, lap: str | int = "best") -> dict:
+    """One automated driver's lap from a driver-test run: the distance grid, every recorded channel and the lap time."""
+    run = project.data["runs"].get(rid)
+    if not run or run.get("status") not in ("done", "partial"):
+        raise ValueError("the run has no results")
+    cases = (run.get("summary") or {}).get("cases", [])
+    if not 0 <= int(case) < len(cases):
+        raise ValueError("no such test case")
+    c = cases[int(case)]
+    drv = c["drivers"].get(skill)
+    if not drv:
+        raise ValueError(f"the run has no {skill} driver")
+    rep = drv["repeats"][min(int(repeat), len(drv["repeats"]) - 1)]
+    with open(os.path.join(project.run_dir(run["id"]), rep["telemetry"]), encoding="utf-8") as f:
+        tel = json.load(f)
+    key = str(tel["best_lap"] if lap == "best" else lap)
+    if key not in tel["laps"]:
+        raise ValueError(f"lap {key} was not recorded")
+    time_s = next(lp["time"] for lp in rep["laps"] if str(lp["lap"]) == key)
+    return {"label": f"{DR.SKILLS[skill].name} driver, lap {key}", "time": time_s, "s": tel["s"], "channels": tel["laps"][key],
+            "units": tel.get("units", DR.UNITS), "vehicle_name": c.get("vehicle_name"), "track": c.get("track_id"),
+            "track_name": c.get("track_name"), "weather": c.get("weather"), "valid": next(lp["valid"] for lp in rep["laps"] if str(lp["lap"]) == key)}
+
+
 def reference_lap(project, ref: dict | None) -> dict | None:
     """A lap to drive against: an automated driver's best lap from a driver-test run, or a saved lap. Returns the
     distance grid with the lap's elapsed time and path, or None."""
@@ -102,21 +126,8 @@ def reference_lap(project, ref: dict | None) -> dict | None:
         lap_time = lap["time"]
         label = f"{lap.get('driver', 'Saved lap')}, {lap.get('vehicle_name') or ''} {lap_time:.3f} s".replace(",  ", ", ")
     else:
-        run = project.data["runs"].get(ref.get("run"))
-        if not run or run.get("status") not in ("done", "partial"):
-            raise ValueError("the reference run has no results")
-        case = (run.get("summary") or {}).get("cases", [])[int(ref.get("case", 0))]
-        skill = ref.get("skill") or "optimal"
-        drv = case["drivers"].get(skill)
-        if not drv:
-            raise ValueError(f"the reference run has no {skill} driver")
-        rep = drv["repeats"][0]
-        with open(os.path.join(project.run_dir(run["id"]), rep["telemetry"]), encoding="utf-8") as f:
-            tel = json.load(f)
-        best = str(tel["best_lap"])
-        s, ch = np.asarray(tel["s"], float), tel["laps"][best]
-        lap_time = next(lp["time"] for lp in rep["laps"] if str(lp["lap"]) == best)
-        label = f"{DR.SKILLS[skill].name} driver, lap {best}"
+        rl = run_lap(project, ref.get("run"), int(ref.get("case", 0)), ref.get("skill") or "optimal")
+        s, ch, lap_time, label = np.asarray(rl["s"], float), rl["channels"], rl["time"], rl["label"]
     t = np.asarray(ch["t"], float)
     t = t - t[0]
     return {"label": label, "s": s, "t": t, "x": np.asarray(ch["x"], float), "y": np.asarray(ch["y"], float),
@@ -251,6 +262,8 @@ class DriveSession:
                             "max_steer_deg": v.max_steer_deg, "steering_ratio": v.steering_ratio,
                             "redline": float(v.powertrain.unit.redline_rpm), "idle": float(getattr(v.powertrain.unit, "idle_rpm", 0.0)),
                             "gears": len(v.powertrain.gear_ratios), "driven": v.powertrain.driven_axle,
+                            "tyre_window": {"front": [float(self.sim.TF[D.TP_TOPT]), float(self.sim.TF[D.TP_TWIN])],
+                                            "rear": [float(self.sim.TR[D.TP_TOPT]), float(self.sim.TR[D.TP_TWIN])]},
                             "electric": bool(self.sim.P[D.P_EV] > 0.5)},
                 "rotation_deg": self.rotation, "lock_swa_deg": self.lock_swa,
                 "notes": self.notes + [INPUT_NOTES[self.input] if self.mode == "human" else
