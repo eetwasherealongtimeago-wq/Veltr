@@ -71,9 +71,10 @@ SKILL_ORDER = ["beginner", "intermediate", "advanced", "professional", "optimal"
 ASSUMPTIONS = [
     "Driver behaviour (reaction delay, neuromuscular lag, noise, line choice, how close to the limit and how fast it "
     "learns) uses representative values per skill level, not measurements of real drivers.",
-    "Drivers start from a generic expectation of grip and learn the car corner by corner from how much of the tyres' "
-    "grip they used, slides and running wide; the 'optimal' driver has almost no delay or noise and aims for the "
-    "tyres' peak.",
+    "Drivers start from a generic expectation of grip, scaled by what they can see (road tyres or slicks, a wet or "
+    "icy road), and learn the car corner by corner from how much of the tyres' grip they used, slides and running "
+    "wide; downforce and balance are found by driving. The 'optimal' driver knows the car's limits from the start, "
+    "has almost no delay or noise and aims for the tyres' peak.",
     "The racing line is the minimum-curvature line inside the track edges (close to, but not exactly, the fastest "
     "line).",
     "After a spin or a long excursion the car is stopped and put back on the line at the same place (counted as an "
@@ -463,10 +464,15 @@ class Driver:
                 # per cent a real (transient) lap cannot use
                 conf0 = bconf0 = 0.93
             else:
+                # what can be seen before driving: the kind of tyre (a slick against a road tyre) and a wet or icy
+                # road scale the expectation; downforce and the car's balance have to be found out by driving
+                t_f, t_r = v.tire_front, v.tire_rear
+                mu_seen = 0.5 * (float(t_f.mu_y(t_f.Fz0)) + float(t_r.mu_y(t_r.Fz0))) / 0.99
+                expect = skill.prior * max(mu_seen, 0.5) * float(sim.weather.spec()["mu"])
                 ay_ref = float(np.interp(25.0, env.v, env.ay))
-                conf0 = float(np.clip(skill.prior * G / max(ay_ref, 1e-6), 0.4, 1.0)) * self.FIRST_LOOK
+                conf0 = float(np.clip(expect * G / max(ay_ref, 1e-6), 0.4, 1.0)) * self.FIRST_LOOK
                 bref = float(np.interp(25.0, env.v, env.ax_brake))
-                bconf0 = float(np.clip(skill.prior * 1.05 * G / max(bref, 1e-6), 0.4, 1.0)) * self.FIRST_LOOK
+                bconf0 = float(np.clip(expect * 1.05 * G / max(bref, 1e-6), 0.4, 1.0)) * self.FIRST_LOOK
             belief = Belief(np.full(nc, conf0), np.full(nc, bconf0), np.full(nc, conf0), conf0, bconf0, conf0,
                             seen=np.zeros(nc, bool))
         self.belief = belief
@@ -497,6 +503,7 @@ class Driver:
         self.ou_line = 0.0
         self.thr_cap = 1.0
         self.brk_cap = 1.0
+        self.rear_sat = 0.0
         self.k_lead = 1.0  # how much of its own delay the driver anticipates
         self.k_prev = 1.0
         self.lap_scale = 1.0
@@ -631,6 +638,15 @@ class Driver:
             if self.cur_zone >= 0:
                 ob = self.obs.setdefault(self.cur_zone, self._new_obs())
                 ob["incident"] = True
+                # what led up to it often started in the corner before (braking for this one while still turning
+                # out of that one): the driver goes over the run-up too
+                if int(self.phase[i]) in (1, 2) and len(self.corners) > 1 and (self.road.closed or self.cur_zone > 0):
+                    pz = (self.cur_zone - 1) % len(self.corners)
+                    b = self.belief
+                    b.brake[pz] *= 0.96
+                    b.exit[pz] *= 0.97
+                    b.entry[pz] *= 0.8
+                    self.replan()
             return {"steer": 0.0, "throttle": 0.0, "brake": 1.0, "gear": max(sim.gear, 1)}
         zi = int(self.zone[i])
         ph = int(self.phase[i])
@@ -659,28 +675,64 @@ class Driver:
         xt = dx * c + dy * sn_
         yt = -dx * sn_ + dy * c
         kap = 2.0 * yt / max(xt * xt + yt * yt, 1.0)
+        # the same pursuit curvature for a car sitting exactly on the line: what is left over is the correction of
+        # the car's own position and heading error (the preview keeps that feedback loop stable with the delay)
+        jl, il = j, i_pred
+        hx = self.line.x[self._ahead(il, 1)] - self.line.x[self._ahead(il, -1)]
+        hy = self.line.y[self._ahead(il, 1)] - self.line.y[self._ahead(il, -1)]
+        hn = math.hypot(hx, hy) or 1.0
+        lx, ly = self.line.x[jl] - self.line.x[il], self.line.y[jl] - self.line.y[il]
+        xl = (lx * hx + ly * hy) / hn
+        yl = (-lx * hy + ly * hx) / hn
+        kap_ref = 2.0 * yl / max(xl * xl + yl * yl, 1.0)
+        # feed-forward: the line's own curvature where the car will be when the steering takes effect (the driver's
+        # delay and about a tenth of a second of the car's yaw response). A pursuit point far ahead alone cuts the
+        # transitions into and out of corners by metres.
+        a0 = self._ahead(i_pred, int(0.03 * v / self.step_m))
+        nff = max(int(0.2 * v / self.step_m), 1)
+        idx = (a0 + np.arange(nff + 1)) % self.N if self.road.closed else np.minimum(a0 + np.arange(nff + 1), self.N - 1)
+        kap_ff = float(np.mean(self.line.kappa[idx]))
         # understeer is allowed for on the bend ahead (feed-forward), not on the correction of path errors: a
         # correction scaled by K v^2 would make the loop several times stiffer at speed than the car's response
-        idx = (i_pred + np.arange(n_prev + 1)) % self.N if self.road.closed else np.minimum(i_pred + np.arange(n_prev + 1), self.N - 1)
-        kap_ff = float(np.mean(self.line.kappa[idx]))
-        delta = math.atan(self.L * kap) + self.belief.understeer * v * v * kap_ff
+        delta = math.atan(self.L * (kap_ff + kap - kap_ref)) + self.belief.understeer * v * v * kap_ff
         # (no yaw-rate feedback: with a human's delay it arrives late enough to feed a weave instead of damping it)
-        b_th = math.radians(3.0 + 5.0 * (1 - sk.recovery))
-        slide = abs(beta) > b_th
-        oversteer = slide and beta * float(S[D.S_R]) < 0
+        # oversteer as a driver perceives it: the rear working harder than the front and nearing its peak slip angle,
+        # or the car rotating faster than the line asks for. (Road tyres carry several degrees of body sideslip in
+        # ordinary limit cornering; that alone is not a slide.) Better drivers sense it sooner.
+        ar = 0.5 * (abs(float(O[D.O_ALPHA + 2])) + abs(float(O[D.O_ALPHA + 3]))) / self.a_pk[1]
+        af = 0.5 * (abs(float(O[D.O_ALPHA])) + abs(float(O[D.O_ALPHA + 1]))) / self.a_pk[0]
+        r_th = 0.85 + 0.35 * (1 - sk.recovery)
+        r_line = v * float(self.line.kappa[i])
+        yaw_x = (float(S[D.S_R]) - r_line) * (1.0 if r_line >= 0 else -1.0)  # rotation beyond the line's (rad/s)
+        rot = yaw_x > 0.12 + 0.15 * (1 - sk.recovery) and abs(beta) > math.radians(3.0)
+        big = abs(beta) > math.radians(12.0) and beta * float(S[D.S_R]) < 0
+        rear_lead = ar > r_th and ar > af + 0.05
+        oversteer = v > 3.0 and (rear_lead or rot or big)
+        slide = oversteer or (v > 3.0 and af > 1.3)
+        self.rear_sat = ar
         if oversteer:
             # catch the slide: steer the front wheels towards where the front of the car is going (front slip near
             # zero), blending in as the slide grows; better drivers do it sooner and more completely
             a_cg = self.L * (1.0 - sim.vehicle.weight_front)
             d_neutral = math.atan2(float(S[D.S_VY]) + a_cg * float(S[D.S_R]), max(float(S[D.S_VX]), 1.0))
-            w = sk.recovery * min((abs(beta) - b_th) / math.radians(3.0), 1.0)
+            g_r = (ar - r_th) / 0.35 if rear_lead else 0.0
+            g_y = (yaw_x - 0.12) / 0.2 if rot else 0.0
+            w = sk.recovery * min(max(g_r, g_y, 1.0 if big else 0.0), 1.0)
+            # unwind as the slide is caught: once the rotation is slowing (the rear gripping again), hold less
+            # opposite lock, or the returning grip throws the car the other way
+            r_dir = 1.0 if float(S[D.S_R]) - r_line >= 0 else -1.0
+            slowing = -float(O[D.O_YAWACC]) * r_dir
+            if slowing > 0:
+                w *= float(np.clip(1.0 - sk.recovery * slowing / 2.0, 0.25, 1.0))
             delta = (1.0 - w) * delta + w * d_neutral
         # learned understeer: in steady cornering, steer beyond the geometric angle grows with lateral acceleration
         ay_m = float(O[D.O_AY])
         if abs(ay_m) > 3.0 and abs(float(O[D.O_YAWACC])) < 0.3 and abs(beta) < math.radians(3) and v > 8:
             k_obs = (float(O[D.O_STEER]) - self.L * float(S[D.S_R]) / v) / ay_m
             self.belief.understeer += 0.02 * sk.learn * (float(np.clip(k_obs, -0.004, 0.012)) - self.belief.understeer)
-        delta += math.radians(self.ou_steer)
+        # hand wander: drivers feel it as lateral acceleration, so at speed the hands move less (the same wander in
+        # road-wheel angle at 50 m/s as at 20 m/s would be six times the sideways push)
+        delta += math.radians(self.ou_steer) * min(1.0, (20.0 / max(v, 1.0)) ** 2)
         delta = float(np.clip(delta, -self.max_steer, self.max_steer))
         # ------------- longitudinal: follow the speed plan, looking a little ahead
         look = self._ahead(i, int(max(v * (0.25 + sk.reaction), 2.0) / self.step_m))
@@ -770,7 +822,9 @@ class Driver:
             aw = 1.0 - math.exp(-self.dt / 0.25)
             sm = self.smooth
             sm[0] += aw * (max(uf, ur) - sm[0])
-            sm[1] += aw * ((tx if self.thr > 0.3 else 0.0) - sm[1])
+            # on the power the driven axle's whole grip counts (power understeer or oversteer), not only wheelspin
+            ud = uf if self.driven == [0, 1] else ur if self.driven == [2, 3] else max(uf, ur)
+            sm[1] += aw * ((max(tx, ud) if self.thr > 0.3 else 0.0) - sm[1])
             # under braking the driver also feels the rear going light and moving (entry stability)
             # ABS working means the driver is at the braking limit (threshold braking)
             if float(O[D.O_ABSACT]) > 0.5:
@@ -779,20 +833,26 @@ class Driver:
             # cornering grip is judged off the brakes and at part throttle (drive force would add to the feel)
             if ph == 2 and self.brk < 0.1 and self.thr < 0.4:
                 ob["lat"] = max(ob["lat"], sm[0])
+                ob["lat_t"] += self.dt
             if ph in (2, 3) and self.thr > 0.3:
                 ob["exit"] = max(ob["exit"], sm[1])
             if ph in (1, 2) and self.brk > 0.1:
                 ob["brake"] = max(ob["brake"], sm[2])
+                ob["pedal"] = max(ob["pedal"], self.brk)
             if ph >= 2:
-                ob["wide"] = max(ob["wide"], abs(n_now - self.line.n[i]) - 0.5)
+                # running wide: off the line towards the outside of the corner
+                out_sign = -1.0 if self.corners[zi]["direction"] == "left" else 1.0
+                ob["wide"] = max(ob["wide"], out_sign * (n_now - self.line.n[i]) - 0.5)
             ob["beta"] = max(ob["beta"], abs(beta))
+            ob["rear"] = max(ob["rear"], self.rear_sat)
             if ph in (1, 2) and self.brk > 0.1 and oversteer:
                 ob["entry_slide"] = True  # the rear stepped out under braking
         return {"steer": self.steer, "throttle": self.thr, "brake": self.brk, "gear": gear}
 
     @staticmethod
     def _new_obs() -> dict:
-        return {"lat": 0.0, "brake": 0.0, "exit": 0.0, "wide": 0.0, "beta": 0.0, "incident": False, "entry_slide": False}
+        return {"lat": 0.0, "lat_t": 0.0, "brake": 0.0, "pedal": 0.0, "exit": 0.0, "wide": 0.0, "beta": 0.0, "rear": 0.0, "incident": False,
+                "entry_slide": False}
 
     def _zone_change(self, zi: int):
         """Leaving a corner's zone: learn from it. Entering one: maybe make a mistake."""
@@ -835,20 +895,22 @@ class Driver:
             b.exit[ci] *= 0.95
             b.brake[ci] *= 0.95
         elif not mistake:
-            fright = ob["wide"] > 1.5 or ob["beta"] > math.radians(8)
+            fright = ob["wide"] > 1.5 or ob["rear"] > 1.35 or ob["beta"] > math.radians(12)
             if fright:
                 b.lat[ci] *= 0.97
-            else:
+            elif ob["lat_t"] >= 0.5:  # judged only with enough steady cornering off the pedals to go by
                 b.lat[ci] = update(b.lat[ci], ob["lat"])
-            b.brake[ci] = update(b.brake[ci], ob["brake"])
+            # light braking says little about how hard the car can brake: only lower the belief on it
+            nb = update(b.brake[ci], ob["brake"])
+            b.brake[ci] = nb if (ob["pedal"] > 0.6 or nb < b.brake[ci]) else b.brake[ci]
             b.exit[ci] = update(b.exit[ci], ob["exit"])
         # the rear stepped out on the brakes: brake earlier and straighter here next time; clean entries restore it
         if ob.get("entry_slide"):
             b.entry[ci] *= 0.6 if ob["incident"] else 0.8
         elif not mistake:
             b.entry[ci] = min(b.entry[ci] + 0.05 * sk.learn, 1.0)
-        b.lat[ci] = float(np.clip(b.lat[ci], 0.3, 1.1))
-        b.brake[ci] = float(np.clip(b.brake[ci], 0.3, 1.1))
+        b.lat[ci] = float(np.clip(b.lat[ci], 0.3, 1.05))
+        b.brake[ci] = float(np.clip(b.brake[ci], 0.3, 1.05))
         b.exit[ci] = float(np.clip(b.exit[ci], 0.3, 1.1))
         b.seen[ci] = True
         # what was learned here carries over to corners not driven yet (and a little to the others)
@@ -1052,7 +1114,8 @@ def adaptation(res: DriveResult, tol: float | None = None) -> dict:
     times = res.lap_times()
     valid = np.array([lp.valid for lp in res.laps], bool)
     n = len(times)
-    out: dict = {"laps": n, "basis": "calculated from the simulated lap times; the learning model itself is an "
+    out: dict = {"laps": n, "lap_times": times.tolist(), "valid": valid.tolist(),
+                 "basis": "calculated from the simulated lap times; the learning model itself is an "
                  "approximation of how drivers get used to a car"}
     if n < 3 or valid.sum() < 3:
         out["status"] = "too few clean laps to judge"
