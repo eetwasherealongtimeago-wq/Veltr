@@ -108,6 +108,18 @@ def create_app(state: AppState | None = None, require_token: bool = True) -> Fas
     def patch_settings(patch: dict = Body(...)):
         return J(st.update_settings(patch))
 
+    @app.get("/api/claude")
+    def claude_config():
+        """How to connect Claude (Desktop or Code) to Veltr's MCP server, and whether Claude Desktop has it."""
+        from .mcp import client_config
+        return J(client_config())
+
+    @app.post("/api/claude/desktop")
+    def claude_desktop_add():
+        """Add Veltr to Claude Desktop's config file (only its own entry; a copy of the old file is kept)."""
+        from .mcp import add_to_claude_desktop, client_config
+        return J({**add_to_claude_desktop(), "config": client_config()})
+
     @app.post("/api/cache/clear")
     def clear_cache():
         st.cache.clear()
@@ -449,7 +461,16 @@ def create_app(state: AppState | None = None, require_token: bool = True) -> Fas
         return J({"name": t.name, "length_m": L, "closed": t.closed, "width": t.width, "s": s, "x": xy[:, 0], "y": xy[:, 1], "z": z,
                   "grade_pct": 100 * grade, "bank_deg": np.degrees(bank), "curvature": kappa,
                   "warnings": t.meta.get("warnings", []), "closure_error_m": t.meta.get("closure_error_m"),
-                  "climb_m": float(np.clip(np.diff(z), 0, None).sum()), "segments": t.meta.get("segments")})
+                  "climb_m": float(np.clip(np.diff(z), 0, None).sum()), "segments": t.meta.get("segments"),
+                  "width_range": _width_range(t)})
+
+    def _width_range(t):
+        """Measured road width along a track with surveyed edges (None where the width is one number)."""
+        if t.edge_left is None or t.edge_right is None:
+            return None
+        w = np.asarray(t.edge_left, float) + np.asarray(t.edge_right, float)  # both are distances from the centreline
+        return {"min": float(w.min()), "p5": float(np.percentile(w, 5)), "median": float(np.median(w)),
+                "p95": float(np.percentile(w, 95)), "max": float(w.max())}
 
     # ---------------------------------------------------------------- models
     def _import_job(src, name, unit, model_id, cleanup: str | None, split: str | None = None):

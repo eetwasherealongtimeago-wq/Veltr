@@ -31,7 +31,7 @@ jobs:
       - name: Python 3.12 and Veltr's packages
         run: |
           uv venv --python 3.12 .venv
-          uv pip install --python .venv/bin/python ".[all,dev]" certifi
+          uv pip install --python .venv/bin/python ".[all,dev,test-mcp]" certifi
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 
       # PowerShell 7 is on the runner, so the Windows update helper's tests run here too.

@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.3.2]
+
+Use Veltr from Claude.
+
+- **MCP server:** `veltr-cli mcp` (or `veltr mcp` from source) lets Claude Desktop, Claude Code and other MCP clients
+  use Veltr. It has 27 tools: open or create projects, import models, inspect them and set part roles and materials,
+  create vehicles, setups and studies, estimate and run simulations, wait for runs, read results and charts, compare
+  runs, and save HTML reports.
+- **Settings → Claude:** adds Veltr to Claude Desktop in one click. The rest of Claude Desktop's config is kept, with
+  a copy of the old file. The page also shows the command for Claude Code and the configuration for other clients.
+- **Works in the open window:** when Veltr is open, Claude works in it, and each change and run shows as it happens.
+  When it is closed, Claude starts Veltr's engine without a window.
+- **Results stay real:** every number Claude gets comes from a solver run, with the solver, its validation status,
+  fidelity note and assumptions. Claude is told to report only those numbers, with units, and that results are not a
+  safety certification. Charts sent to Claude are thinned to 200 points, keeping each stretch's highest and lowest
+  value, and each series' exact minimum and maximum is sent with them.
+- **Tracks:** a track with surveyed edges reports its measured width range (Nordschleife 6.5 to 14.8 m, 8.9 m
+  typical) instead of one width.
+- **Self-test:** the installers' start-up check now also checks the MCP server and that `veltr-cli` is where
+  Settings tells Claude to find it.
+- **Releases:** a release can now go out without a package whose build GitHub never started. The **release-add**
+  workflow then builds that package and adds it to the release; this was first needed for 0.3.1 on Apple Silicon.
+
 ## [0.3.1]
 
 The Nordschleife, measured. Its width, kerbs, height and banking now come from the state survey of

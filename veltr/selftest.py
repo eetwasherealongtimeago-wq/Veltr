@@ -157,6 +157,32 @@ def _server():
         _stop(server, st)
 
 
+def _mcp():
+    """Veltr's MCP server as Claude starts it: the program the Settings page names exists, and the server answers the
+    handshake, lists its tools and runs one against the engine."""
+    import io
+
+    from .app import mcp
+    cmd = mcp.launch_command()["command"]
+    if not os.path.exists(cmd):
+        raise RuntimeError(f"{cmd} is missing, so Claude could not start Veltr's MCP server")
+    msgs = [{"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "self-test", "version": "0"}}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_simulation_types", "arguments": {}}}]
+    out = io.BytesIO()
+    mcp.Server(io.BytesIO(b"".join(json.dumps(m).encode() + b"\n" for m in msgs)), out, mcp.Engine(use_app=False)).serve(drain_s=60)
+    got = {m.get("id"): m for m in map(json.loads, out.getvalue().splitlines())}
+    if got.get(1, {}).get("result", {}).get("protocolVersion") != "2025-06-18":
+        raise RuntimeError(f"initialize answered {got.get(1)}")
+    tools = got.get(2, {}).get("result", {}).get("tools") or []
+    call = got.get(3, {}).get("result") or {}
+    if call.get("isError") or not call.get("content"):
+        raise RuntimeError(f"a tool call failed: {call or got.get(3)}")
+    return {"command": cmd, "tools": len(tools), "simulation_types": len(json.loads(call["content"][0]["text"]))}
+
+
 def _window():
     """The parts of the desktop window that ship inside the app: pywebview and, per platform, the bridge to
     the system's web view. A frozen app missing any of these was packaged wrongly."""
@@ -234,6 +260,7 @@ def main() -> int:
     rep.run("gmsh (CAD import and meshing)", _gmsh, required=frozen)
     rep.run("web UI files", _web_ui)
     rep.run("local server and WebSocket", _server)
+    rep.run("MCP server for Claude", _mcp)
     rep.run("desktop window toolkit", _window, required=frozen and sys.platform in ("win32", "darwin"))
     if sys.platform == "win32":
         rep.run("app window on this PC (.NET, WebView2)", _windows_runtime, required=False)

@@ -85,6 +85,30 @@ Open **Settings → Updates** (the sliders button at the top right, or Ctrl+,).
 
 Running the install command again also updates.
 
+## Use Veltr with Claude
+
+Claude Desktop and Claude Code can use Veltr through its MCP server (Model Context Protocol). With it, Claude can open
+and create projects, import CAD and mesh files and set part roles, create vehicles and setups, estimate and run
+simulations, read results and charts, compare runs, save HTML reports and run design studies. It uses the same solvers
+you do.
+
+- **Claude Desktop:** in Veltr, open **Settings → Claude** and choose *Add to Claude Desktop*, then quit Claude Desktop
+  and open it again. Only Veltr's entry in Claude Desktop's config is changed, and a copy of the old file is kept.
+- **Claude Code:** **Settings → Claude** shows a `claude mcp add ...` command for this computer. Run it once in a
+  terminal.
+- **Other MCP clients:** start `veltr-cli mcp` from the install folder; it talks over stdio. **Settings → Claude** shows
+  the configuration to paste.
+
+When the Veltr window is open, Claude works in it, and you see its projects, setups and runs appear as it goes. When
+the window is closed, Claude starts Veltr without a window; runs started that way stop when Claude ends the
+connection, so open Veltr for long runs. The window finds itself for this through `session.json` in the data folder:
+its local port and session token, readable only by you, removed when it quits.
+
+Every number Claude receives comes from a run of one of Veltr's solvers, together with the solver, its validation
+status, fidelity note and assumptions. The server tells Claude to report only those numbers, with units, and to say
+that results are not a safety certification. Your MCP client asks before Claude uses a tool unless you allow it, and
+deleting or cancelling is marked as destructive.
+
 ## Uninstall
 
 You can uninstall in any of these ways:
