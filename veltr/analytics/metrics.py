@@ -43,7 +43,8 @@ def _m(out, name, value, unit="", label="", **kw):
 
 def _aero_group(out, p, g, src, label_suffix=""):
     sfx = f" ({label_suffix})" if label_suffix else ""
-    basis = "statistical (batch means)"
+    basis = ("statistical (batch means)" if g.get("averaged", True)
+             else "none: the run stopped in its start-up transient, before averaging began")
     _m(out, p + "Cd", g["Cd"], "", "Drag coefficient" + sfx, uncertainty=g.get("uncertainty_Cd"), basis=basis, direction="min",
        group="aero", source=src)
     _m(out, p + "Cl", g["Cl"], "", "Lift coefficient (negative = downforce)" + sfx, uncertainty=g.get("uncertainty_Cl"),

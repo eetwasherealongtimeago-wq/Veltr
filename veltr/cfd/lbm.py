@@ -329,7 +329,8 @@ class LBMSimulation:
                 break
         res = self.result(warm)
         res.meta.update({"status": status, "wall_time_s": time.time() - t0, "steps": self.step_count,
-                         "warmup_steps": warm, "mlups": getattr(self, "mlups", None), "fluid_cells": fluid_cells})
+                         "warmup_steps": warm, "total_steps": total, "mlups": getattr(self, "mlups", None),
+                         "fluid_cells": fluid_cells})
         return res
 
     def live_coeffs(self, warm: int, max_points: int = 300) -> dict:
@@ -460,7 +461,11 @@ class LBMSimulation:
                 "aero_balance_front": float(clf / cl) if abs(cl) > 1e-6 else None,
                 "efficiency_L_over_D": float(-cl / cd) if cd > 1e-9 else None,
                 "drag_power_kW": cd * q_phys * self.ref_area * s.air_speed / 1e3,
-                "uncertainty_Cd": stats["Cd"]["sem"], "uncertainty_Cl": stats["Cl"]["sem"],
+                # stopped before averaging began (time limit, cancelled): the values are from the start-up transient
+                # and their spread is no measure of their error
+                "averaged": bool(sel.any()),
+                "uncertainty_Cd": stats["Cd"]["sem"] if sel.any() else None,
+                "uncertainty_Cl": stats["Cl"]["sem"] if sel.any() else None,
                 "members": list(names),
             }
 

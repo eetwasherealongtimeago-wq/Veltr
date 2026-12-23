@@ -308,3 +308,34 @@ def test_body_bounds_in_the_body_frame():
     lo, hi = g.body_bounds()
     assert np.allclose(lo, g.origin + np.array([5, 3, 0]) * g.dx - [0.2, 0, 0])
     assert np.allclose(hi, g.origin + np.array([8, 6, 3]) * g.dx - [0.2, 0, 0])
+
+
+def test_a_run_stopped_before_averaging_says_its_values_are_not_results():
+    """A time limit (or a cancel) that ends a run in its start-up transient: nothing was averaged, so the forces get
+    no uncertainty, the convergence check has nothing to judge, and the note and an insight say the values are not
+    results. (The drafting example stopped by a 6 min limit at step 250 of 3,500 start-up steps reported Cd as
+    "converged", from 4 samples, with an uncertainty, and a note about averages.)"""
+    from veltr.analytics.insights import aero_rules
+    from veltr.analytics.metrics import aero_lbm
+    from veltr.app.sims.aero import _convergence_from_history, _stopped_note
+    body = P.box((1.0, 0.4, 0.3), center=(0.5, 0.0, 0.25))
+    s = LBMSettings(air_speed=20.0, cells_per_length=10, upstream=0.5, downstream=1, lateral=0.5, top=0.5,
+                    ground="moving")
+    res = LBMSimulation([FlowObject("b", body)], s).run(time_budget_s=1e-9)
+    m = res.meta
+    assert m["status"] == "time_budget_reached" and 0 < m["steps"] <= m["warmup_steps"] < m["total_steps"]
+    assert res.groups["b"]["averaged"] is False and res.groups["b"]["uncertainty_Cd"] is None
+    met = aero_lbm(res)
+    assert met["Cd"].uncertainty is None and "before averaging began" in met["Cd"].basis
+    conv = _convergence_from_history(res.history, "b", m["warmup_steps"] / m["steps"])
+    assert conv["state"] == conv["Cd"]["state"] == "insufficient" and conv["reason"] == "start-up"
+    note = _stopped_note(m)
+    assert "at its time limit" in note and "before averaging began" in note and "not results" in note
+    assert "min on this computer" in note
+    ins = aero_rules({}, {"convergence": conv, "transient": True})
+    assert ins[0].id == "aero.not_averaged" and ins[0].severity == "critical"
+    # stopped while averaging: the averages stand, over fewer steps
+    late = {**m, "steps": m["warmup_steps"] + 100, "total_steps": m["warmup_steps"] + 900}
+    assert "averages cover 100 of the 900 averaging steps" in _stopped_note(late)
+    done = LBMSimulation([FlowObject("b", body)], LBMSettings(**{**s.__dict__, "max_steps": 60})).run()
+    assert done.groups["b"]["averaged"] is True and done.groups["b"]["uncertainty_Cd"] is not None

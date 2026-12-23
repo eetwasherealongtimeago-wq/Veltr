@@ -58,6 +58,11 @@
   thin-wall rule is a mesh setting (Elements per thin-wall thickness: 0.25; 1 for elements no larger than the wall;
   0 = off).
   Meshes made by earlier versions are remade on the next run.
+- **Fix: an LBM run stopped before averaging showed its numbers as results.** A run ended by its time limit (or
+  cancelled) during the start-up transient reported the developing flow's forces with an uncertainty, drag as
+  "converged" from a handful of samples, and a note about averages. It now gives those forces no uncertainty, says
+  there was nothing to judge convergence on, and its note and a critical insight say the values are not results
+  and how long the full run takes on this computer.
 - **Fix: OpenFOAM (RANS) runs from the app failed.** They stopped at the first line of solver output (a logging call
   with the wrong arguments), and OpenFOAM refuses folders whose path has a space, as the example projects' do
   ("Concept GT.veltr"). Cases in such folders now run in a folder without spaces and are moved into the run when

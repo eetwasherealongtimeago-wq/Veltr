@@ -63,7 +63,18 @@ def aero_rules(metrics: dict, ctx: dict) -> list[Insight]:
     conv = ctx.get("convergence") or {}
     state = conv.get("state")
     transient = bool(ctx.get("transient"))
-    if transient and state == "drifting":
+    if conv.get("reason") == "start-up":
+        out.append(Insight(
+            "aero.not_averaged", "numerics", "critical", "Stopped before the flow had developed",
+            "The run ended during its start-up transient, before averaging began, so its forces and flow pictures "
+            "are not results.",
+            "The start-up transient washes out the initial flow field; averaging starts after it. The values shown "
+            "are from the flow while it was still developing.",
+            [], [Suggestion("Run it again with a longer time limit", "Lets the run reach and finish its averaging window.",
+                            "Time-averaged forces with their uncertainty", ["Longer run time"],
+                            "The run finishes with status done and a convergence state for Cd")],
+            impact=1.0))
+    elif transient and state == "drifting":
         cd = conv.get("Cd", {})
         out.append(Insight(
             "aero.convergence", "numerics", "warning", "Averages had not settled by the end of the run",

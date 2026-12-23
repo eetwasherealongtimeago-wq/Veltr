@@ -119,6 +119,9 @@ def _vehicle_info(rc):
 def _convergence_from_history(hist: dict, group: str, warm_fraction: float) -> dict:
     from ...cfd.stats import history_convergence
     steps = np.asarray(hist.get("step", []), float)
+    if warm_fraction >= 1.0:  # stopped in the start-up transient: nothing was averaged, nothing to judge
+        none = {"state": "insufficient", "samples": 0, "window_start": None, "mean": None, "sem": None, "drift": None}
+        return {"Cd": dict(none), "Cl": dict(none), "state": "insufficient", "reason": "start-up"}
     out = {}
     for q in ("Cd", "Cl"):
         v = np.asarray(hist.get(f"{group}.{q}", []), float)
@@ -131,6 +134,21 @@ def _convergence_from_history(hist: dict, group: str, warm_fraction: float) -> d
 
 
 # ================================================================== LBM
+def _stopped_note(meta: dict) -> str:
+    """What a run stopped early (time limit, cancelled) can be used for."""
+    why = {"time_budget_reached": "at its time limit", "cancelled": "when cancelled"}.get(meta.get("status"), "early")
+    steps, warm, total = meta.get("steps") or 0, meta.get("warmup_steps") or 0, meta.get("total_steps")
+    if steps > warm:
+        return (f"Run stopped {why}: the averages cover {steps - warm:,} of the {(total or steps) - warm:,} averaging "
+                "steps and carry larger uncertainty.")
+    need = ""
+    if total and steps and meta.get("wall_time_s"):
+        need = f" The full run needs about {meta['wall_time_s'] / steps * total / 60:,.0f} min on this computer."
+    return (f"Run stopped {why} during the start-up transient ({steps:,} of {warm:,} steps), before averaging began: "
+            "the forces and flow pictures are from the developing flow and are not results. Run it again with a "
+            f"longer time limit (Compute > Time limit), or use the Preview preset for a quicker look.{need}")
+
+
 def _lbm_objects(rc, p, fc):
     from ...cfd.lbm import FlowObject
     env, items, subject = _parts(rc)
@@ -278,8 +296,7 @@ def lbm_run(rc) -> RunOutput:
     ctx = {"convergence": conv, "transient": True, "ref_area": A, "weight_front": vi.get("weight_front"),
            "part_cd": {g: v["Cd"] for g, v in res.groups.items()} if p["component_forces"] else {}}
     status = "done" if res.meta.get("status") == "completed" else "partial"
-    notes = [] if status == "done" else [f"Run stopped early ({res.meta.get('status')}): averages cover a shorter window "
-                                         "and carry larger uncertainty."]
+    notes = [] if status == "done" else [_stopped_note(res.meta)]
     return RunOutput(
         metrics=metrics, status=status, notes=notes, assumptions=res.assumptions,
         summary={"groups": res.groups, "totals": res.totals, "meta": res.meta, "flow": fc, "objects": meta, "convergence": conv, "ref_area_m2": A,
