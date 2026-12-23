@@ -20,7 +20,8 @@ from ..results import chart, write_surface
 from . import Param, RunOutput, SimType, equilibrium_check, register, solver_check
 
 # ------------------------------------------------------------------ mesh cache
-MESH_PARAMS = ("element_size", "element_order", "size_min_fraction", "refinements")
+MESH_PARAMS = ("element_size", "element_order", "size_min_fraction", "wall_layers", "refinements")
+MESHER = "2"  # mesh sizing version, in the mesh cache key: 2 = Veltr's sizing of tessellated parts
 
 
 def _components(project, setup) -> list[tuple[dict, object]]:
@@ -46,6 +47,7 @@ def mesh_key(project, setup, p) -> str:
     h.update(project.model_hash(setup["model"]).encode())
     h.update(json.dumps([c["key"] for c, _ in comps]).encode())
     h.update(json.dumps(jsonable({k: p.get(k) for k in MESH_PARAMS}), sort_keys=True).encode())
+    h.update(MESHER.encode())
     return h.hexdigest()[:16]
 
 
@@ -92,7 +94,7 @@ def prepare_mesh(project, setup, p, progress=None, threads: int = 0) -> tuple[So
     size, size_min = _mesh_sizes(comps, p)
     m = gmsh_mesh([(c["name"], mm) for c, mm in comps], size=size, order=p.get("element_order", 2),
                   size_min=size_min, progress=progress, threads=threads,
-                  refinements=p.get("refinements") or None)
+                  refinements=p.get("refinements") or None, wall_layers=p.get("wall_layers", 1.0))
     m.meta.update({"components": [c["key"] for c, _ in comps], "element_size": size})
     save_solid_mesh(fn, m)
     return m, {"cached": False, "key": key, "path": fn}
@@ -213,6 +215,10 @@ def _mesh_params():
         Param("element_order", 2, "Element order", kind="choice", choices=[1, 2], group="Mesh",
               help="Quadratic (10-node) tetrahedra are strongly recommended for stress."),
         Param("size_min_fraction", 0.2, "Minimum size (fraction)", min=0.01, max=1, group="Mesh", advanced=True),
+        Param("wall_layers", 1.0, "Elements through thin walls", min=0, max=4, group="Mesh", advanced=True,
+              help="Walls thinner than the element size get elements no larger than their thickness divided by this "
+                   "(never below the minimum size). 0 meshes them at the element size: faster, but stiff where a wall "
+                   "bends locally (a tube joint was 7 % too stiff)."),
         Param("refinements", [], "Local refinements", kind="json", group="Mesh", advanced=True,
               help='[{"type": "sphere", "center": [x,y,z], "radius": r, "size": h}]'),
         Param("default_material", "", "Material for unassigned components", kind="text", group="Materials", advanced=True),
@@ -250,7 +256,7 @@ def _surface_probe(project, setup, p, comps, size, size_min) -> dict | None:
     t0 = time.time()
     try:
         counts = surface_mesh_counts([(c["name"], mm) for c, mm in comps], size=size, size_min=size_min,
-                                     refinements=p.get("refinements") or None)
+                                     refinements=p.get("refinements") or None, wall_layers=p.get("wall_layers", 1.0))
     except Exception:
         return None
     if counts is None or len(counts) != len(comps):  # Gmsh busy with a run, or one file holding several solids
@@ -261,13 +267,16 @@ def _surface_probe(project, setup, p, comps, size, size_min) -> dict | None:
     return _probes[key]
 
 
-def _surface_size_rule(mm, size: float, size_min: float, wall: float) -> float:
-    """Typical surface element size when no surface mesh is made: between the minimum size and the input's own
-    triangle size, and no larger than a thin wall (within a factor of 2 of Gmsh on the same ten parts)."""
-    e = mm.vertices[mm.faces[:, 1]] - mm.vertices[mm.faces[:, 0]]
-    edge = float(np.linalg.norm(e, axis=1).mean()) if len(e) else size
-    h = float(np.sqrt(size_min * min(size, max(edge, size_min))))
-    return min(h, max(size_min, wall))
+def _surface_count_rule(mm, size: float, size_min: float, wall_layers: float) -> float:
+    """Surface triangles when no surface mesh is made: each input triangle's area over the area of a mesh triangle of
+    the size the mesher will use there (the element size, finer on curved surfaces and thin walls:
+    veltr.meshing.sizing)."""
+    from ...meshing.sizing import face_sizes
+    F = mm.faces if mm.signed_volume >= 0 else mm.faces[:, ::-1]
+    h = face_sizes(mm.vertices, F, size, size_min, layers=wall_layers)
+    a = 0.5 * np.linalg.norm(np.cross(mm.vertices[mm.faces[:, 1]] - mm.vertices[mm.faces[:, 0]],
+                                      mm.vertices[mm.faces[:, 2]] - mm.vertices[mm.faces[:, 0]]), axis=1)
+    return float((a / (0.433 * h ** 2)).sum())
 
 
 def _direct_cost(n: int, thin: bool) -> tuple[float, float]:
@@ -313,10 +322,7 @@ def _mesh_estimate(project, setup, p):
             mesh_s = probe["seconds"]
             basis = "Element count predicted from a surface mesh of the parts (the run's first meshing step); within about 20 %."
         else:
-            n_surf_i = []
-            for (_, mm), v, a in zip(comps, vols, areas):
-                hs = _surface_size_rule(mm, size, size_min, 2 * v / max(a, 1e-30))
-                n_surf_i.append(a / (0.433 * hs ** 2))
+            n_surf_i = [_surface_count_rule(mm, size, size_min, p.get("wall_layers", 1.0)) for _, mm in comps]
             mesh_s = 1e-4 * sum(mm.n_faces for _, mm in comps)
             basis = ("Element count from the part's volume, surfaces and wall thickness (rough: the part is too large "
                      "to surface-mesh for an estimate, or a mesh is being made).")

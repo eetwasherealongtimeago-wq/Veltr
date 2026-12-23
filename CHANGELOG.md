@@ -9,6 +9,14 @@
   Joints and tubes import from and export to CSV. Claude can build, import, export and read frames through three new
   MCP tools (set_tube_frame, import_frame_csv, export_frame_csv). New example project: Tube-frame chassis.
 
+- **Faster meshes of imported parts, as accurate.** Parts imported as triangles (STL, and STEP/IGES as Veltr reads
+  them) were meshed far too finely: Gmsh read curvature from the triangles and refined almost everywhere towards the
+  minimum size (a flat bracket got 218,809 elements where its CAD gets 1,779; a plate with a hole 189,751 for
+  2,950). Veltr now sizes them itself, like CAD: 12 elements round curved surfaces, the element size on flat ones,
+  and, new, elements no larger than a thin wall's thickness, which keeps the stiffness of thin-walled parts right
+  (a tube joint was 9 % too stiff without it). Flat and bulky parts mesh and solve many times faster; thin-walled
+  parts cost about what they did. The thin-wall rule is a mesh setting (Elements through thin walls; 0 = off).
+  Meshes made by earlier versions are remade on the next run.
 - **Fix: OpenFOAM (RANS) runs from the app failed.** They stopped at the first line of solver output (a logging call
   with the wrong arguments), and OpenFOAM refuses folders whose path has a space, as the example projects' do
   ("Concept GT.veltr"). Cases in such folders now run in a folder without spaces and are moved into the run when

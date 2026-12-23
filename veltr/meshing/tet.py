@@ -151,7 +151,8 @@ def box_mesh(size=(1.0, 0.1, 0.1), divisions=(20, 2, 2), origin=(0, 0, 0), order
 
 # ------------------------------------------------------------------- gmsh
 def _gmsh_model(sources: list, size: float | None, order: int, size_min: float | None, optimize: bool, algorithm3d: int,
-                threads: int, refinements: list[dict] | None, patch_angle_deg: float, tmpdir: str):
+                threads: int, refinements: list[dict] | None, patch_angle_deg: float, tmpdir: str, sizing: str = "veltr",
+                wall_layers: float = 1.0):
     """Load the sources into the current Gmsh session and set every sizing option: shared by gmsh_mesh and
     surface_mesh_counts, so an estimate meshes the surfaces exactly as the run will. Returns (region names, volume
     tags, element size)."""
@@ -162,8 +163,10 @@ def _gmsh_model(sources: list, size: float | None, order: int, size_min: float |
     gmsh.model.add("veltr")
     region_names, vol_tags = [], []
     diag = 0.0
+    discrete = []
     for name, src in sources:
         if isinstance(src, TriMesh):
+            discrete.append(src)
             p = os.path.join(tmpdir, f"{len(vol_tags)}.stl")
             from ..geometry.io import write_stl
             write_stl(p, src)
@@ -194,16 +197,37 @@ def _gmsh_model(sources: list, size: float | None, order: int, size_min: float |
             vol_tags.extend(vols)
         region_names.append(name)
     size = size or diag / 30.0
+    size_min = size_min or size / 10.0
+    fields = []  # background size fields
     gmsh.option.setNumber("Mesh.MeshSizeMax", size)
-    gmsh.option.setNumber("Mesh.MeshSizeMin", size_min or size / 10.0)
-    gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 12)
+    gmsh.option.setNumber("Mesh.MeshSizeMin", size_min)
+    if discrete and sizing == "veltr":
+        # Gmsh's curvature sizing misreads tessellated surfaces and refines them towards the minimum size; size them
+        # from their own curvature and wall thickness instead (veltr.meshing.sizing). CAD sources in the same model
+        # are then sized by the element size alone.
+        from .sizing import surface_sizes, write_size_grid
+        sets = []
+        for src in discrete:
+            F = src.faces if src.signed_volume >= 0 else src.faces[:, ::-1]  # outward faces
+            sets += surface_sizes(src.vertices, F, size, size_min, layers=wall_layers, sharp_deg=patch_angle_deg)
+        gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)
+        if any((h < size).any() for _, h in sets):  # curved or thin somewhere: otherwise the element size everywhere
+            grid = os.path.join(tmpdir, "sizes.txt")
+            write_size_grid(grid, sets, size, spacing=size_min)
+            f = gmsh.model.mesh.field.add("Structured")
+            gmsh.model.mesh.field.setString(f, "FileName", grid)
+            gmsh.model.mesh.field.setNumber(f, "TextFormat", 1)
+            gmsh.model.mesh.field.setNumber(f, "SetOutsideValue", 1)
+            gmsh.model.mesh.field.setNumber(f, "OutsideValue", size)
+            fields.append(f)
+    else:
+        gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 12)
     gmsh.option.setNumber("Mesh.Algorithm", 6)
     gmsh.option.setNumber("Mesh.Algorithm3D", algorithm3d)
     gmsh.option.setNumber("Mesh.ElementOrder", order)
     gmsh.option.setNumber("Mesh.SecondOrderLinear", 1)
     gmsh.option.setNumber("Mesh.Optimize", 1 if optimize else 0)
     if refinements:
-        fields = []
         for r in refinements:
             f = gmsh.model.mesh.field.add("Ball")
             gmsh.model.mesh.field.setNumber(f, "Radius", r["radius"])
@@ -215,6 +239,7 @@ def _gmsh_model(sources: list, size: float | None, order: int, size_min: float |
             gmsh.model.mesh.field.setNumber(f, "VOut", size)
             gmsh.model.mesh.field.setNumber(f, "Thickness", r.get("transition", r["radius"]))
             fields.append(f)
+    if fields:
         fm = gmsh.model.mesh.field.add("Min")
         gmsh.model.mesh.field.setNumbers(fm, "FieldsList", fields)
         gmsh.model.mesh.field.setAsBackgroundMesh(fm)
@@ -223,7 +248,8 @@ def _gmsh_model(sources: list, size: float | None, order: int, size_min: float |
 
 def gmsh_mesh(sources: list, size: float | None = None, order: int = 2, size_min: float | None = None,
               optimize: bool = True, algorithm3d: int = 1, threads: int = 0, progress=None,
-              refinements: list[dict] | None = None, patch_angle_deg: float = 35.0) -> SolidMesh:
+              refinements: list[dict] | None = None, patch_angle_deg: float = 35.0, sizing: str = "veltr",
+              wall_layers: float = 1.0) -> SolidMesh:
     """Volume-mesh one or more closed components with Gmsh.
 
     ``sources``: list of (name, TriMesh) or (name, path-to-STEP/IGES/BREP).
@@ -231,6 +257,9 @@ def gmsh_mesh(sources: list, size: float | None = None, order: int = 2, size_min
     split at sharp edges) are kept for boundary-condition selection.
     ``refinements``: local size fields, e.g. {"type": "sphere", "center": [...],
     "radius": r, "size": h} for localised high detail.
+    ``sizing``: "veltr" sizes tessellated sources from their curvature, as Gmsh sizes CAD, and from their wall
+    thickness (``wall_layers`` elements through a thin wall; 0 = off) (veltr.meshing.sizing); "gmsh" leaves it to
+    Gmsh's curvature sizing, which over-refines tessellated surfaces (kept for comparison).
     """
     import gmsh
 
@@ -239,12 +268,12 @@ def gmsh_mesh(sources: list, size: float | None = None, order: int = 2, size_min
         progress(0.02, "Initialising mesher")
     with GMSH_LOCK:
         return _gmsh_mesh_session(gmsh, sources, size, order, size_min, optimize, algorithm3d, threads, progress,
-                                  refinements, patch_angle_deg)
+                                  refinements, patch_angle_deg, sizing, wall_layers)
 
 
 def surface_mesh_counts(sources: list, size: float | None = None, size_min: float | None = None,
                         refinements: list[dict] | None = None, patch_angle_deg: float = 35.0, threads: int = 0,
-                        wait: bool = False) -> list[int] | None:
+                        wait: bool = False, wall_layers: float = 1.0) -> list[int] | None:
     """Surface triangles of each volume region, from the surface mesh gmsh_mesh makes as its first step (same
     sources, sizes and options): the base of a run's element-count estimate. A thin wall's volume mesh follows its
     surface mesh, whatever the element size. Returns None when Gmsh is busy (another mesh or import) and wait is
@@ -261,7 +290,7 @@ def surface_mesh_counts(sources: list, size: float | None = None, size_min: floa
         tmpdir = tempfile.mkdtemp(prefix="veltr_mesh_")
         try:
             _, vol_tags, _ = _gmsh_model(sources, size, 1, size_min, False, 1, threads, refinements, patch_angle_deg,
-                                         tmpdir)
+                                         tmpdir, wall_layers=wall_layers)
             gmsh.model.mesh.generate(2)
             counts = []
             for vt in vol_tags:
@@ -279,14 +308,14 @@ def surface_mesh_counts(sources: list, size: float | None = None, size_min: floa
 
 
 def _gmsh_mesh_session(gmsh, sources, size, order, size_min, optimize, algorithm3d, threads, progress, refinements,
-                       patch_angle_deg) -> SolidMesh:
+                       patch_angle_deg, sizing="veltr", wall_layers=1.0) -> SolidMesh:
     import shutil
 
     gmsh.initialize(interruptible=False)
     tmpdir = tempfile.mkdtemp(prefix="veltr_mesh_")
     try:
         region_names, vol_tags, size = _gmsh_model(sources, size, order, size_min, optimize, algorithm3d, threads,
-                                                   refinements, patch_angle_deg, tmpdir)
+                                                   refinements, patch_angle_deg, tmpdir, sizing, wall_layers)
         if progress:
             progress(0.15, "Meshing surfaces")
         gmsh.model.mesh.generate(2)

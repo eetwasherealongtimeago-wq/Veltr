@@ -204,7 +204,7 @@ def test_a_thin_walled_tube_joint_solves_with_multigrid(tmp_path):
     _tube_tee(tmp_path / "tee.stl")
     mesh = io.load(str(tmp_path / "tee.stl"), unit="m").components[0].mesh
     h = mesh.diagonal / 30
-    m = gmsh_mesh([("tee", mesh)], size=h, order=2, size_min=0.2 * h)
+    m = gmsh_mesh([("tee", mesh)], size=h, order=2, size_min=0.2 * h, sizing="gmsh")  # the mesh it failed on
     model = S.SolidModel(m, [STEEL])
     assert model.ndof > S.DIRECT_MAX_DOFS
     r = model.solve_static([{"selection": {"kind": "plane", "point": [-0.15, 0, 0], "normal": [1, 0, 0]}},
