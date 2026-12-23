@@ -667,11 +667,13 @@ register(SimType(
     presets={"preview": {"base_cells_per_length": 8, "surface_level_min": 2, "surface_level_max": 3, "iterations": 400, "layers": 0},
              "standard": {"base_cells_per_length": 12, "surface_level_min": 3, "surface_level_max": 4, "iterations": 1000, "layers": 0},
              "high": {"base_cells_per_length": 16, "surface_level_min": 4, "surface_level_max": 5, "iterations": 2500, "layers": 3}},
-    preset_notes={"preview": "Coarse mesh: Cd typically within ~10-15%.",
-                  "standard": "Ahmed body 25°: Cd 0.273 vs 0.285 measured (-4%) at 178k cells.",
+    preset_notes={"preview": "Coarse mesh. Ahmed body 25°: Cd 0.262 vs 0.285 measured (-8%), 111k cells.",
+                  "standard": "Ahmed body 25°: Cd 0.245 vs 0.285 measured (-14%), 391k cells. Steady RANS with wall "
+                              "functions under-predicts this body's drag.",
                   "high": "Finer surface mesh with prism layers; run a mesh study to state the discretisation error."},
     estimate=foam_estimate, available=_foam_available, resource="heavy", insight_kinds=("aero",), version="1",
-    validation="Ahmed body 25° (Lienhart & Becker): Cd -4% at Standard; Couette wall-force exactness (tests/test_cfd_openfoam.py).",
+    validation="Ahmed body 25° (Ahmed, Ramm & Faltin 1984): Cd -8% at Preview, -14% at Standard; Couette wall-force "
+               "exactness (tests/test_cfd_openfoam.py).",
     status="validated"))
 
 

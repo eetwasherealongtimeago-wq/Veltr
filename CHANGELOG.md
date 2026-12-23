@@ -83,6 +83,10 @@
   downforce at 120 km/h. The Ahmed body, which converged before, is unchanged within its run-to-run spread (Cd
   0.245, was 0.242), and both runs are 10 to 20 % faster. Runs set to first order, and runs resuming from a result,
   have no start phase.
+- **Fix: the RANS setup's accuracy note.** It said Cd 0.273 (−4 %) for the Ahmed body at the Standard preset, a
+  result the current code does not reproduce. It now gives what this version measures: Cd 0.262 at Preview (−8 %)
+  and 0.245 at Standard (−14 %) against the measured 0.285, in the setup panel, the example's note and
+  docs/VALIDATION.md.
 - **Fix: RANS run estimates.** Every OpenFOAM estimate showed 0 cells, no memory and 60 s (the cell count was read
   under the wrong name). Estimates now count the mesh and are calibrated on measured runs: the Ahmed body example
   7.2 minutes (measured 7.0), the Concept GT 7.7 minutes (measured 7.7) on 4 cores.

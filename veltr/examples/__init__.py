@@ -77,8 +77,9 @@ def _ahmed(p: Project) -> None:
           "Ahmed, Ramm and Faltin (1984), SAE 840300: the 25° slant body has a measured drag coefficient of about 0.285 at "
           "Re = 4.3 million (length-based, 40 m/s), with frontal area 0.112 m². Lienhart and Becker (2003) give detailed wake "
           "data. The model here omits the four support stilts, which the experiment's quoted Cd also excludes. Compare each "
-          "setup's Cd with 0.285; RANS models typically land within about 5-10% for this slant, which sits at the edge of "
-          "flow reattachment and is known to be hard to predict.")
+          "setup's Cd with 0.285; RANS models typically land within about 5-15% for this slant, which sits at the edge of "
+          "flow reattachment and is known to be hard to predict. Measured with this version on 4 cores: the RANS setup "
+          "gives Cd 0.262 at the Preview preset (-8%, about a minute) and 0.245 at Standard (-14%, about 7 minutes).")
 
 
 # --------------------------------------------------------------------------- drafting
