@@ -743,6 +743,7 @@ function AnalyticsInspector() {
           {run.viewport?.field && <FlowDisplay run={run} />}
           {run.stale && <div className="callout warning" style={{ margin: "0 10px 8px" }}>The model or setup changed after this run. These numbers describe the earlier inputs.</div>}
           {run.status === "partial" && <div className="callout warning" style={{ margin: "0 10px 8px" }}>Partial result: the run stopped early. Values are from the last completed step.</div>}
+          {run.summary?.sharp_corner && <CornerWarning c={run.summary.sharp_corner} />}
           {groupMetrics(run.metrics || {}).map(([g, ms]) => {
             const sl = sectionLabels(g, ms);
             return (
@@ -859,6 +860,25 @@ function runStatRows(run: RunRecord, typeName: string | undefined, base?: RunSum
   (run.assumptions || []).forEach((a, i) => rows.push(["Assumptions", `${i + 1}`, a]));
   (run.insights || []).forEach((x) => rows.push(["Findings", x.severity, x.title]));
   return rows;
+}
+
+/** The peak stress sits on a sharp inside corner: it may be a mesh effect; the stress a short distance away. */
+function CornerWarning({ c }: { c: { point: number[]; peak: number; read_distance: number; stress_at_distance: number | null } }) {
+  const show = () => useVp.getState().set({
+    tool: "probe",
+    probe: { point: new THREE.Vector3(c.point[0], c.point[1], c.point[2]), text: `${fmt(c.peak / 1e6, 4)} MPa`, name: "Peak on a sharp inside corner" },
+  });
+  return (
+    <div className="callout warning" style={{ margin: "0 10px 8px" }}>
+      The peak stress sits on a sharp inside corner, so it may be a mesh effect: there the computed stress keeps rising as
+      the mesh is refined, and the safety factor taken from it falls.
+      {c.stress_at_distance != null && <> {fmt(c.read_distance * 1000, 2)} mm from the corner it is <b>{fmt(c.stress_at_distance / 1e6, 4)} MPa</b>.</>}
+      {" "}Model the real fillet radius for a trustworthy peak.
+      <div className="row" style={{ marginTop: 6 }}>
+        <button className="btn small" onClick={show}>Show the corner</button>
+      </div>
+    </div>
+  );
 }
 
 function FragmentKV({ k, v }: { k: string; v: string }) {
