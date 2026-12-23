@@ -116,6 +116,7 @@ Limitations:
 | Simulation | Benchmark | Tolerance | Test |
 |---|---|---|---|
 | Static stress (tet10) | Cantilever tip deflection vs Timoshenko beam; bending stress at mid-span; reaction balance | 1% (reaction 1e-6) | `test_cantilever_tip_deflection` |
+| Static stress | Remote force 0.2 m beyond a cantilever's tip vs end load plus end moment (Timoshenko + ML²/2EI); offset to the side vs Saint-Venant torsion; at the face centre identical to a plain force | 1 %, 10 %, 1e-9 | `test_a_force_off_the_end_adds_its_moment`, `test_a_force_beside_the_part_twists_it` |
 | Static stress | Cross-check against CalculiX on the same mesh and loads (skipped when CalculiX is absent) | see test | `test_cross_check_calculix` |
 | Modal | First two cantilever bending modes vs Euler–Bernoulli | 1% | `test_cantilever_modes` |
 | Buckling | Fixed-free Euler column | 1% | `test_euler_buckling` |

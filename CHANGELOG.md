@@ -9,6 +9,10 @@
   Joints and tubes import from and export to CSV. Claude can build, import, export and read frames through three new
   MCP tools (set_tube_frame, import_frame_csv, export_frame_csv). New example project: Tube-frame chassis.
 
+- **Remote force.** The load menu now offers a remote force: a force acting at a point, which can lie off the part
+  (a bolt or wheel centre), carried by the picked faces as the same force plus its moment. The point is typed in
+  mm or picked by clicking the part, and a marker shows it in the viewport. Checked against beam theory: 1 kN acting
+  0.2 m beyond a cantilever's tip deflects it as an end load plus a 200 N·m end moment, within 1 %.
 - **Hollow parts.** Sealed hollow parts now keep their inner cavity, from STEP and STL. Before, a sealed tube's
   cavity surface became a separate solid part, and the import turned every closed surface outward. A 40 × 2 mm
   steel tube weighed 5.3 kg instead of 0.596 kg (8.9×), and the outer surface alone meshed as a solid rod. A

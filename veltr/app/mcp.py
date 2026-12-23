@@ -548,7 +548,10 @@ def t_sim_types(ctx: Ctx, a: dict):
                 "setup_shape": "Create a setup with create_entity kind=setups and data {name, type, preset, params: {...}} "
                                "plus the ids it needs: model, environment, vehicle or track (built-in tracks by name, e.g. "
                                "'nordschleife'). Structural and thermal setups also take supports and loads with surface "
-                               "selections: read an example project's setup with get_entity for their exact shape. Tube frames "
+                               "selections: read an example project's setup with get_entity for their exact shape. Load types: force "
+                               "(value [Fx, Fy, Fz] N, total over the faces), pressure (value Pa), moment (value N·m), "
+                               "remote_force (value [Fx, Fy, Fz] N acting at point [x, y, z] m, carried by the faces) and "
+                               "acceleration (value m/s², the whole part). Tube frames "
                                "(structural.frame) take joints, tubes, fixed joints, loads and a torsion test through "
                                "set_tube_frame or import_frame_csv."}
     return [{k: t.get(k) for k in ("id", "name", "category", "needs", "solver", "status", "available", "unavailable_reason")}

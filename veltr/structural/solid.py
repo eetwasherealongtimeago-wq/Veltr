@@ -254,6 +254,8 @@ class SolidModel:
                         Mvec = np.asarray(ld["value"], float)
                     else:
                         F = np.asarray(ld["value"], float)
+                        if np.shape(ld.get("point")) != (3,):
+                            raise ValueError(f"remote force '{ld.get('name', t)}' needs the point it acts at: [x, y, z] in m")
                         pt = np.asarray(ld["point"], float)
                         Mvec = np.cross(pt - c, F)
                         fn = wts[:, None] * F[None, :] / wts.sum()

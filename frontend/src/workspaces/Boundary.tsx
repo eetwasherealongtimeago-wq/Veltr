@@ -23,9 +23,11 @@ interface SimUi {
   meshing: string | null; // setup id being meshed
   picking: { list: ListName; index: number } | null;
   picked: number[];
+  /** Picking the point a remote force acts at: a click on the part's surface calls onPoint with it (metres). */
+  pointPick: { index: number; onPoint: (p: number[]) => void } | null;
   set: (p: Partial<SimUi>) => void;
 }
-export const useSimUi = create<SimUi>((set) => ({ mesh: null, meshing: null, picking: null, picked: [], set: (p) => set(p) }));
+export const useSimUi = create<SimUi>((set) => ({ mesh: null, meshing: null, picking: null, picked: [], pointPick: null, set: (p) => set(p) }));
 
 export const isSolid = (type: string) => (type.startsWith("structural.") && type !== "structural.frame") || type.startsWith("thermal.conduction") || type.startsWith("multiphysics.");
 const lists = (type: string): ListName[] =>
@@ -96,7 +98,41 @@ function selectionLabel(sel: any): string {
   return sel.kind;
 }
 
-const LOAD_TYPES: [string, string, string][] = [["force", "Force (total, spread over the faces)", "N"], ["pressure", "Pressure (positive pushes in)", "Pa"], ["moment", "Moment", "N·m"], ["acceleration", "Acceleration of the whole part (g load)", "m/s²"]];
+const LOAD_TYPES: [string, string, string][] = [["force", "Force (total, spread over the faces)", "N"], ["pressure", "Pressure (positive pushes in)", "Pa"], ["moment", "Moment", "N·m"], ["remote_force", "Remote force (acts at a point, carried by the faces)", "N"], ["acceleration", "Acceleration of the whole part (g load)", "m/s²"]];
+
+/** A default point for a remote force: the plane's point, or the area-weighted centre of picked faces. */
+export function selectionCentre(sel: any): number[] | null {
+  if (sel?.kind === "plane" && Array.isArray(sel.point)) return sel.point;
+  const sig: { centroid: number[]; area: number }[] = sel?.kind === "patch" ? sel.signatures || [] : [];
+  const A = sig.reduce((a, g) => a + g.area, 0);
+  if (!sig.length || A <= 0) return null;
+  return [0, 1, 2].map((k) => sig.reduce((a, g) => a + g.centroid[k] * g.area, 0) / A);
+}
+
+/** Point of a remote force: typed in millimetres, or picked on the part. */
+function PointEditor({ s, index, point, onChange }: { s: Setup; index: number; point: number[]; onChange: (p: number[]) => void }) {
+  const ui = useSimUi();
+  const picking = ui.pointPick?.index === index;
+  const hasMesh = ui.mesh?.setup === s.id;
+  const start = () => {
+    if (!hasMesh) meshSetup(s);
+    ui.set({ picking: null, picked: [], pointPick: { index, onPoint: (p) => { onChange(p); useSimUi.getState().set({ pointPick: null }); } } });
+  };
+  return (
+    <div className="stack" style={{ gap: 4 }}>
+      <VecField label="Point" value={point.map((x) => Math.round(x * 1e5) / 100)} unit="mm" onCommit={(v) => onChange(v.map((x) => x / 1000))} />
+      {!picking && <div className="row"><button className="btn small" onClick={start} disabled={ui.meshing === s.id}>{ui.meshing === s.id ? "Meshing" : "Pick point"}</button></div>}
+      {picking && (
+        <div className="callout">
+          {!hasMesh ? "Meshing the part so a point on it can be picked." : "Click the part where the force acts, or type the point above (it can lie off the part: a bolt centre, a wheel centre)."}
+          <div className="row" style={{ marginTop: 6 }}>
+            <button className="btn small ghost" onClick={() => ui.set({ pointPick: null })}>Cancel</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
 const THERMAL_TYPES: [string, string][] = [["temperature", "Fixed temperature"], ["flux", "Heat input"], ["convection", "Convection"], ["radiation", "Radiation"]];
 
 export function VecField({ value, onCommit, unit, label }: { value: number[]; onCommit: (v: number[]) => void; unit: string; label: string }) {
@@ -143,7 +179,7 @@ function SelectionEditor({ s, list, index, sel, onChange }: { s: Setup; list: Li
   const [pos, setPos] = useState("0");
   const start = () => {
     if (!hasMesh) meshSetup(s);
-    ui.set({ picking: { list, index }, picked: sel?.kind === "patch" ? sel.ids || [] : [] });
+    ui.set({ picking: { list, index }, picked: sel?.kind === "patch" ? sel.ids || [] : [], pointPick: null });
   };
   const usePicked = () => {
     const patches = ui.mesh!.patches.filter((p) => ui.picked.includes(p.id));
@@ -231,13 +267,24 @@ export function BoundaryConditions({ s }: { s: Setup }) {
                   {list === "loads" && (
                     <>
                       <span className="k">Type</span>
-                      <select aria-label="Load type" value={it.type} onChange={(e) => upd(i, { type: e.target.value, value: e.target.value === "pressure" ? 1e5 : [0, 0, e.target.value === "acceleration" ? -9.81 : -1000] })}>
+                      <select aria-label="Load type" value={it.type} onChange={(e) => {
+                        const t = e.target.value;
+                        const { point: _p, ...rest } = it;
+                        const value = t === "pressure" ? 1e5 : [0, 0, t === "acceleration" ? -9.81 : -1000];
+                        patch(list, items.map((x, j) => (j === i ? (t === "remote_force" ? { ...rest, type: t, value, point: selectionCentre(it.selection) || [0, 0, 0] } : { ...rest, type: t, value }) : x)));
+                      }}>
                         {LOAD_TYPES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
                       </select>
-                      <span className="k">Value</span>
+                      <span className="k">{it.type === "remote_force" ? "Force" : "Value"}</span>
                       {it.type === "pressure"
                         ? <NumField label="Pressure" value={it.value} unit="Pa" onCommit={(v) => upd(i, { value: v })} />
-                        : <VecField label="Value" value={it.value || [0, 0, 0]} unit={LOAD_TYPES.find((t) => t[0] === it.type)?.[2] || ""} onCommit={(v) => upd(i, { value: v })} />}
+                        : <VecField label={it.type === "remote_force" ? "Force" : "Value"} value={it.value || [0, 0, 0]} unit={LOAD_TYPES.find((t) => t[0] === it.type)?.[2] || ""} onCommit={(v) => upd(i, { value: v })} />}
+                      {it.type === "remote_force" && (
+                        <>
+                          <span className="k">Acts at</span>
+                          <PointEditor s={s} index={i} point={it.point || [0, 0, 0]} onChange={(p) => upd(i, { point: p })} />
+                        </>
+                      )}
                     </>
                   )}
                   {list === "thermal_bcs" && (

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import * as THREE from "three";
 import { api, type Setup, type SimType } from "../api";
 import { errorToast, runSetupAction, useStore } from "../store";
 import { CATEGORY_LABEL, useFetch, useSimType } from "../hooks";
@@ -186,7 +187,9 @@ function SimScene() {
   const frameSel = useFrameSel();
   const isFr = isFrame(s?.type);
   const meshes = isFr ? fr.meshes : modelMeshes;
-  const showMesh = !!(s && ui.mesh?.setup === s.id && ui.picking);
+  const showMesh = !!(s && ui.mesh?.setup === s.id && (ui.picking || ui.pointPick));
+  // where remote forces act
+  const remotePoints = useMemo(() => (s && !isFr ? (s.loads || []).filter((l: any) => l.type === "remote_force" && Array.isArray(l.point)).map((l: any) => new THREE.Vector3(l.point[0], l.point[1], l.point[2])) : []), [s, isFr]);
   const fitted = useRef<string | null>(null);
 
   useEffect(() => {
@@ -216,9 +219,9 @@ function SimScene() {
   // fixed and loaded joints of a tube frame
   useEffect(() => {
     if (!scene) return;
-    scene.setMarkers(isFr ? fr.markers : []);
+    scene.setMarkers(isFr ? fr.markers : remotePoints);
     return () => scene.setMarkers([]);
-  }, [scene, isFr, fr.markers]);
+  }, [scene, isFr, fr.markers, remotePoints]);
   // picking faces
   useEffect(() => {
     if (!showMesh && isFr) {
@@ -234,6 +237,11 @@ function SimScene() {
     useVp.getState().set({
       tool: "orbit",
       onPick: (hit) => {
+        const pp = useSimUi.getState().pointPick;
+        if (pp) {
+          if (hit) pp.onPoint([hit.point.x, hit.point.y, hit.point.z]);
+          return;
+        }
         if (!hit || !hit.meshId.startsWith("patch:")) return;
         const pid = +hit.meshId.slice(6);
         const cur = useSimUi.getState().picked;
@@ -542,6 +550,7 @@ function SimTools() {
             <Icon name="grid" size={14} />{ui.meshing === s.id ? "Meshing" : "Mesh"}
           </button>
           {ui.picking && <span className="hint">Picking faces: {ui.picked.length} selected</span>}
+          {ui.pointPick && <span className="hint">Click the part where the remote force acts</span>}
         </div>
       )}
     </>

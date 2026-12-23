@@ -220,6 +220,8 @@ select { padding-right: 2px; }
 .with-unit { display: flex; align-items: center; gap: 4px; }
 .with-unit .unit { color: var(--ink-3); font-size: var(--t-sm); min-width: 22px; }
 .vec3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px; }
+.vec3 input[type="number"] { padding: 0 3px; -moz-appearance: textfield; appearance: textfield; }
+.vec3 input[type="number"]::-webkit-inner-spin-button, .vec3 input[type="number"]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
 .help { color: var(--ink-3); font-size: var(--t-xs); grid-column: 1 / -1; margin-top: -2px; line-height: 1.35; }
 .field-row-full { grid-column: 1 / -1; }
 .hint { color: var(--ink-3); font-size: var(--t-sm); }
