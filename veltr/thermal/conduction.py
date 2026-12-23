@@ -7,8 +7,9 @@ Time-dependent loads use piecewise-linear multipliers ``curve=[[t, f], ...]``.
 
 Transient integration: backward Euler with Richardson extrapolation (second
 order, L-stable) and step-doubling error control for adaptive time steps.
-Linear systems: sparse direct factorisation below ~40k unknowns, conjugate
-gradients with smoothed-aggregation AMG above (pyamg; Jacobi if missing).
+Linear systems: sparse direct factorisation below 20k unknowns (8k in a transient,
+which factorises again for each new time-step size), conjugate gradients with
+smoothed-aggregation AMG above (pyamg; Jacobi if missing).
 Radiation is linearised about the current state each step and applied
 matrix-free on the radiating faces, so the system matrix (and its
 preconditioner) is reused across steps.
@@ -28,18 +29,48 @@ from ..structural.element import assemble, chunks, grad_N, jacobians, mass_rule,
 from ..structural.solid import select_faces, select_nodes
 
 SIGMA = 5.670374419e-8
-DIRECT_MAX = 40_000  # free unknowns below which a sparse direct factorisation is used
+# Free unknowns below which a sparse direct factorisation is used: a steady solve factorises once (35k nodes: 3.8 s
+# and 0.2 GB). A transient factorises again for each new time-step size (about 20 times) and solves some 400 times, so
+# there multigrid wins from about 10k nodes. Measured, a 120 s brake-disc transient, 110 steps, 4 cores, direct
+# against multigrid (convection only / with radiation): first-order 5.6k nodes 3.1-5.0 s / 4.0-4.7 s, 12k 13-17 s /
+# 7.5-8.0 s, 26k 38-54 s / 12-16 s; second-order 12k 7-12 s / 12 s, 29k 47-63 s / 25-26 s, 55k 207-230 s / 44 s;
+# the same temperatures to 1e-7 K (tests/test_thermal.py checks both).
+DIRECT_MAX = 20_000
+TRANSIENT_DIRECT_MAX = 8_000
 DAMPED_STEPS = 4  # plain backward-Euler steps after t=0 and each load-curve breakpoint (Rannacher-type damping)
+
+
+def solve_cost(n: int, transient: bool, order: int = 1) -> tuple[float, float, str]:
+    """(seconds, bytes, solver) of a heat-transfer solve of n nodes on 4 cores, radiating. A transient's time is for
+    about 110 steps (a 120 s brake-disc stop at the default step tolerance) and scales with the steps it takes.
+    Measured: transients as at DIRECT_MAX (0.6-0.8 ms per node first-order, 0.8-0.9 ms second-order); steady, 12k
+    nodes direct 0.6 s, 26k-79k multigrid 1.2-4.5 s; a factorisation of 12k / 35k / 79k nodes 0.3 / 3.8 / 32 s with
+    0.04 / 0.22 / 0.81 GB of fill and solves in 6 / 43 / 150 ms."""
+    r = n / 12_000
+    direct = n <= (TRANSIENT_DIRECT_MAX if transient else DIRECT_MAX)
+    factor, per_solve, fill = 0.3 * r ** 2.45, 6e-3 * r ** 1.75, 0.04e9 * r ** 1.6
+    if transient:
+        steps = (0.9e-3 if order == 2 else 0.7e-3) * n
+        sec = max(steps, 20 * factor + 750 * per_solve) if direct else steps
+    else:
+        sec = factor + 15 * per_solve + 1e-5 * n if direct else 5.5e-5 * n
+    if direct:
+        return sec, 2e3 * n + fill, "direct (SuperLU)"
+    try:
+        import pyamg  # noqa: F401
+    except ImportError:
+        return 4 * sec, 2e3 * n, "Jacobi-CG (pyamg is not installed)"
+    return sec, 3e3 * n, "multigrid (pyamg)"
 
 
 class SPDSolver:
     """Solver for a fixed SPD matrix A (free-free block), reusable as a preconditioner for A + low-rank changes."""
 
-    def __init__(self, A):
+    def __init__(self, A, direct_max: int | None = None):
         self.A = A.tocsr()
         n = A.shape[0]
         self.kind = "direct"
-        if n <= DIRECT_MAX:
+        if n <= (DIRECT_MAX if direct_max is None else direct_max):
             from ..structural.solid import factorize_spd
             self.apply = factorize_spd(A).solve
             return
@@ -69,7 +100,8 @@ class SPDSolver:
         if info != 0:
             if extra is not None:
                 raise RuntimeError(f"thermal solver did not converge (CG info {info})")
-            x = spla.spsolve(self.A.tocsc(), b)
+            from ..structural.solid import factorize_spd
+            x = factorize_spd(self.A).solve(np.asarray(b, float))
         return x, it[0]
 
 ASSUMPTIONS = [
@@ -369,7 +401,7 @@ class ThermalModel:
             key = float(h)
             if key not in cache:
                 A0 = (C / h + base_KH).tocsr()
-                cache[key] = (SPDSolver(A0[free][:, free]), A0[free][:, fd])
+                cache[key] = (SPDSolver(A0[free][:, free], min(DIRECT_MAX, TRANSIENT_DIRECT_MAX)), A0[free][:, fd])
                 stats["factorisations"] += 1
                 stats["linear_solver"] = cache[key][0].kind
                 if len(cache) > 6:

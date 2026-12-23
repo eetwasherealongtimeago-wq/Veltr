@@ -144,3 +144,19 @@ def test_modal_and_thermal_estimates_name_their_solver(app):
         assert word in est["solver"] and est["elements"] > 0
         if kind == "thermal.conduction":
             assert est["dofs"] < sims.estimate(p, s)["dofs"] / 2  # one unknown per node, not three
+
+
+def test_heat_transfer_cost_follows_the_solver_the_run_uses():
+    """The thermal estimate has its own cost model (it used three times the elasticity one: 14 s for the brake-disc
+    example's 30 s transient), and names the solver SPDSolver picks. Measured on 4 cores, a 120 s brake-disc stop:
+    26k first-order nodes, multigrid 12-16 s; 55k second-order nodes 44 s; 5.6k nodes direct 3.1-5.0 s; steady, 79k
+    nodes 4.5 s."""
+    from veltr.thermal import conduction as C
+    from veltr.thermal.conduction import solve_cost
+    sec, _, solver = solve_cost(25_751, True, 1)
+    assert "multigrid" in solver and 10 < sec < 25
+    assert 30 < solve_cost(55_497, True, 2)[0] < 70
+    assert "direct" in solve_cost(C.TRANSIENT_DIRECT_MAX, True)[2] and "direct" in solve_cost(C.DIRECT_MAX, False)[2]
+    assert "multigrid" in solve_cost(C.DIRECT_MAX + 1, False)[2] and 2.5 < solve_cost(78_776, False)[0] < 7
+    assert 2.5 < solve_cost(5_577, True, 1)[0] < 7.5
+    assert 0.03e9 < solve_cost(11_946, False)[1] < 0.1e9

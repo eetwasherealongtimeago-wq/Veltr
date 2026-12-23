@@ -67,3 +67,25 @@ def test_transient_radiative_cooling_matches_ode():
     ref = sol.sol(pt)[0]
     assert np.abs(np.asarray(r.probes["centre"]) - ref).max() < 1.5
     assert r.summary["linear_solver"] == "direct" and r.summary["cg_iterations"] > 0  # radiation went through the matrix-free path
+
+
+def test_large_models_use_multigrid_with_the_same_answer(monkeypatch):
+    """Above DIRECT_MAX unknowns (20,000; 8,000 in a transient) heat transfer uses multigrid-CG: the same transient,
+    radiating, as with the direct solver, to well within the step tolerance."""
+    import veltr.thermal.conduction as C
+    c = box_mesh((0.02, 0.02, 0.02), (6, 6, 6))
+    cu = {"k": 400.0, "density": 8900, "cp": 385}
+    bcs = [{"type": "radiation", "selection": {"kind": "all"}, "emissivity": 0.8, "t_amb": 300.0},
+           {"type": "flux", "selection": {"kind": "plane", "point": [0, 0, 0], "normal": [1, 0, 0]}, "value": 2e5}]
+    direct = ThermalModel(c, [cu]).solve_transient(bcs, 60.0, 400.0, tol=0.05)
+    monkeypatch.setattr(C, "DIRECT_MAX", 10)
+    amg = ThermalModel(c, [cu]).solve_transient(bcs, 60.0, 400.0, tol=0.05)
+    assert direct.summary["linear_solver"] == "direct" and amg.summary["linear_solver"] in ("amg-cg", "jacobi-cg")
+    assert np.abs(amg.temperature - direct.temperature).max() < 0.01
+    monkeypatch.undo()
+    assert C.DIRECT_MAX == 20_000 and C.TRANSIENT_DIRECT_MAX == 8_000
+    small = ThermalModel(c, [cu])  # 2,197 nodes: direct in a transient too
+    assert small.solve_transient(bcs, 5.0, 400.0, tol=0.05).summary["linear_solver"] == "direct"
+    monkeypatch.setattr(C, "TRANSIENT_DIRECT_MAX", 1000)  # above the transient limit, below the steady one
+    assert ThermalModel(c, [cu]).solve_transient(bcs, 5.0, 400.0, tol=0.05).summary["linear_solver"] == "amg-cg"
+    assert ThermalModel(c, [cu]).solve_steady(bcs, t_init=400.0).summary["linear_solver"] == "direct"

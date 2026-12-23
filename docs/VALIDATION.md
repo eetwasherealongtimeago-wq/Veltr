@@ -177,6 +177,7 @@ in torsional stiffness per percent of extra stiffness in that tube.
 | Lumped-capacitance transient vs exponential | < 0.05 K | `test_lumped_capacitance_transient` |
 | Radiation equilibrium with internal generation | 0.2% | `test_radiation_equilibrium_with_generation` |
 | Copper cube cooling by radiation and convection (nonlinear transient) vs ODE | mean 0.5 K, probe 1.5 K | `test_transient_radiative_cooling_matches_ode` |
+| Multigrid (above 8,000 nodes in a transient, 20,000 steady) vs the direct solver, same radiating transient | 0.01 K (measured 1e-8 K) | `test_large_models_use_multigrid_with_the_same_answer` |
 
 ## Vehicle
 

@@ -17,6 +17,12 @@
   as an unsymmetric one (SuperLU's default); it is now ordered as the symmetric matrix it is. A 71,000-unknown block
   factorises in 24 s instead of 49 s, a 94,000-unknown sheet in 6.5 s instead of 18 s with half the memory, and the
   answers are as accurate (they agree to rounding). Static, modal, buckling and heat-transfer solves all use it.
+- **Heat-transfer transients 2 to 5 times faster on larger models.** A transient factorises its matrix again for
+  every new time-step size, about 20 times a run, so above 8,000 nodes it now uses multigrid (was 40,000; a steady
+  run, which factorises once, switches at 20,000). The brake-disc example runs in 16 s instead of 30 s, a 26,000-node
+  disc in 16 s instead of 54 s, a 55,000-node one in 44 s instead of 230 s, with the same temperatures to 1e-7 K.
+  The run estimate for heat transfer has its own cost model (it used the structural one: 14 s for the 30 s
+  brake-disc run).
 - **Faster structural solves: the solver is chosen by the part's shape.** Bulky parts above 20,000 unknowns (was
   150,000) now use multigrid, about 5 times faster with a third of the memory (a 124,000-unknown block: 17.5 s and
   1 GB instead of 85 s and 2.9 GB). Walls meshed one element thick (sheets, thin tubes) keep the direct solver while

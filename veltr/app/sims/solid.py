@@ -342,9 +342,9 @@ def _mesh_estimate(project, setup, p):
     kind = setup.get("type", "structural.static")
     dofs = 3 * nodes
     if kind == "thermal.conduction":
+        from ...thermal.conduction import solve_cost
         dofs = nodes
-        sec, mem = _direct_cost(int(dofs), thin)
-        sec, solver = 3 * sec, "direct (SuperLU)"
+        sec, mem, solver = solve_cost(int(dofs), p.get("mode") == "transient", order)
     else:
         sec, mem, solver = _solve_cost(int(dofs), thin, one_layer)
         if kind in ("structural.modal", "structural.buckling"):  # eigen solves factorise the stiffness directly
@@ -352,7 +352,8 @@ def _mesh_estimate(project, setup, p):
             sec = (sec if kind == "structural.buckling" else 0) + 1.5 * dsec
             mem, solver = max(mem, dmem), "direct (SuperLU) + Lanczos"
         elif kind == "multiphysics.thermal_stress":
-            tsec, tmem = _direct_cost(int(nodes), thin)
+            from ...thermal.conduction import solve_cost
+            tsec, tmem, _ = solve_cost(int(nodes), False, order)
             sec, mem = sec + tsec, max(mem, tmem)
     if thin and wall < 0.5 * size:  # walls thinner than the elements would be: the walls set the mesh
         basis += f" Thin walls (about {wall * 1e3:.1f} mm on average) set the element size."
