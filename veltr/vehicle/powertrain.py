@@ -113,13 +113,11 @@ class Powertrain:
         """Max tractive force at the wheels vs speed for each gear and the optimal-gear envelope."""
         speed = np.atleast_1d(np.asarray(speed, float))
         omega_w = speed / wheel_radius
-        per_gear = []
-        for g in self.ratios():
-            rpm = omega_w * g / RPM_TO_RADS
-            T = self.unit.max_torque(np.maximum(rpm, getattr(self.unit, "idle_rpm", 0.0)))
-            T = np.where(rpm <= self.unit.redline_rpm, T, 0.0)
-            per_gear.append(T * g * self.efficiency / wheel_radius)
-        per_gear = np.array(per_gear)
+        g = self.ratios()[:, None]  # every gear at once: (gears, speeds)
+        rpm = omega_w[None, :] * g / RPM_TO_RADS
+        T = self.unit.max_torque(np.maximum(rpm, getattr(self.unit, "idle_rpm", 0.0)))
+        T = np.where(rpm <= self.unit.redline_rpm, T, 0.0)
+        per_gear = T * g * self.efficiency / wheel_radius
         best = per_gear.max(0)
         gear = per_gear.argmax(0) + 1
         return {"speed": speed, "per_gear": per_gear, "max_force": best, "gear": gear}

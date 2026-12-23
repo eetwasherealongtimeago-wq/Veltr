@@ -133,6 +133,32 @@ def test_powertrain_envelopes():
     assert ev.max_torque(ev.base_rpm * 2) == pytest.approx(200.0, rel=1e-9)  # constant power region
 
 
+def test_the_gear_envelope_is_each_gear_at_its_engine_speed():
+    pt = Powertrain()
+    v = np.array([0.5, 12.0, 31.0, 55.0, 70.0])
+    env = pt.wheel_force_envelope(v, 0.32)
+    for k, g in enumerate(pt.ratios()):
+        rpm = v / 0.32 * g * 60 / (2 * np.pi)
+        T = np.where(rpm <= pt.unit.redline_rpm, pt.unit.max_torque(np.maximum(rpm, pt.unit.idle_rpm)), 0.0)
+        assert np.allclose(env["per_gear"][k], T * g * pt.efficiency / 0.32, rtol=1e-12)
+    assert np.array_equal(env["max_force"], env["per_gear"].max(0))
+
+
+def test_the_performance_runs_grip_table_matches_the_tyre_limit():
+    """The straight-line performance run reads the tyre limits from a table; between its points it must match the
+    limit found directly, also with strong downforce (where the limit changes fastest with speed)."""
+    from veltr.app.sims.vehicle import grip_table
+    for cl in (0.0, -3.5):
+        v = Vehicle()
+        v.aero = AeroMap(ref_area=2.0, Cd=0.4, Cl_front=cl * v.weight_front, Cl_rear=cl * (1 - v.weight_front))
+        vt, grip = grip_table(v, 1.204)
+        assert vt[-1] > v.powertrain.top_speed_by_gearing(v.wheel_radius())
+        for braking in (False, True):
+            mid = 0.5 * (vt[:-1] + vt[1:])[::7]
+            exact = np.array([v.max_longitudinal_accel(x, braking) for x in mid])
+            assert np.abs(np.interp(mid, vt, grip[braking]) - exact).max() <= 1.5e-4
+
+
 # ------------------------------------------------------------------ lap simulation
 def _const_mu_vehicle(cl_total=0.0, mu=1.2):
     v = Vehicle()

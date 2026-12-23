@@ -178,6 +178,17 @@ register(SimType(
 
 
 # ------------------------------------------------------------------ straight-line performance
+def grip_table(v, rho: float, step: float = 0.25):
+    """(speeds, {braking: tyre-limited acceleration}) from rest to past the top speed, every `step` m/s.
+
+    The tyres' traction and braking limits change with speed only through the aero load, smoothly: interpolated
+    in this table they match Vehicle.max_longitudinal_accel to within its own tolerance (1e-4 m/s²), and a run
+    no longer has to find them at every time step (tests/test_vehicle.py)."""
+    top = v.powertrain.top_speed_by_gearing(v.wheel_radius())
+    vt = np.arange(0.0, max(top * 1.01, 100 / 3.6) + 2 * step, step)
+    return vt, {b: np.array([v.max_longitudinal_accel(x, b, rho) for x in vt]) for b in (False, True)}
+
+
 def performance_run(rc) -> RunOutput:
     from ...vehicle.model import G
     p = rc.params
@@ -187,18 +198,20 @@ def performance_run(rc) -> RunOutput:
     rho = _air_density(rc.project, rc.setup)
     R = v.wheel_radius()
     dt = p["dt"]
+    vt, grip = grip_table(v, rho)
+
+    def tyre_force(speed, braking=False):
+        return float(np.interp(speed, vt, grip[braking])) * v.mass
 
     def accel(speed, min_gear=1):
         """Acceleration in the best gear not below min_gear (a run only upshifts: no shift chatter)."""
-        tyre = v.max_longitudinal_accel(speed, False, rho) * v.mass
         per = v.powertrain.wheel_force_envelope([max(speed, 0.1)], R)["per_gear"][:, 0]
         k = (min_gear - 1) + int(np.argmax(per[min_gear - 1:]))
-        return (min(tyre, float(per[k])) - v.resistive_force(speed, rho)) / v.mass, k + 1
+        return (min(tyre_force(speed), float(per[k])) - v.resistive_force(speed, rho)) / v.mass, k + 1
 
     def decel(speed):
-        tyre = v.max_longitudinal_accel(speed, True, rho) * v.mass
         brakes = v.max_brake_torque / R
-        return (min(tyre, brakes) + v.resistive_force(speed, rho)) / v.mass
+        return (min(tyre_force(speed, True), brakes) + v.resistive_force(speed, rho)) / v.mass
 
     # acceleration run (shift time included as a pause in drive force)
     t, s, spd, gear_prev = 0.0, 0.0, 0.0, None
@@ -242,7 +255,7 @@ def performance_run(rc) -> RunOutput:
     # top speed: where the best-gear tractive force (traction-limited) meets drag + rolling resistance
     vg = np.linspace(1.0, v.powertrain.top_speed_by_gearing(R) * 1.001, 3000)
     env = v.powertrain.wheel_force_envelope(vg, R)["max_force"]
-    surplus = np.array([min(f, v.max_longitudinal_accel(x, False, rho) * v.mass) - v.resistive_force(x, rho) for x, f in zip(vg, env)])
+    surplus = np.array([min(f, tyre_force(x)) - v.resistive_force(x, rho) for x, f in zip(vg, env)])
     pos = np.flatnonzero(surplus > 0)
     top = float(vg[pos[-1]]) if pos.size else float(max(V))
     top_limit = "gearing (rev limiter)" if pos.size and pos[-1] == len(vg) - 1 else "power vs drag"

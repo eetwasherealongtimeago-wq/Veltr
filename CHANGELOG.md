@@ -9,6 +9,10 @@
   Joints and tubes import from and export to CSV. Claude can build, import, export and read frames through three new
   MCP tools (set_tube_frame, import_frame_csv, export_frame_csv). New example project: Tube-frame chassis.
 
+- **Straight-line performance runs 6 times faster, same results.** The run found the tyres' traction limit afresh at
+  each of its 12,000 time steps; it now reads it from a table every 0.25 m/s (matching to within the limit's own
+  1e-4 m/s² tolerance), and works out every gear's force at once. The Concept GT run: 5.8 s to 1.0 s, every
+  metric unchanged.
 - **Faster structural solves: the solver is chosen by the part's shape.** Bulky parts above 20,000 unknowns (was
   150,000) now use multigrid, 3 to 12 times faster with a quarter of the memory (a 124,000-unknown block: 17.5 s and
   1 GB instead of 198 s and 4.7 GB). Walls meshed one element thick (sheets, thin tubes) keep the direct solver while
