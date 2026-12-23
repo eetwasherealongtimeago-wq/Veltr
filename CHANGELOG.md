@@ -9,6 +9,14 @@
   Joints and tubes import from and export to CSV. Claude can build, import, export and read frames through three new
   MCP tools (set_tube_frame, import_frame_csv, export_frame_csv). New example project: Tube-frame chassis.
 
+- **Faster structural solves: the solver is chosen by the part's shape.** Bulky parts above 20,000 unknowns (was
+  150,000) now use multigrid, 3 to 12 times faster with a quarter of the memory (a 124,000-unknown block: 17.5 s and
+  1 GB instead of 198 s and 4.7 GB). Walls meshed one element thick (sheets, thin tubes) keep the direct solver while
+  it needs at most a quarter of the RAM (about 210,000 unknowns on 16 GB): there it is the faster one (a
+  141,000-unknown tube joint: 21 s instead of 43 s) and multigrid sometimes does not converge at all (a coarse
+  300 x 150 x 3 mm sheet). If multigrid does not converge, the direct solver now takes over when memory allows, and
+  the run notes say so. Answers are unchanged: the two solvers agree to within 1e-8. The run estimate uses the same
+  choice and the new measurements.
 - **Fix: thin sheet-metal parts were refused with "did not satisfy the equations".** A thin sheet's stiffness
   equations are so ill-conditioned that even its exact answer, rounded to double precision, leaves a relative residual
   above the 1e-6 limit (a 400 x 200 x 1.5 mm sheet: 7e-6), so every solver's answer was refused. A residual up to 1e-3

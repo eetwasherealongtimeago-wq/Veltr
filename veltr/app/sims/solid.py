@@ -279,18 +279,16 @@ def _surface_count_rule(mm, size: float, size_min: float, wall_layers: float) ->
 
 
 def _direct_cost(n: int, thin: bool) -> tuple[float, float]:
-    """(seconds, bytes) of a SuperLU solve of n unknowns. Thin-walled meshes fill in far less than bulky ones:
-    157k unknowns of a 3.7 mm bracket took 49 s and 2.9 GB; 86k of a solid beam took 87 s and 6 GB."""
-    r = n / 14_000
-    if thin:
-        return 1.0 * r ** 1.6, 2.7e3 * n + 0.2e9 * r ** 1.1
-    return 4.0 * r ** 1.7, 2.7e3 * n + 0.6e9 * r ** 1.27
+    """(seconds, bytes) of a SuperLU solve of n unknowns (veltr.structural.solid.direct_cost)."""
+    from ...structural.solid import direct_cost
+    return direct_cost(n, thin)
 
 
-def _solve_cost(n: int, thin: bool) -> tuple[float, float, str]:
-    """(seconds, bytes, solver) of the static solve the run will use (linear_solve's automatic choice)."""
-    from ...structural.solid import DIRECT_MAX_DOFS
-    if n < DIRECT_MAX_DOFS:
+def _solve_cost(n: int, thin: bool, one_layer: bool | None = None) -> tuple[float, float, str]:
+    """(seconds, bytes, solver) of the static solve the run will use (linear_solve's automatic choice, which factorises
+    walls one element thick, `one_layer`, while that fits in memory)."""
+    from ...structural.solid import auto_method
+    if auto_method(n, thin if one_layer is None else one_layer) == "direct":
         sec, mem = _direct_cost(n, thin)
         return sec, mem, "direct (SuperLU)"
     try:
@@ -334,6 +332,7 @@ def _mesh_estimate(project, setup, p):
         mesh_s += (2e-5 if order == 2 else 1e-5) * n_el + 0.3
     hs = float(np.sqrt(sum(areas) / (0.433 * max(n_surf, 1))))
     thin = wall < 3 * hs  # at most about three elements through the wall: fills in like a shell, not a solid
+    one_layer = wall < 1.5 * hs  # one element through the wall: the direct solver is the faster one
     kind = setup.get("type", "structural.static")
     dofs = 3 * nodes
     if kind == "thermal.conduction":
@@ -341,7 +340,7 @@ def _mesh_estimate(project, setup, p):
         sec, mem = _direct_cost(int(dofs), thin)
         sec, solver = 3 * sec, "direct (SuperLU)"
     else:
-        sec, mem, solver = _solve_cost(int(dofs), thin)
+        sec, mem, solver = _solve_cost(int(dofs), thin, one_layer)
         if kind in ("structural.modal", "structural.buckling"):  # eigen solves factorise the stiffness directly
             dsec, dmem = _direct_cost(int(dofs), thin)
             sec = (sec if kind == "structural.buckling" else 0) + 1.5 * dsec

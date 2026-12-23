@@ -110,11 +110,14 @@ def test_solver_choice_time_and_memory_follow_the_size():
     from veltr.structural.solid import DIRECT_MAX_DOFS
     assert _solve_cost(DIRECT_MAX_DOFS - 1, False)[2].startswith("direct")
     assert _solve_cost(DIRECT_MAX_DOFS, False)[2].startswith("multigrid")
-    # measured: a 3.7 mm bracket, 157k unknowns, SuperLU 49 s and 2.9 GB; a solid beam, 86k unknowns, 87 s and 6 GB
-    sec, mem = _direct_cost(157_000, thin=True)
-    assert 30 < sec < 80 and 2e9 < mem < 4.5e9
-    sec, mem = _direct_cost(86_000, thin=False)
-    assert 60 < sec < 120 and 4e9 < mem < 8e9
+    assert _solve_cost(141_000, True)[2].startswith("direct")  # thin-walled: direct while it fits in memory
+    assert _solve_cost(5_000_000, True)[2].startswith("multigrid")
+    # measured (tests/test_solver_speed.py): a 1.6 mm tube joint, 141k unknowns, SuperLU 21 s and 1.9 GB; a block,
+    # 124k unknowns, 198 s and 4.7 GB (memory errs high for bulky parts: a cube-like one took 6 GB at 86k)
+    sec, mem = _direct_cost(141_000, thin=True)
+    assert 15 < sec < 45 and 1.5e9 < mem < 4e9
+    sec, mem = _direct_cost(124_000, thin=False)
+    assert 100 < sec < 300 and 4.5e9 < mem < 12e9
     # a 1.6 mm tube joint, 287k unknowns, multigrid 86 s
     assert 60 < _solve_cost(287_000, True)[0] < 120
 

@@ -326,6 +326,15 @@ class SolidModel:
         vals = np.array([fixed[k] for k in keys], float)
         return keys, vals
 
+    @property
+    def thin_walled(self) -> bool:
+        """At least THIN_SHARE of the elements' corner nodes on the surface, i.e. walls one element thick (sheets, thin
+        tubes): the stiffness matrix fills in little when factorised, and multigrid converges slowly or not at all.
+        Bulky parts have 40-70 % there, sheets two elements thick about 78 %."""
+        corners = np.unique(self.mesh.elements[:, :4])
+        surface = np.unique(self.mesh.boundary_faces[:, :3])
+        return bool(len(corners) and len(surface) >= THIN_SHARE * len(corners))
+
     # ---------------------------------------------------------------- solves
     def solve_static(self, supports: list[dict], loads: list[dict], temperature: np.ndarray | None = None,
                      t_ref: float = 293.15, solver: str = "auto", progress=None) -> StaticResult:
@@ -344,7 +353,7 @@ class SolidModel:
         Kff = K[free][:, free]
         if progress:
             progress(0.25, f"Solving {len(free):,} equations")
-        uf, info = linear_solve(Kff, rhs, method=solver, coords=self.mesh.nodes, free=free,
+        uf, info = linear_solve(Kff, rhs, method=solver, coords=self.mesh.nodes, free=free, thin=self.thin_walled,
                                 progress=(lambda fr, msg: progress(0.25 + 0.55 * fr, msg)) if progress else None)
         u[free] = uf
         if progress:
@@ -542,7 +551,16 @@ class SolveError(RuntimeError):
     """A linear solve that did not produce a usable answer (not converged, or the equations are not satisfied)."""
 
 
-DIRECT_MAX_DOFS = 150_000  # "auto" uses the direct solver below this many unknowns
+# "auto" solver choice, from SuperLU and pyamg on 4 cores (tests/test_solver_speed.py has the table): below
+# DIRECT_MAX_DOFS unknowns the direct solver; above, multigrid (a 124k-unknown block: 17.5 s and 1 GB against 198 s
+# and 4.7 GB direct), except on walls one element thick (SolidModel.thin_walled) while the direct solver needs at most
+# DIRECT_MEMORY_SHARE of the RAM: there it is faster (a 141k-unknown tube joint: 21 s against 43 s) and multigrid
+# does not always converge; at about 210k unknowns the two take the same time and multigrid a quarter of the memory.
+# When an iterative solve fails, the direct solver is tried if it needs at most FALLBACK_MEMORY_SHARE of the RAM.
+DIRECT_MAX_DOFS = 20_000
+THIN_SHARE = 0.9
+DIRECT_MEMORY_SHARE = 0.25
+FALLBACK_MEMORY_SHARE = 0.6
 AMG_MAXITER = 400
 CG_MAXITER = 20_000
 RESIDUAL_LIMIT = 1e-6  # relative residual |A x - b| / |b| a solution must meet, whatever the method...
@@ -656,19 +674,43 @@ class _Best:
         return x, rr, be, self.k, "last iterate"
 
 
-def _direct_seconds(n: int) -> float:
-    """Rough SuperLU time for tet10 elasticity (measured on a 4-core machine): only to move the progress bar."""
-    return max(1.0, 4.0 * (n / 14_000) ** 1.7)
+def direct_cost(n: int, thin: bool) -> tuple[float, float]:
+    """(seconds, bytes) of a SuperLU solve of n unknowns of tet10 elasticity, on 4 cores. Thin-walled meshes fill in
+    far less than bulky ones. Measured: sheets and a tube joint 14.5k-217k unknowns, 1.0-73 s and 0.15-4.0 GB; a block
+    and a round bar 20k-208k, 4.2-346 s and 0.35-8.3 GB (a 124k block: 198 s, 4.7 GB). Memory errs high (by up to 2
+    for elongated bulky parts; a cube-like part took 6 GB at 86k) because it decides whether to factorise at all."""
+    r = n / 14_000
+    if thin:
+        return 0.65 * r ** 1.6, 2.7e3 * n + 0.15e9 * r ** 1.15
+    return 1.6 * r ** 2.08, 2.7e3 * n + 0.35e9 * r ** 1.45
 
 
-def _with_heartbeat(fn, cb, n: int, label: str):
+def _ram() -> float:
+    try:
+        from ..app.system import memory
+        total = memory()["total"]
+    except Exception:  # noqa: BLE001 (any failure to read it: assume the target machine)
+        total = 0
+    return float(total) or 16e9
+
+
+def auto_method(n: int, thin: bool) -> str:
+    """The solver "auto" uses for n unknowns: "direct" or "amg" (see DIRECT_MAX_DOFS)."""
+    if n < DIRECT_MAX_DOFS:
+        return "direct"
+    if thin and direct_cost(n, True)[1] <= DIRECT_MEMORY_SHARE * _ram():
+        return "direct"
+    return "amg"
+
+
+def _with_heartbeat(fn, cb, n: int, label: str, thin: bool = False):
     """Run fn() (a direct solve, which reports nothing itself) while reporting the time spent every second."""
     if not cb:
         return fn()
     import threading
 
     done = threading.Event()
-    est = _direct_seconds(n)
+    est = max(1.0, direct_cost(n, thin)[0])
     t0 = time.time()
 
     def beat():
@@ -686,8 +728,10 @@ def _with_heartbeat(fn, cb, n: int, label: str):
         done.set()
 
 
-def linear_solve(A, b, method: str = "auto", coords=None, free=None, tol: float = 1e-9, progress=None):
-    """Solve SPD system. auto: direct below DIRECT_MAX_DOFS unknowns, AMG-CG above (Jacobi-CG if pyamg is missing).
+def linear_solve(A, b, method: str = "auto", coords=None, free=None, tol: float = 1e-9, progress=None,
+                 thin: bool = False):
+    """Solve SPD system. auto: auto_method (direct for small and thin-walled models, AMG-CG for large bulky ones;
+    Jacobi-CG if pyamg is missing), and the direct solver when an iterative solve fails and it fits in memory.
 
     progress(fraction, message), optional, is called during the solve (iterations and residual for iterative
     methods, time spent for direct ones); it may raise to stop the solve. Iterative methods aim for `tol`; when
@@ -698,7 +742,22 @@ def linear_solve(A, b, method: str = "auto", coords=None, free=None, tol: float 
     n = A.shape[0]
     auto = method == "auto"
     if auto:
-        method = "direct" if n < DIRECT_MAX_DOFS else "amg"
+        method = auto_method(n, thin)
+    if method in ("amg", "cg"):
+        try:
+            return _iterative_solve(A, b, method, auto, coords, free, tol, progress, n)
+        except SolveError as e:
+            if not auto or direct_cost(n, thin)[1] > FALLBACK_MEMORY_SHARE * _ram():
+                raise
+            why = str(e).split(". ")[0]
+            if progress:
+                progress(0.0, f"Solving {n:,} equations: the iterative solver did not converge, solving directly")
+            x, info = _direct_solve(A, b, progress, n, thin)
+            return x, {**info, "note": f"{why}. The direct solver was used instead."}
+    return _direct_solve(A, b, progress, n, thin)
+
+
+def _iterative_solve(A, b, method, auto, coords, free, tol, progress, n):
     note = None
     if method == "amg":
         try:
@@ -762,10 +821,14 @@ def linear_solve(A, b, method: str = "auto", coords=None, free=None, tol: float 
                              f"residual) is {rr:.1e}; it must be {LIMIT_TEXT}. " + _advice("cg"))
         out = _accepted({"method": "Jacobi-PCG", "info": int(info), "iterations": it, "stopped": how}, rr, be, "cg")
         return x, ({**out, "note": note} if note else out)
+    raise ValueError(f"unknown iterative method {method!r}")
+
+
+def _direct_solve(A, b, progress, n, thin):
     try:
         import pypardiso  # type: ignore
 
-        x = _with_heartbeat(lambda: pypardiso.spsolve(A.tocsr(), b), progress, n, "direct, PARDISO")
+        x = _with_heartbeat(lambda: pypardiso.spsolve(A.tocsr(), b), progress, n, "direct, PARDISO", thin)
         return x, _accepted({"method": "PARDISO (MKL)"}, *_residuals(A, x, b))
     except ImportError:
         pass
@@ -775,7 +838,7 @@ def linear_solve(A, b, method: str = "auto", coords=None, free=None, tol: float 
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", spla.MatrixRankWarning)
             return spla.spsolve(A.tocsc(), b)
-    x = _with_heartbeat(_superlu, progress, n, "direct")
+    x = _with_heartbeat(_superlu, progress, n, "direct", thin)
     return x, _accepted({"method": "SuperLU direct"}, *_residuals(A, x, b))
 
 

@@ -151,6 +151,14 @@ changes the answer by less than 1e-5 of itself, and its deflection lies between 
 to move leaves a backward error just as small but a residual of about 2, and is still refused. A solve that fails a check fails
 the run with the reason; the passed checks are shown with the result (`tests/test_solver_safety.py`).
 
+The automatic solver choice changes speed, not answers: multigrid and the direct solver agree to within 1e-8 of the
+largest displacement on blocks, round bars, sheets and a tube joint of 15,000 to 208,000 unknowns, and either answer
+must pass the same checks. Above 20,000 unknowns multigrid is used, except on walls meshed one element thick (at least
+90 % of the elements' corner nodes on the surface), which are factorised while the direct solver's memory estimate is
+at most 25 % of the RAM; when multigrid does not converge, the direct solver is tried if its estimate is at most 60 %
+of the RAM
+(`tests/test_solver_speed.py`, with the timings).
+
 Tube frames are beam models: joints are rigid, every tube is a round tube of constant section, and local effects at
 the welds (joint flexibility, stress concentration, local wall buckling) are not modelled. The per-tube buckling
 factor is the Euler load of the tube as a pinned column (times the effective-length factor you set) over its

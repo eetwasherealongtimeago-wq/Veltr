@@ -167,11 +167,13 @@ def test_static_run_shows_its_checks(state, tmp_path):
 
 
 def test_unconverged_run_fails_instead_of_showing_numbers(state, tmp_path, monkeypatch):
-    """Force the iterative path (as above 150,000 unknowns) and stop it early: the run fails with the solver's
-    message, and no result is stored."""
+    """Force the iterative path (as for a large bulky part, too large for the direct solver to take over) and stop it
+    early: the run fails with the solver's message, and no result is stored."""
     import sys
     p, sid = _beam_project(state, tmp_path)
     monkeypatch.setattr(S, "DIRECT_MAX_DOFS", 0)
+    monkeypatch.setattr(S, "THIN_SHARE", 2.0)  # a bulky part...
+    monkeypatch.setattr(S, "FALLBACK_MEMORY_SHARE", 0.0)  # ...too large to factorise instead
     monkeypatch.setitem(sys.modules, "pyamg", None)  # as when pyamg is not installed: Jacobi-CG
     monkeypatch.setattr(S, "CG_MAXITER", 10)
     with pytest.raises(RuntimeError, match="without converging.*no result was kept"):

@@ -49,6 +49,7 @@ def test_self_test_runs_a_multigrid_solve_and_requires_it_in_the_app():
 
 def test_auto_uses_multigrid_above_the_direct_limit(model, direct, monkeypatch):
     monkeypatch.setattr(S, "DIRECT_MAX_DOFS", 1000)
+    monkeypatch.setattr(S, "THIN_SHARE", 2.0)  # as for a bulky part (this coarse beam has most nodes on its surface)
     r = model.solve_static(FIX, LOAD)
     info = r.summary["solver"]
     assert info["method"].startswith("pyamg") and "note" not in info
@@ -56,12 +57,13 @@ def test_auto_uses_multigrid_above_the_direct_limit(model, direct, monkeypatch):
 
 
 def test_below_the_limit_the_direct_solver_is_unchanged(model, direct):
-    assert model.ndof < S.DIRECT_MAX_DOFS == 150_000
+    assert model.ndof < S.DIRECT_MAX_DOFS == 20_000
     assert direct.summary["solver"]["method"] in ("SuperLU direct", "PARDISO (MKL)")
 
 
 def test_without_pyamg_the_fallback_says_so(model, direct, monkeypatch):
     monkeypatch.setattr(S, "DIRECT_MAX_DOFS", 1000)
+    monkeypatch.setattr(S, "THIN_SHARE", 2.0)
     monkeypatch.setitem(sys.modules, "pyamg", None)
     r = model.solve_static(FIX, LOAD)
     info = r.summary["solver"]
@@ -108,6 +110,7 @@ def test_run_notes_name_the_fallback(tmp_path, monkeypatch):
         sid = next(s["id"] for s in p.data["setups"].values() if s["type"] == "structural.static")
         p.update("setups", sid, {"params": {"element_size": 0.025}})
         monkeypatch.setattr(S, "DIRECT_MAX_DOFS", 1000)
+        monkeypatch.setattr(S, "THIN_SHARE", 2.0)
         monkeypatch.setitem(sys.modules, "pyamg", None)
         rec = st.run_sync(sid, timeout=600, use_cache=False)
         assert rec["status"] == "done"
@@ -115,6 +118,57 @@ def test_run_notes_name_the_fallback(tmp_path, monkeypatch):
         assert rec["checks"][0]["ok"] and "Jacobi-PCG" in rec["checks"][0]["detail"]
     finally:
         st.shutdown()
+
+
+def _part(mesh, size, **kw):
+    from veltr.meshing.tet import gmsh_mesh
+    m = gmsh_mesh([("p", mesh)], size=size, size_min=0.2 * size, order=2, **kw)
+    lx = float(mesh.bounds[1][0])
+    fix = [{"selection": {"kind": "plane", "point": [0, 0, 0], "normal": [1, 0, 0]}}]
+    load = [{"type": "force", "selection": {"kind": "plane", "point": [lx, 0, 0], "normal": [1, 0, 0]},
+             "value": [0, 1000.0, -1000.0]}]
+    return S.SolidModel(m, [STEEL]), fix, load
+
+
+def test_auto_picks_the_solver_by_the_shape_of_the_part():
+    """Measured on 4 cores (each solver on the same mesh; multigrid answers within 1e-8 of direct):
+
+    =====================  =========  ======================  ======================
+    part                   unknowns   multigrid               direct (SuperLU)
+    =====================  =========  ======================  ======================
+    block 200x50x50        20k / 72k  1.6 s / 8.2 s           4.2 s / 56 s
+    block                  124k       17.5 s, 1.0 GB          198 s, 4.7 GB
+    round bar 40x250       135k       16 s, 0.7 GB            124 s, 4.3 GB
+    round bar              208k       28 s, 1.1 GB            346 s, 8.3 GB
+    sheet 300x150x3        14.5k      did not converge        1.0 s
+    sheet                  101k       35 s                    20 s, 1.6 GB
+    sheet, default mesh    211k       72 s, 1.0 GB            63 s, 3.7 GB
+    tube joint 25.4x1.6    63k / 141k 14 s / 43 s             4.8 s / 21 s, 1.9 GB
+    sheet 6 mm, 2 elements 300k       92 s, 1.4 GB            223 s, 7.9 GB
+    =====================  =========  ======================  ======================
+
+    Above 20,000 unknowns multigrid, except for walls one element thick (all corner nodes on the surface; bulky parts
+    40-70 %, the two-element sheet 78 %) while the direct solver needs at most a quarter of the RAM."""
+    from veltr.geometry import primitives as P
+    sheet, fix, load = _part(P.box((0.3, 0.15, 0.003), center=(0.15, 0, 0)), 0.008, wall_layers=0)
+    assert sheet.ndof > S.DIRECT_MAX_DOFS and sheet.thin_walled
+    assert sheet.solve_static(fix, load).summary["solver"]["method"] == "SuperLU direct"
+    block, fix, load = _part(P.box((0.2, 0.05, 0.05), center=(0.1, 0, 0)), 0.008)
+    assert block.ndof > 1.2 * S.DIRECT_MAX_DOFS and not block.thin_walled  # also counting only the unfixed ones
+    assert block.solve_static(fix, load).summary["solver"]["method"].startswith("pyamg")
+
+
+def test_when_multigrid_fails_the_direct_solver_takes_over(monkeypatch):
+    """Multigrid does not converge on this sheet; asked for automatically, the direct solver answers instead and the
+    run says so. Asked for explicitly, multigrid still fails."""
+    from veltr.geometry import primitives as P
+    sheet, fix, load = _part(P.box((0.3, 0.15, 0.003), center=(0.15, 0, 0)), 0.012, wall_layers=0)
+    monkeypatch.setattr(S, "auto_method", lambda n, thin: "amg")
+    monkeypatch.setattr(S, "AMG_MAXITER", 30)
+    info = sheet.solve_static(fix, load).summary["solver"]
+    assert info["method"] == "SuperLU direct" and "multigrid solver (pyamg AMG-CG) did not converge" in info["note"]
+    with pytest.raises(S.SolveError, match="did not converge"):
+        sheet.solve_static(fix, load, solver="amg")
 
 
 # ------------------------------------------------------------------ rounding floor
@@ -207,10 +261,12 @@ def test_a_thin_walled_tube_joint_solves_with_multigrid(tmp_path):
     m = gmsh_mesh([("tee", mesh)], size=h, order=2, size_min=0.2 * h, sizing="gmsh")  # the mesh it failed on
     model = S.SolidModel(m, [STEEL])
     assert model.ndof > S.DIRECT_MAX_DOFS
+    # "auto" factorises a joint this thin (test_auto_picks_the_solver_by_the_shape_of_the_part); multigrid is what
+    # it uses once the joint is too large for that, so ask for multigrid here
     r = model.solve_static([{"selection": {"kind": "plane", "point": [-0.15, 0, 0], "normal": [1, 0, 0]}},
                             {"selection": {"kind": "plane", "point": [0.15, 0, 0], "normal": [1, 0, 0]}}],
                            [{"type": "force", "selection": {"kind": "plane", "point": [0, 0, 0.15], "normal": [0, 0, 1]},
-                             "value": [500.0, 0, 0]}])
+                             "value": [500.0, 0, 0]}], solver="amg")
     info = r.summary["solver"]
     assert info["method"].startswith("pyamg") and info["relative_residual"] <= 1e-7
     assert r.summary["equilibrium"]["ok"]
