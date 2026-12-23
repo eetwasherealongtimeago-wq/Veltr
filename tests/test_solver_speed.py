@@ -115,3 +115,102 @@ def test_run_notes_name_the_fallback(tmp_path, monkeypatch):
         assert rec["checks"][0]["ok"] and "Jacobi-PCG" in rec["checks"][0]["detail"]
     finally:
         st.shutdown()
+
+
+# ------------------------------------------------------------------ rounding floor
+def _system(model):
+    K = model.stiffness()
+    f = model.load_vector(LOAD)
+    cd, _ = model.constrained_dofs(FIX)
+    free = np.setdiff1d(np.arange(model.ndof), cd)
+    return K[free][:, free].tocsr(), f[free], free
+
+
+def test_a_solve_that_reaches_its_target_is_unchanged(model):
+    """Following the solve only watches it: a multigrid solve that converges returns pyamg's own answer."""
+    import pyamg
+    A, b, free = _system(model)
+    np.random.seed(7)  # pyamg estimates spectral radii from a random start vector
+    x, info = S.linear_solve(A, b, method="amg", coords=model.mesh.nodes, free=free)
+    assert info["stopped"] == "converged"
+    np.random.seed(7)
+    ml = pyamg.smoothed_aggregation_solver(A, B=S.rigid_body_modes(model.mesh.nodes)[free], max_coarse=500)
+    x0 = ml.solve(b, tol=1e-9, accel="cg", maxiter=S.AMG_MAXITER)
+    assert np.abs(x - x0).max() <= 1e-12 * np.abs(x0).max()
+
+
+def test_the_best_iterate_is_kept_when_the_residual_drifts_back_up():
+    """CG can reach a rounding floor above its target and drift up from it (a thin-walled tube joint went from 1e-8
+    to 1e-4 by iteration 400); the best iterate is the answer, and the solve stops once it stops improving."""
+    import scipy.sparse as sp
+    A, b = sp.identity(4, format="csr"), np.ones(4)
+    best = S._Best(A, b, every=1, stall=3)
+    seq = [1e-1, 1e-3, 1e-7, 1e-8, 2e-8, 1e-7, 1e-5]
+    with pytest.raises(S._Stalled):
+        for r in seq:
+            best.step((1 - r) * b)
+    assert best.k == 7  # stopped three iterations after the last halving
+    x, rr, k, how = best.result(None, converged=False)
+    assert how == "best iterate" and k == 4 and rr == pytest.approx(1e-8, rel=1e-6)
+    assert np.allclose(x, (1 - 1e-8) * b)
+
+
+def test_a_drift_above_the_limit_does_not_stop_the_solve_early():
+    import scipy.sparse as sp
+    best = S._Best(sp.identity(2, format="csr"), np.ones(2), every=1, stall=2)
+    for r in [1e-1, 1e-3, 1e-3, 1e-3, 1e-3]:  # stalled, but nothing acceptable yet: keep iterating
+        best.step((1 - r) * np.ones(2))
+    assert best.rr > S.RESIDUAL_LIMIT
+
+
+@pytest.mark.parametrize("method", ["amg", "cg"])
+def test_a_target_below_rounding_still_gives_an_accepted_answer(model, direct, method):
+    A, b, free = _system(model)
+    x, info = S.linear_solve(A, b, method=method, coords=model.mesh.nodes, free=free, tol=1e-18)
+    assert info["stopped"] != "converged" and info["relative_residual"] <= S.RESIDUAL_LIMIT
+    u = np.zeros(model.ndof)
+    u[free] = x
+    assert np.abs(u.reshape(-1, 3) - direct.displacement).max() <= 1e-6 * np.abs(direct.displacement).max()
+
+
+def _tube_tee(path, od=0.0254, wall=0.0016, length=0.3, branch=0.15):
+    """A sealed-off thin-walled tube T-joint (25.4 x 1.6 mm), written as STL by Gmsh's OpenCASCADE kernel."""
+    import gmsh
+    gmsh.initialize()
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        o = gmsh.model.occ
+        a = o.addCylinder(-length / 2, 0, 0, length, 0, 0, od / 2)
+        c = o.addCylinder(0, 0, 0, 0, 0, branch, od / 2)
+        ai = o.addCylinder(-length / 2 - 0.01, 0, 0, length + 0.02, 0, 0, od / 2 - wall)
+        ci = o.addCylinder(0, 0, 0, 0, 0, branch + 0.01, od / 2 - wall)
+        outer, _ = o.fuse([(3, a)], [(3, c)])
+        inner, _ = o.fuse([(3, ai)], [(3, ci)])
+        o.cut(outer, inner)
+        o.synchronize()
+        gmsh.option.setNumber("Mesh.MeshSizeMax", 0.004)
+        gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 36)
+        gmsh.model.mesh.generate(2)
+        gmsh.write(str(path))
+    finally:
+        gmsh.finalize()
+
+
+@pytest.mark.slow
+def test_a_thin_walled_tube_joint_solves_with_multigrid(tmp_path):
+    """The case that failed: 290k unknowns, multigrid reaches about 1e-8 and drifted back up to 1e-4."""
+    from veltr.geometry import io
+    from veltr.meshing.tet import gmsh_mesh
+    _tube_tee(tmp_path / "tee.stl")
+    mesh = io.load(str(tmp_path / "tee.stl"), unit="m").components[0].mesh
+    h = mesh.diagonal / 30
+    m = gmsh_mesh([("tee", mesh)], size=h, order=2, size_min=0.2 * h)
+    model = S.SolidModel(m, [STEEL])
+    assert model.ndof > S.DIRECT_MAX_DOFS
+    r = model.solve_static([{"selection": {"kind": "plane", "point": [-0.15, 0, 0], "normal": [1, 0, 0]}},
+                            {"selection": {"kind": "plane", "point": [0.15, 0, 0], "normal": [1, 0, 0]}}],
+                           [{"type": "force", "selection": {"kind": "plane", "point": [0, 0, 0.15], "normal": [0, 0, 1]},
+                             "value": [500.0, 0, 0]}])
+    info = r.summary["solver"]
+    assert info["method"].startswith("pyamg") and info["relative_residual"] <= 1e-7
+    assert r.summary["equilibrium"]["ok"]

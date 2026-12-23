@@ -584,6 +584,52 @@ class _Progress:
         self.cb(frac, f"Solving {self.n:,} equations ({self.label}): iteration {k:,}{res}")
 
 
+class _Stalled(Exception):
+    pass
+
+
+class _Best:
+    """Follows an iterative solve: keeps the iterate with the lowest true residual |A x - b| / |b| (checked every
+    `every` iterations) and stops the solve once that has stopped improving after meeting RESIDUAL_LIMIT.
+
+    CG reaches a floor set by rounding, about 1e-8 for a thin-walled quadratic mesh, below the 1e-9 target, and
+    can then drift back up (to 1e-4 on a tube joint by iteration 400). Without this the last, drifted iterate was
+    returned."""
+
+    def __init__(self, A, b, every: int, stall: int):
+        self.A, self.b, self.every, self.stall = A, b, every, stall
+        self.nb = max(float(np.linalg.norm(b)), 1e-300)
+        self.k, self.rr, self.x, self.k_best = 0, float("inf"), None, 0
+        self.mark_rr, self.mark_k = float("inf"), 0
+        self.last_rr = None
+
+    def residual(self, x) -> float:
+        r = float(np.linalg.norm(self.b - self.A @ x)) / self.nb
+        return r if np.isfinite(r) else float("inf")
+
+    def step(self, x) -> None:
+        self.k += 1
+        if self.k % self.every:
+            return
+        rr = self.last_rr = self.residual(x)
+        if rr < self.rr:
+            self.rr, self.x, self.k_best = rr, x.copy(), self.k
+        if rr < 0.5 * self.mark_rr:
+            self.mark_rr, self.mark_k = rr, self.k
+        elif self.k - self.mark_k >= self.stall and self.rr <= RESIDUAL_LIMIT:
+            raise _Stalled()
+
+    def result(self, x, converged: bool):
+        """(x, relative residual, iteration, how it stopped): the solver's own answer when it converged, otherwise the
+        better of its last iterate and the best one seen."""
+        if converged and x is not None:
+            return x, self.residual(x), self.k, "converged"
+        rr = self.residual(x) if x is not None else float("inf")
+        if self.x is not None and self.rr < rr:
+            return self.x, self.rr, self.k_best, "best iterate"
+        return x, rr, self.k, "last iterate"
+
+
 def _direct_seconds(n: int) -> float:
     """Rough SuperLU time for tet10 elasticity (measured on a 4-core machine): only to move the progress bar."""
     return max(1.0, 4.0 * (n / 14_000) ** 1.7)
@@ -618,9 +664,10 @@ def linear_solve(A, b, method: str = "auto", coords=None, free=None, tol: float 
     """Solve SPD system. auto: direct below DIRECT_MAX_DOFS unknowns, AMG-CG above (Jacobi-CG if pyamg is missing).
 
     progress(fraction, message), optional, is called during the solve (iterations and residual for iterative
-    methods, time spent for direct ones); it may raise to stop the solve. Raises SolveError when an iterative method
-    stops before its tolerance, or when any method returns an answer whose relative residual |A x - b| / |b| exceeds
-    RESIDUAL_LIMIT. The returned info carries the method, iterations (for iterative methods) and that residual."""
+    methods, time spent for direct ones); it may raise to stop the solve. Iterative methods aim for `tol`; when
+    rounding stops them short of it, the best iterate is kept (see _Best). Raises SolveError when the answer's
+    relative residual |A x - b| / |b| exceeds RESIDUAL_LIMIT, whatever the method. The returned info carries the
+    method, iterations (for iterative methods), how an iterative solve stopped, and that residual."""
     n = A.shape[0]
     auto = method == "auto"
     if auto:
@@ -645,36 +692,48 @@ def linear_solve(A, b, method: str = "auto", coords=None, free=None, tol: float 
             res = []
             maxiter = AMG_MAXITER
             rep = _Progress(progress, n, tol, "multigrid")
-            x = ml.solve(b, tol=tol, accel="cg", maxiter=maxiter, residuals=res,
-                         callback=lambda _x: rep.iteration(len(res) - 1, res[-1] / max(res[0], 1e-300) if res else None))
-            it = max(len(res) - 1, 0)
-            info = {"method": "pyamg SA-AMG + CG", "iterations": it, "residual": float(res[-1] / max(res[0], 1e-300))}
-            rr = _relative_residual(A, x, b)
-            if it >= maxiter and info["residual"] > tol:
-                raise SolveError(f"The multigrid solver (pyamg AMG-CG) did not converge: after {it} iterations the "
-                                 f"remaining error (relative residual) is {rr:.1e}, against a target of {tol:.0e}. "
-                                 + _advice("amg"))
+            best = _Best(A, b, every=5, stall=50)
+
+            def _step(xk):
+                best.step(xk)
+                rep.iteration(best.k, best.last_rr if best.last_rr is not None else
+                              (res[-1] / max(res[0], 1e-300) if res else None))
+            x = None
+            try:
+                x = ml.solve(b, tol=tol, accel="cg", maxiter=maxiter, residuals=res, callback=_step)
+            except _Stalled:
+                pass
+            converged = x is not None and len(res) > 0 and res[-1] <= tol * max(res[0], 1e-300)
+            x, rr, it, how = best.result(x, converged)
+            info = {"method": "pyamg SA-AMG + CG", "iterations": it, "stopped": how}
+            if rr > RESIDUAL_LIMIT:
+                raise SolveError(f"The multigrid solver (pyamg AMG-CG) did not converge: after {best.k} iterations the "
+                                 f"remaining error (relative residual) is {rr:.1e}; it must be at most "
+                                 f"{RESIDUAL_LIMIT:.0e}. " + _advice("amg"))
             return x, _accepted(info, rr, "amg")
     if method == "cg":
         d = A.diagonal()
         Mi = spla.LinearOperator(A.shape, matvec=lambda v: v / d)
-        count = [0]
         rep = _Progress(progress, n, tol, "Jacobi CG")
-        nb = max(float(np.linalg.norm(b)), 1e-300)
+        best = _Best(A, b, every=20, stall=1000)
 
-        def _count(xk):
-            count[0] += 1
-            if progress and count[0] % 20 == 0 and time.time() - rep.last >= 0.5:
-                rep.iteration(count[0], float(np.linalg.norm(b - A @ xk)) / nb)
+        def _step(xk):
+            best.step(xk)
+            if best.k % 20 == 0:
+                rep.iteration(best.k, best.last_rr)
         maxiter = CG_MAXITER
-        x, info = spla.cg(A, b, M=Mi, rtol=tol, maxiter=maxiter, callback=_count)
-        rr = _relative_residual(A, x, b)
-        if info != 0:
-            why = (f"stopped after {count[0]:,} iterations without converging" if info > 0
+        x, info = None, 1
+        try:
+            x, info = spla.cg(A, b, M=Mi, rtol=tol, maxiter=maxiter, callback=_step)
+        except _Stalled:
+            pass
+        x, rr, it, how = best.result(x, info == 0)
+        if rr > RESIDUAL_LIMIT:
+            why = (f"stopped after {best.k:,} iterations without converging" if info >= 0
                    else "broke down (the stiffness matrix is not positive definite: the part can probably move freely)")
             raise SolveError(f"The iterative solver (Jacobi-preconditioned CG) {why}: the remaining error (relative "
-                             f"residual) is {rr:.1e}, against a target of {tol:.0e}. " + _advice("cg"))
-        out = _accepted({"method": "Jacobi-PCG", "info": int(info), "iterations": count[0]}, rr, "cg")
+                             f"residual) is {rr:.1e}; it must be at most {RESIDUAL_LIMIT:.0e}. " + _advice("cg"))
+        out = _accepted({"method": "Jacobi-PCG", "info": int(info), "iterations": it, "stopped": how}, rr, "cg")
         return x, ({**out, "note": note} if note else out)
     try:
         import pypardiso  # type: ignore

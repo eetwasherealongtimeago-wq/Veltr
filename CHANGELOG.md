@@ -9,6 +9,10 @@
   Joints and tubes import from and export to CSV. Claude can build, import, export and read frames through three new
   MCP tools (set_tube_frame, import_frame_csv, export_frame_csv). New example project: Tube-frame chassis.
 
+- **Fix: multigrid on thin walls.** On a thin-walled tube T-joint (25.4 × 1.6 mm, 290,000 unknowns), multigrid
+  reached a residual of 1e-8 and then drifted back up, to 1e-4 by its 400th iteration. The last, drifted answer was
+  returned without a warning. Rounding sets that floor, above the 1e-9 target. Solves now keep their best answer
+  and stop once it stops improving. The tube joint solves in 86 s instead of 124 s, to a residual of 1e-8.
 - **Speed on big meshes.** The app now really includes pyamg (multigrid). It was installed for the build but could
   not be imported in the app, because PyInstaller left out the package metadata pyamg reads at import. So structural
   models above 150,000 unknowns fell back to the slow Jacobi-CG solver. Measured on a cantilever (4 cores): 159,000
