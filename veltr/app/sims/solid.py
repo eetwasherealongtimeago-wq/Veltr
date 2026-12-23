@@ -192,6 +192,21 @@ def _mesh_estimate(project, setup, p):
             "seconds": 5 + dof ** 1.3 * 2e-6}
 
 
+def _stage(rc, start: float, span: float):
+    """Progress callback for a solve that runs from start to start + span of the run; stops it when cancelled."""
+    def cb(frac: float, msg: str | None = None):
+        rc.progress(start + span * frac, msg)
+        if rc.cancelled():
+            from ..jobs import Cancelled
+            raise Cancelled()
+    return cb
+
+
+def _solver_notes(res) -> list[str]:
+    note = (res.summary.get("solver") or {}).get("note")
+    return [note] if note else []
+
+
 # ------------------------------------------------------------------ static
 def static_run(rc) -> RunOutput:
     from ...structural.fatigue import miner_life, rainflow, sn_curve_for, signed_von_mises
@@ -208,7 +223,7 @@ def static_run(rc) -> RunOutput:
         raise ValueError("add supports (fixed faces) so the part cannot move as a rigid body")
     if not loads:
         raise ValueError("add at least one load")
-    res = model.solve_static(supports, loads, progress=lambda f, s: rc.progress(0.35 + 0.55 * f, s))
+    res = model.solve_static(supports, loads, progress=_stage(rc, 0.35, 0.55))
     rc.progress(0.92, "Post-processing")
     fields = res.fields()
     metrics = structural_static(res, mats, rc.run["id"])
@@ -256,7 +271,7 @@ def static_run(rc) -> RunOutput:
     assumptions = list(res.assumptions) + [f"Volume mesh from the tessellated surface; element size {m.meta.get('element_size', 0):.4g} m."]
     return RunOutput(metrics=metrics, summary=summary, assumptions=assumptions, files=["surface.npz", "surface.json"],
                      insight_ctx=ctx, viewport={"surface": "surface.npz", "fields": surf["fields"], "default_field": "von_mises",
-                                                "deform": "displacement"},
+                                                "deform": "displacement"}, notes=_solver_notes(res),
                      checks=solver_check(res.summary.get("solver")) + equilibrium_check(res.summary.get("equilibrium")))
 
 
@@ -469,7 +484,7 @@ def thermostructural_run(rc) -> RunOutput:
     model = SolidModel(m, mats)
     res = model.solve_static(_remap_all(rc.setup.get("supports"), table), _remap_all(rc.setup.get("loads"), table),
                              temperature=th.temperature, t_ref=p["reference_temperature_c"] + 273.15,
-                             progress=lambda f, s: rc.progress(0.55 + 0.4 * f, s))
+                             progress=_stage(rc, 0.55, 0.4))
     metrics = structural_static(res, mats, rc.run["id"])
     metrics["max_temperature_C"] = Metric("max_temperature_C", float(th.temperature.max() - 273.15), "°C", "Maximum temperature",
                                           group="thermal", source={"solver": "Veltr FEM", "run": rc.run["id"]})
@@ -480,6 +495,7 @@ def thermostructural_run(rc) -> RunOutput:
                      files=["surface.npz", "surface.json"],
                      insight_ctx={"von_mises": res.von_mises, "max_stress_location": res.summary.get("max_von_mises_at")},
                      viewport={"surface": "surface.npz", "fields": surf["fields"], "default_field": "von_mises", "deform": "displacement"},
+                     notes=_solver_notes(res),
                      checks=solver_check(res.summary.get("solver")) + equilibrium_check(res.summary.get("equilibrium")))
 
 

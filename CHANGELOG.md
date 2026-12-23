@@ -9,6 +9,13 @@
   Joints and tubes import from and export to CSV. Claude can build, import, export and read frames through three new
   MCP tools (set_tube_frame, import_frame_csv, export_frame_csv). New example project: Tube-frame chassis.
 
+- **Speed on big meshes.** The app now really includes pyamg (multigrid). It was installed for the build but could
+  not be imported in the app, because PyInstaller left out the package metadata pyamg reads at import. So structural
+  models above 150,000 unknowns fell back to the slow Jacobi-CG solver. Measured on a cantilever (4 cores): 159,000
+  unknowns in 14 s instead of 38 s; 416,000 unknowns in 39 s with 2.3 GB. The app's self-test now runs a multigrid
+  solve, so a package without it fails its build. Without pyamg (from source), the run notes say which solver was
+  used. Every solve now reports progress: iterations and residual for iterative solvers, time spent for direct ones.
+  A long iterative solve can be cancelled.
 - **Solver safety.** A structural solve that did not finish now fails with a message saying so, instead of showing
   its numbers as a result. This covers an iterative solve that stops at its iteration limit (the Jacobi-CG fallback
   used to ignore it), and any solve whose answer does not satisfy the equations, such as a part the supports do not

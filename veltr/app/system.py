@@ -155,7 +155,8 @@ def solvers(refresh: bool = False) -> dict:
             res["calculix"] = {"available": False, "reason": str(e)}
         for mod, label, why in (("gmsh", "gmsh", "needed for STEP/IGES import and volume meshing of CAD (pip install gmsh)"),
                                 ("numba", "numba", "needed for the LBM CFD solver and fast kernels (pip install numba)"),
-                                ("pyamg", "pyamg", "optional algebraic multigrid for very large FEM models"),
+                                ("pyamg", "pyamg", "multigrid for structural models above 150,000 unknowns, which otherwise use the much slower "
+                                          "Jacobi-CG (included in the app; pip install pyamg)"),
                                 ("webview", "pywebview", "optional native window; the browser is used otherwise")):
             v = _module(mod)
             res[label] = {"available": bool(v), "version": v} if v else {"available": False, "reason": why}

@@ -9,7 +9,7 @@
 import os
 import sys
 
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules, copy_metadata
 
 ROOT = os.path.abspath(os.path.join(SPECPATH, ".."))  # noqa: F821 - SPECPATH is defined by PyInstaller
 sys.path.insert(0, ROOT)
@@ -21,6 +21,11 @@ ICON = {"win32": os.path.join(ICONS, "icon.ico"), "darwin": os.path.join(ICONS, 
 hidden = collect_submodules("veltr") + collect_submodules("uvicorn") + collect_submodules("websockets")
 hidden += ["multipart", "python_multipart", "webview"]
 datas = collect_data_files("veltr", excludes=["**/__pycache__/**", "**/*.pyc"])
+# pyamg (multigrid for large structural models) reads its own version from its package metadata when imported, so
+# without the metadata `import pyamg` fails in the app and large models fall back to the slow Jacobi-CG solver.
+hidden += [m for m in collect_submodules("pyamg") if ".tests" not in m and "._tools" not in m and "._shared.testing" not in m]
+hidden += ["pyamg._tools._tester"]
+datas += copy_metadata("pyamg")
 binaries = []
 try:  # SDL2 for wheels, pedals and controllers: PySDL2 and the core SDL2 library from pysdl2-dll (not its image,
     # sound and font libraries, which Veltr does not use)

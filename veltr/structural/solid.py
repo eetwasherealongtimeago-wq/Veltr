@@ -342,7 +342,8 @@ class SolidModel:
         Kff = K[free][:, free]
         if progress:
             progress(0.25, f"Solving {len(free):,} equations")
-        uf, info = linear_solve(Kff, rhs, method=solver, coords=self.mesh.nodes, free=free)
+        uf, info = linear_solve(Kff, rhs, method=solver, coords=self.mesh.nodes, free=free,
+                                progress=(lambda fr, msg: progress(0.25 + 0.55 * fr, msg)) if progress else None)
         u[free] = uf
         if progress:
             progress(0.8, "Recovering stresses")
@@ -562,27 +563,90 @@ def _relative_residual(A, x, b) -> float:
     return float(np.linalg.norm(A @ x - b)) / nb if nb > 0 else float(np.linalg.norm(A @ x))
 
 
-def linear_solve(A, b, method: str = "auto", coords=None, free=None, tol: float = 1e-9):
-    """Solve SPD system. auto: direct below ~150k dofs, AMG-CG above (if pyamg installed).
+class _Progress:
+    """Throttled progress reports from inside a solve: progress(fraction of the solve, message)."""
 
-    Raises SolveError when an iterative method stops before its tolerance, or when any method returns an answer whose
-    relative residual |A x - b| / |b| exceeds RESIDUAL_LIMIT. The returned info carries the method, iterations (for
-    iterative methods) and that residual."""
+    def __init__(self, cb, n: int, tol: float, label: str):
+        self.cb, self.n, self.tol, self.label = cb, n, tol, label
+        self.last = 0.0
+
+    def iteration(self, k: int, rel_residual: float | None):
+        if not self.cb:
+            return
+        now = time.time()
+        if now - self.last < 0.5:
+            return
+        self.last = now
+        frac = 0.0
+        if rel_residual is not None and rel_residual > 0:
+            frac = min(max(np.log(1.0 / rel_residual) / np.log(1.0 / self.tol), 0.0), 0.99)
+        res = f", residual {rel_residual:.1e}" if rel_residual is not None else ""
+        self.cb(frac, f"Solving {self.n:,} equations ({self.label}): iteration {k:,}{res}")
+
+
+def _direct_seconds(n: int) -> float:
+    """Rough SuperLU time for tet10 elasticity (measured on a 4-core machine): only to move the progress bar."""
+    return max(1.0, 4.0 * (n / 14_000) ** 1.7)
+
+
+def _with_heartbeat(fn, cb, n: int, label: str):
+    """Run fn() (a direct solve, which reports nothing itself) while reporting the time spent every second."""
+    if not cb:
+        return fn()
+    import threading
+
+    done = threading.Event()
+    est = _direct_seconds(n)
+    t0 = time.time()
+
+    def beat():
+        while not done.wait(1.0):
+            el = time.time() - t0
+            try:
+                cb(min(0.9, el / est), f"Solving {n:,} equations ({label}): {el:.0f} s")
+            except Exception:  # a report must never break the solve
+                pass
+    th = threading.Thread(target=beat, daemon=True)
+    th.start()
+    try:
+        return fn()
+    finally:
+        done.set()
+
+
+def linear_solve(A, b, method: str = "auto", coords=None, free=None, tol: float = 1e-9, progress=None):
+    """Solve SPD system. auto: direct below DIRECT_MAX_DOFS unknowns, AMG-CG above (Jacobi-CG if pyamg is missing).
+
+    progress(fraction, message), optional, is called during the solve (iterations and residual for iterative
+    methods, time spent for direct ones); it may raise to stop the solve. Raises SolveError when an iterative method
+    stops before its tolerance, or when any method returns an answer whose relative residual |A x - b| / |b| exceeds
+    RESIDUAL_LIMIT. The returned info carries the method, iterations (for iterative methods) and that residual."""
     n = A.shape[0]
-    if method == "auto":
+    auto = method == "auto"
+    if auto:
         method = "direct" if n < DIRECT_MAX_DOFS else "amg"
+    note = None
     if method == "amg":
         try:
             import pyamg
-
+        except ImportError:
+            method = "cg"
+            if auto:
+                note = (f"pyamg is not installed, so this model ({n:,} unknowns) was solved with the slower "
+                        "Jacobi-preconditioned CG. The Veltr app includes pyamg; from source, pip install pyamg.")
+        else:
             Bm = None
             if coords is not None and free is not None:
                 Bfull = rigid_body_modes(coords)
                 Bm = Bfull[free]
+            if progress:
+                progress(0.0, f"Solving {n:,} equations (multigrid): building the hierarchy")
             ml = pyamg.smoothed_aggregation_solver(A.tocsr(), B=Bm, max_coarse=500)
             res = []
             maxiter = AMG_MAXITER
-            x = ml.solve(b, tol=tol, accel="cg", maxiter=maxiter, residuals=res)
+            rep = _Progress(progress, n, tol, "multigrid")
+            x = ml.solve(b, tol=tol, accel="cg", maxiter=maxiter, residuals=res,
+                         callback=lambda _x: rep.iteration(len(res) - 1, res[-1] / max(res[0], 1e-300) if res else None))
             it = max(len(res) - 1, 0)
             info = {"method": "pyamg SA-AMG + CG", "iterations": it, "residual": float(res[-1] / max(res[0], 1e-300))}
             rr = _relative_residual(A, x, b)
@@ -591,15 +655,17 @@ def linear_solve(A, b, method: str = "auto", coords=None, free=None, tol: float 
                                  f"remaining error (relative residual) is {rr:.1e}, against a target of {tol:.0e}. "
                                  + _advice("amg"))
             return x, _accepted(info, rr, "amg")
-        except ImportError:
-            method = "cg"
     if method == "cg":
         d = A.diagonal()
         Mi = spla.LinearOperator(A.shape, matvec=lambda v: v / d)
         count = [0]
+        rep = _Progress(progress, n, tol, "Jacobi CG")
+        nb = max(float(np.linalg.norm(b)), 1e-300)
 
-        def _count(_):
+        def _count(xk):
             count[0] += 1
+            if progress and count[0] % 20 == 0 and time.time() - rep.last >= 0.5:
+                rep.iteration(count[0], float(np.linalg.norm(b - A @ xk)) / nb)
         maxiter = CG_MAXITER
         x, info = spla.cg(A, b, M=Mi, rtol=tol, maxiter=maxiter, callback=_count)
         rr = _relative_residual(A, x, b)
@@ -608,19 +674,22 @@ def linear_solve(A, b, method: str = "auto", coords=None, free=None, tol: float 
                    else "broke down (the stiffness matrix is not positive definite: the part can probably move freely)")
             raise SolveError(f"The iterative solver (Jacobi-preconditioned CG) {why}: the remaining error (relative "
                              f"residual) is {rr:.1e}, against a target of {tol:.0e}. " + _advice("cg"))
-        return x, _accepted({"method": "Jacobi-PCG", "info": int(info), "iterations": count[0]}, rr, "cg")
+        out = _accepted({"method": "Jacobi-PCG", "info": int(info), "iterations": count[0]}, rr, "cg")
+        return x, ({**out, "note": note} if note else out)
     try:
         import pypardiso  # type: ignore
 
-        x = pypardiso.spsolve(A.tocsr(), b)
+        x = _with_heartbeat(lambda: pypardiso.spsolve(A.tocsr(), b), progress, n, "direct, PARDISO")
         return x, _accepted({"method": "PARDISO (MKL)"}, _relative_residual(A, x, b))
     except ImportError:
         pass
     import warnings
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", spla.MatrixRankWarning)
-        x = spla.spsolve(A.tocsc(), b)
+    def _superlu():
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", spla.MatrixRankWarning)
+            return spla.spsolve(A.tocsc(), b)
+    x = _with_heartbeat(_superlu, progress, n, "direct")
     return x, _accepted({"method": "SuperLU direct"}, _relative_residual(A, x, b))
 
 
