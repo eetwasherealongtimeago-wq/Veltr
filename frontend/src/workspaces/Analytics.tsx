@@ -753,6 +753,20 @@ function AnalyticsInspector() {
               </Section>
             );
           })}
+          {!!run.checks?.length && (
+            <Section title="Checks">
+              <div className="stack" style={{ gap: 6 }}>
+                {run.checks.map((c) => (
+                  <div key={c.name} className="check-row" title={c.detail}>
+                    <span className={c.ok ? "good" : "critical"}><Icon name={c.ok ? "check" : "warn"} size={13} title={c.ok ? "Passed" : "Failed"} /></span>
+                    <span className="check-name">{c.name}</span>
+                    <span className="v">{c.value}</span>
+                    <span className="hint check-limit">{c.ok ? "passed" : "failed"}, {c.limit}</span>
+                  </div>
+                ))}
+              </div>
+            </Section>
+          )}
           {conv && (
             <Section title="Convergence">
               <ConvergenceView c={conv} />

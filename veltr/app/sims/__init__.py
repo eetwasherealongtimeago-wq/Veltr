@@ -242,6 +242,39 @@ class RunOutput:
     insight_ctx: dict = field(default_factory=dict)
     status: str = "done"  # done | partial (time budget / cancelled with usable data)
     notes: list = field(default_factory=list)
+    checks: list = field(default_factory=list)  # [{name, ok, value, limit, detail}] shown with the results
+
+
+def _pct(x: float) -> str:
+    v = x * 100
+    return "0 %" if v == 0 else f"{v:.2g} %" if v >= 0.01 else f"{v:.1e} %"
+
+
+def equilibrium_check(eq: dict | None, what: str = "") -> list[dict]:
+    """The reaction-balance check of a static solve (solid.equilibrium) as a results check."""
+    if not eq:
+        return []
+    fa, fr = eq["applied_force_N"], eq["reaction_force_N"]
+    vec = lambda v: "(" + ", ".join(f"{x:.4g}" for x in v) + ")"  # noqa: E731
+    return [{"name": "Reactions balance the loads" + (f" ({what})" if what else ""), "ok": bool(eq["ok"]),
+             "value": _pct(eq["relative"]) + " out of balance", "limit": f"at most {_pct(eq['tolerance'])}",
+             "detail": f"Applied force {vec(fa)} N, support reactions {vec(fr)} N. Out of balance: force "
+                       f"{_pct(eq['relative_force'])} of the applied load, moment {_pct(eq['relative_moment'])} of the "
+                       "applied moment (about the centroid)."}]
+
+
+def solver_check(info: dict | None, what: str = "") -> list[dict]:
+    """The linear solve's convergence (solid.linear_solve info) as a results check."""
+    if not info or info.get("relative_residual") is None:
+        return []
+    from ...structural.solid import RESIDUAL_LIMIT
+    how = info.get("method", "")
+    if info.get("iterations") is not None:
+        how += f", {info['iterations']:,} iterations"
+    return [{"name": "Equations solved" + (f" ({what})" if what else ""), "ok": info["relative_residual"] <= RESIDUAL_LIMIT,
+             "value": f"residual {info['relative_residual']:.1e}", "limit": f"at most {RESIDUAL_LIMIT:.0e}",
+             "detail": f"{how}. The residual is |K u − f| / |f|: how far the displacements are from satisfying the "
+                       "stiffness equations."}]
 
 
 def estimate(project, setup: dict) -> dict:
@@ -300,7 +333,8 @@ def execute(project, setup: dict, run: dict, job, settings: dict, cache=None) ->
         ins = []
         out.notes.append(f"Insight rules failed: {e}")
     result = {"run_id": rid, "metrics": md, "summary": out.summary, "assumptions": out.assumptions, "files": out.files,
-              "charts": out.charts, "viewport": out.viewport, "insights": ins, "notes": out.notes, "params": params,
+              "charts": out.charts, "viewport": out.viewport, "insights": ins, "notes": out.notes, "checks": out.checks,
+              "params": params,
               "preset": setup.get("preset") or "standard", "fidelity_note": st.preset_notes.get(setup.get("preset") or "standard"),
               "solver": st.solver, "validation": st.validation, "sim_status": st.status, "duration_s": time.time() - t0}
     result["headline"] = _headline(project, setup, md, rid)

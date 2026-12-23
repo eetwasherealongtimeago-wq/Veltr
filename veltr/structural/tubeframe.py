@@ -22,6 +22,7 @@ import numpy as np
 
 from .frame import ASSUMPTIONS as FRAME_ASSUMPTIONS
 from .frame import Frame, section_properties, torsional_stiffness
+from .solid import equilibrium
 
 UNITS = {"m": 1.0, "cm": 1e-2, "mm": 1e-3, "in": 0.0254}
 DOFS = ("x", "y", "z", "rx", "ry", "rz")
@@ -386,9 +387,13 @@ def analyse(desc: dict, materials: dict, n_sub: int = 4, self_weight: bool = Fal
         f = fr.load_vector(lds).reshape(-1, 6)
         R = st["reactions"]
         sup_nodes = sorted({s["node"] for s in sup})
+        eq = equilibrium(fr.nodes, f[:, :3], R[:, :3], f[:, 3:], R[:, 3:])
+        if not eq["ok"]:
+            raise FrameError(f"The support reactions do not balance the loads ({eq['relative'] * 100:.3g} % out of "
+                             "balance): the solve is not trustworthy. Fix more joint directions or brace the frame.")
         out["static"] = {"max_displacement_m": float(np.linalg.norm(disp[:, :3], axis=1).max()),
                          "applied_force_N": f[:, :3].sum(0).tolist(), "reaction_force_N": R[sup_nodes, :3].sum(0).tolist(),
-                         "strain_energy_J": st["summary"]["strain_energy"],
+                         "strain_energy_J": st["summary"]["strain_energy"], "equilibrium": eq,
                          "reactions": [{"joint": fr.node_names[n], "force_N": R[n, :3].tolist(), "moment_Nm": R[n, 3:].tolist()}
                                        for n in sup_nodes]}
         if self_weight:
@@ -416,7 +421,7 @@ def analyse(desc: dict, materials: dict, n_sub: int = 4, self_weight: bool = Fal
         share = energy / max(energy.sum(), 1e-300)
         out["torsion"] = {"stiffness_Nm_per_deg": res["stiffness_Nm_per_deg"], "twist_deg": res["twist_deg"],
                           "torque_Nm": tt["torque_Nm"], "specific_stiffness": res["specific_stiffness"],
-                          "joints": {k: tt[k] for k in TEST_JOINTS},
+                          "joints": {k: tt[k] for k in TEST_JOINTS}, "equilibrium": res["equilibrium"],
                           "max_displacement_m": float(np.linalg.norm(res["static"]["displacement"][:, :3], axis=1).max())}
         if members is None:
             disp = res["static"]["displacement"]
@@ -464,6 +469,22 @@ def _torsion(fr: Frame, nodes: list[int], torque: float) -> dict:
         res = torsional_stiffness(fr, *nodes, torque=torque)
     if not np.isfinite(res["stiffness_Nm_per_deg"]) or not np.all(np.isfinite(res["static"]["u"])):
         raise FrameError("The torsion test found a mechanism: the frame twists without bending a tube. Brace it.")
+    # the same loads as frame.torsional_stiffness: a vertical couple at the front mounts
+    fl, fr_, _, _ = nodes
+    F = torque / abs(fr.nodes[fl, 1] - fr.nodes[fr_, 1])
+    f = fr.load_vector([{"type": "nodal", "node": fl, "force": [0, 0, F]},
+                        {"type": "nodal", "node": fr_, "force": [0, 0, -F]}])
+    u = res["static"]["u"]
+    work, energy = 0.5 * float(f @ u), float(_element_energy(fr, u).sum())
+    if abs(work - energy) > 1e-3 * max(abs(work), abs(energy), 1e-300):
+        raise FrameError("The torsion test found a mechanism: the frame twists without bending a tube. Brace it.")
+    # reactions include the front pivot (a penalty constraint), so K u - f over all joints
+    R = res["static"]["reactions"]
+    f6 = f.reshape(-1, 6)
+    res["equilibrium"] = equilibrium(fr.nodes, f6[:, :3], R[:, :3], f6[:, 3:], R[:, 3:])
+    if not res["equilibrium"]["ok"]:
+        raise FrameError("The torsion test reactions do not balance the applied torque: the solve is not trustworthy. "
+                         "Brace the frame.")
     return res
 
 

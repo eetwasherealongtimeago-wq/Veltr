@@ -129,6 +129,11 @@ Limitations:
 
 Example project `beam`: tip deflection 0.383 mm against 0.381 mm by hand calculation (bending plus shear).
 
+Every static solve (solid and tube frame) is checked before its result is kept: the relative residual |K u − f| / |f|
+must be at most 1e-6, an iterative solve must reach its own tolerance (1e-9) within its iteration limit, and the
+support reactions must balance the applied loads within 1 % in force and in moment. A solve that fails a check fails
+the run with the reason; the passed checks are shown with the result (`tests/test_solver_safety.py`).
+
 Tube frames are beam models: joints are rigid, every tube is a round tube of constant section, and local effects at
 the welds (joint flexibility, stress concentration, local wall buckling) are not modelled. The per-tube buckling
 factor is the Euler load of the tube as a pinned column (times the effective-length factor you set) over its

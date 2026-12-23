@@ -17,7 +17,7 @@ from ...analytics.metrics import Metric, modal, structural_static
 from ...meshing.tet import SolidMesh
 from ..paths import jsonable
 from ..results import chart, write_surface
-from . import Param, RunOutput, SimType, register
+from . import Param, RunOutput, SimType, equilibrium_check, register, solver_check
 
 # ------------------------------------------------------------------ mesh cache
 MESH_PARAMS = ("element_size", "element_order", "size_min_fraction", "refinements")
@@ -256,7 +256,8 @@ def static_run(rc) -> RunOutput:
     assumptions = list(res.assumptions) + [f"Volume mesh from the tessellated surface; element size {m.meta.get('element_size', 0):.4g} m."]
     return RunOutput(metrics=metrics, summary=summary, assumptions=assumptions, files=["surface.npz", "surface.json"],
                      insight_ctx=ctx, viewport={"surface": "surface.npz", "fields": surf["fields"], "default_field": "von_mises",
-                                                "deform": "displacement"})
+                                                "deform": "displacement"},
+                     checks=solver_check(res.summary.get("solver")) + equilibrium_check(res.summary.get("equilibrium")))
 
 
 register(SimType(
@@ -332,9 +333,11 @@ def buckling_run(rc) -> RunOutput:
     shapes = np.asarray(res.shapes)
     surf = write_surface(rc.path("surface.npz"), _surface(m, {f"mode{i + 1}_magnitude": np.linalg.norm(s, axis=1) for i, s in enumerate(shapes)},
                                                           modes=shapes))
+    pre = res.summary.get("prestress") or {}
     return RunOutput(metrics=metrics, summary={**res.summary, "mesh": {**m.summary(), **minfo}}, assumptions=list(res.assumptions),
                      files=["surface.npz", "surface.json"], insight_ctx={"buckling_factor": float(lf[0]) if len(lf) else None},
-                     viewport={"surface": "surface.npz", "fields": surf["fields"], "default_field": "mode1_magnitude", "modes": len(shapes)})
+                     viewport={"surface": "surface.npz", "fields": surf["fields"], "default_field": "mode1_magnitude", "modes": len(shapes)},
+                     checks=solver_check(pre.get("solver"), "load case") + equilibrium_check(pre.get("equilibrium"), "load case"))
 
 
 register(SimType(
@@ -476,7 +479,8 @@ def thermostructural_run(rc) -> RunOutput:
                      assumptions=list(res.assumptions) + list(th.assumptions) + ["One-way coupling: deformation does not change the heat flow."],
                      files=["surface.npz", "surface.json"],
                      insight_ctx={"von_mises": res.von_mises, "max_stress_location": res.summary.get("max_von_mises_at")},
-                     viewport={"surface": "surface.npz", "fields": surf["fields"], "default_field": "von_mises", "deform": "displacement"})
+                     viewport={"surface": "surface.npz", "fields": surf["fields"], "default_field": "von_mises", "deform": "displacement"},
+                     checks=solver_check(res.summary.get("solver")) + equilibrium_check(res.summary.get("equilibrium")))
 
 
 register(SimType(

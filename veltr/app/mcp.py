@@ -357,6 +357,8 @@ def _run_summary(rec: dict, chart: str | None = None, include_params: bool = Fal
     out["validation"] = rec.get("validation")
     out["fidelity_note"] = rec.get("fidelity_note")
     out["assumptions"] = rec.get("assumptions") or []
+    if rec.get("checks"):
+        out["checks"] = [{k: c.get(k) for k in ("name", "ok", "value", "limit")} for c in rec["checks"]]
     metrics = []
     for k, m in (rec.get("metrics") or {}).items():
         if not isinstance(m, dict):

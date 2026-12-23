@@ -6,7 +6,7 @@ import numpy as np
 
 from ...analytics.metrics import Metric
 from ..results import write_surface
-from . import Param, RunOutput, SimType, register
+from . import Param, RunOutput, SimType, equilibrium_check, register
 
 
 def frame_materials(project, desc: dict) -> dict:
@@ -100,7 +100,9 @@ def frame_run(rc) -> RunOutput:
     return RunOutput(metrics=metrics, summary=summary, assumptions=res["assumptions"], files=["surface.npz", "surface.json"],
                      insight_ctx=ctx, notes=notes,
                      viewport={"surface": "surface.npz", "fields": surf["fields"], "default_field": default, "deform": "displacement",
-                               "tubes": True})
+                               "tubes": True},
+                     checks=equilibrium_check((res.get("static") or {}).get("equilibrium"), "load case" if "torsion" in res else "")
+                     + equilibrium_check((res.get("torsion") or {}).get("equilibrium"), "torsion test"))
 
 
 register(SimType(

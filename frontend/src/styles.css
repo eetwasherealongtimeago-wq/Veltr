@@ -561,5 +561,10 @@ table.frame-table td { padding: 1px 4px; }
 table.frame-table input.cell, table.frame-table select { width: 100%; min-width: 56px; height: 24px; background: transparent; border-color: transparent; }
 table.frame-table input.cell:focus, table.frame-table select:focus, table.frame-table tr:hover input.cell { border-color: var(--line); background: var(--bg); }
 a.btn { text-decoration: none; }
+/* results checks (equations solved, reactions balance) */
+.check-row { display: grid; grid-template-columns: 16px 1fr auto; column-gap: 6px; align-items: baseline; font-size: var(--t-sm); }
+.check-row .check-limit { grid-column: 2 / 4; }
+.check-row .good { color: var(--good); display: flex; }
+.check-row .critical { color: var(--critical); display: flex; }
 a.btn.disabled { opacity: 0.45; pointer-events: none; }
 table.frame-table select { min-width: 92px; }

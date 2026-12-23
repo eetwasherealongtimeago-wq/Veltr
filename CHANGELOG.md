@@ -9,6 +9,12 @@
   Joints and tubes import from and export to CSV. Claude can build, import, export and read frames through three new
   MCP tools (set_tube_frame, import_frame_csv, export_frame_csv). New example project: Tube-frame chassis.
 
+- **Solver safety.** A structural solve that did not finish now fails with a message saying so, instead of showing
+  its numbers as a result. This covers an iterative solve that stops at its iteration limit (the Jacobi-CG fallback
+  used to ignore it), and any solve whose answer does not satisfy the equations, such as a part the supports do not
+  hold in every direction. Every static, thermal-stress, buckling and tube-frame result now shows a Checks section:
+  the equations' residual and that the support reactions balance the applied loads within 1 % (forces and moments).
+  The checks are also in reports and in what Claude reads.
 - **Fix: changed loads re-run.** Changing a setup's loads, supports, thermal conditions, analysed parts, reported
   object, probes or hardpoints now marks its earlier runs out of date, and the next run computes instead of reusing
   the stored result. Before, such a run could return the result of the old loads from the cache. Existing structural,

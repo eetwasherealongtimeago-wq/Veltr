@@ -349,6 +349,11 @@ class SolidModel:
         react = K @ u - f
         R = react.reshape(-1, 3)
         res_nodes = np.unique(cd // 3)
+        Rs = np.zeros_like(R)
+        Rs[res_nodes] = R[res_nodes]
+        eq = equilibrium(self.mesh.nodes, f.reshape(-1, 3), Rs)
+        if not eq["ok"]:
+            raise SolveError(equilibrium_error(eq))
         stress_q = self.stress_at_quadrature(u, temperature, t_ref)
         nodal = self.nodal_stress(u, temperature, t_ref)
         vm = von_mises(nodal)
@@ -371,6 +376,7 @@ class SolidModel:
             "mass": self.total_mass(),
             "dofs": int(self.ndof), "free_dofs": int(len(free)), "elements": int(self.mesh.n_elements),
             "solver": info, "solve_time_s": time.time() - t0,
+            "equilibrium": eq,
         }
         if progress:
             progress(1.0, "Done")
@@ -494,7 +500,8 @@ class SolidModel:
         for i in range(len(lf)):
             shapes[i] /= np.abs(shapes[i]).max() or 1.0
         summary = {"load_factors": lf.tolist(), "critical_load_factor": float(lf[0]) if len(lf) else None,
-                   "solve_time_s": time.time() - t0}
+                   "solve_time_s": time.time() - t0,
+                   "prestress": {"solver": st.summary["solver"], "equilibrium": st.summary["equilibrium"]}}
         if progress:
             progress(1.0, "Done")
         return BucklingResult(lf, shapes.reshape(len(lf), -1, 3), summary)
@@ -528,11 +535,42 @@ def rigid_body_modes(coords: np.ndarray) -> np.ndarray:
     return B
 
 
+class SolveError(RuntimeError):
+    """A linear solve that did not produce a usable answer (not converged, or the equations are not satisfied)."""
+
+
+DIRECT_MAX_DOFS = 150_000  # "auto" uses the direct solver below this many unknowns
+AMG_MAXITER = 400
+CG_MAXITER = 20_000
+RESIDUAL_LIMIT = 1e-6  # relative residual |A x - b| / |b| above which a solution is refused, whatever the method
+EQUILIBRIUM_TOL = 0.01  # support reactions must balance the applied loads within 1 %
+
+def _advice(method: str) -> str:
+    out = ("The displacements and stresses would be wrong, so no result was kept. Check that the supports hold the "
+           "part in every direction and that every part is connected")
+    if method == "cg":
+        return out + "; for a very large model, install pyamg (multigrid) or use a coarser mesh (larger element size)."
+    if method == "amg":
+        return out + "; or use a coarser mesh (larger element size)."
+    return out + "."
+
+
+def _relative_residual(A, x, b) -> float:
+    nb = float(np.linalg.norm(b))
+    if not np.all(np.isfinite(x)):
+        return float("inf")
+    return float(np.linalg.norm(A @ x - b)) / nb if nb > 0 else float(np.linalg.norm(A @ x))
+
+
 def linear_solve(A, b, method: str = "auto", coords=None, free=None, tol: float = 1e-9):
-    """Solve SPD system. auto: direct below ~150k dofs, AMG-CG above (if pyamg installed)."""
+    """Solve SPD system. auto: direct below ~150k dofs, AMG-CG above (if pyamg installed).
+
+    Raises SolveError when an iterative method stops before its tolerance, or when any method returns an answer whose
+    relative residual |A x - b| / |b| exceeds RESIDUAL_LIMIT. The returned info carries the method, iterations (for
+    iterative methods) and that residual."""
     n = A.shape[0]
     if method == "auto":
-        method = "direct" if n < 150_000 else "amg"
+        method = "direct" if n < DIRECT_MAX_DOFS else "amg"
     if method == "amg":
         try:
             import pyamg
@@ -543,20 +581,96 @@ def linear_solve(A, b, method: str = "auto", coords=None, free=None, tol: float 
                 Bm = Bfull[free]
             ml = pyamg.smoothed_aggregation_solver(A.tocsr(), B=Bm, max_coarse=500)
             res = []
-            x = ml.solve(b, tol=tol, accel="cg", maxiter=400, residuals=res)
-            return x, {"method": "pyamg SA-AMG + CG", "iterations": len(res), "residual": float(res[-1] / max(res[0], 1e-300))}
+            maxiter = AMG_MAXITER
+            x = ml.solve(b, tol=tol, accel="cg", maxiter=maxiter, residuals=res)
+            it = max(len(res) - 1, 0)
+            info = {"method": "pyamg SA-AMG + CG", "iterations": it, "residual": float(res[-1] / max(res[0], 1e-300))}
+            rr = _relative_residual(A, x, b)
+            if it >= maxiter and info["residual"] > tol:
+                raise SolveError(f"The multigrid solver (pyamg AMG-CG) did not converge: after {it} iterations the "
+                                 f"remaining error (relative residual) is {rr:.1e}, against a target of {tol:.0e}. "
+                                 + _advice("amg"))
+            return x, _accepted(info, rr, "amg")
         except ImportError:
             method = "cg"
     if method == "cg":
         d = A.diagonal()
         Mi = spla.LinearOperator(A.shape, matvec=lambda v: v / d)
-        x, info = spla.cg(A, b, M=Mi, rtol=tol, maxiter=20000)
-        return x, {"method": "Jacobi-PCG", "info": int(info)}
+        count = [0]
+
+        def _count(_):
+            count[0] += 1
+        maxiter = CG_MAXITER
+        x, info = spla.cg(A, b, M=Mi, rtol=tol, maxiter=maxiter, callback=_count)
+        rr = _relative_residual(A, x, b)
+        if info != 0:
+            why = (f"stopped after {count[0]:,} iterations without converging" if info > 0
+                   else "broke down (the stiffness matrix is not positive definite: the part can probably move freely)")
+            raise SolveError(f"The iterative solver (Jacobi-preconditioned CG) {why}: the remaining error (relative "
+                             f"residual) is {rr:.1e}, against a target of {tol:.0e}. " + _advice("cg"))
+        return x, _accepted({"method": "Jacobi-PCG", "info": int(info), "iterations": count[0]}, rr, "cg")
     try:
         import pypardiso  # type: ignore
 
-        return pypardiso.spsolve(A.tocsr(), b), {"method": "PARDISO (MKL)"}
+        x = pypardiso.spsolve(A.tocsr(), b)
+        return x, _accepted({"method": "PARDISO (MKL)"}, _relative_residual(A, x, b))
     except ImportError:
         pass
-    x = spla.spsolve(A.tocsc(), b)
-    return x, {"method": "SuperLU direct"}
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", spla.MatrixRankWarning)
+        x = spla.spsolve(A.tocsc(), b)
+    return x, _accepted({"method": "SuperLU direct"}, _relative_residual(A, x, b))
+
+
+def _accepted(info: dict, rr: float, method: str = "direct") -> dict:
+    """The solve's info with its residual, or SolveError if the equations are not satisfied."""
+    if not rr <= RESIDUAL_LIMIT:
+        raise SolveError(f"The {info['method']} solve did not satisfy the equations: the relative residual is "
+                         f"{rr:.1e} (limit {RESIDUAL_LIMIT:.0e}). This usually means the part can move freely in some "
+                         "direction (a rigid-body motion the supports do not hold) or a part is not connected to the "
+                         "rest. " + _advice(method))
+    return {**info, "relative_residual": rr}
+
+
+def equilibrium(nodes, loads, reactions, moments=None, reaction_moments=None, tol: float = EQUILIBRIUM_TOL) -> dict:
+    """Do the support reactions balance the applied loads?
+
+    nodes (n,3); loads and reactions (n,3) nodal forces (reactions zero away from the supports); optional nodal
+    moments (n,3) for beam models. Sums forces, and moments about the centroid of the nodes, of loads plus reactions.
+    The out-of-balance force is relative to the net applied force, the moment to the net applied moment; where the
+    loads (nearly) cancel, to 1 % of the gross load (sum of nodal load magnitudes, and of their moments)."""
+    x = np.asarray(nodes, float)
+    F = np.asarray(loads, float).reshape(-1, 3)
+    R = np.asarray(reactions, float).reshape(-1, 3)
+    r = x - x.mean(0)
+    Ma = np.cross(r, F).sum(0) + (np.asarray(moments, float).reshape(-1, 3).sum(0) if moments is not None else 0.0)
+    Mr = np.cross(r, R).sum(0) + (np.asarray(reaction_moments, float).reshape(-1, 3).sum(0) if reaction_moments is not None else 0.0)
+    Fa, Fr = F.sum(0), R.sum(0)
+    dF, dM = Fa + Fr, Ma + Mr
+    gross_F = float(np.linalg.norm(F, axis=1).sum())
+    gross_M = float((np.linalg.norm(r, axis=1) * np.linalg.norm(F, axis=1)).sum())
+    if moments is not None:
+        gross_M += float(np.linalg.norm(np.asarray(moments, float).reshape(-1, 3), axis=1).sum())
+    size = float(np.linalg.norm(x.max(0) - x.min(0))) if len(x) else 0.0
+    basis_F = max(float(np.linalg.norm(Fa)), 0.01 * gross_F)
+    basis_M = max(float(np.linalg.norm(Ma)), 0.01 * gross_M, 0.01 * basis_F * size)
+    if basis_F <= 0 and basis_M <= 0:
+        rel_F = rel_M = 0.0  # no load at all
+    else:
+        tiny = 1e-300
+        rel_F = float(np.linalg.norm(dF)) / max(basis_F, tiny) if basis_F > 0 else 0.0
+        rel_M = float(np.linalg.norm(dM)) / max(basis_M, tiny) if basis_M > 0 else 0.0
+    rel = max(rel_F, rel_M)
+    return {"applied_force_N": Fa.tolist(), "reaction_force_N": Fr.tolist(), "force_imbalance_N": dF.tolist(),
+            "applied_moment_Nm": Ma.tolist(), "reaction_moment_Nm": Mr.tolist(), "moment_imbalance_Nm": dM.tolist(),
+            "moment_about": x.mean(0).tolist(),
+            "relative_force": rel_F, "relative_moment": rel_M, "relative": rel, "tolerance": tol, "ok": bool(rel <= tol)}
+
+
+def equilibrium_error(eq: dict) -> str:
+    return (f"The support reactions do not balance the loads: the out-of-balance {'force' if eq['relative_force'] >= eq['relative_moment'] else 'moment'} "
+            f"is {eq['relative'] * 100:.3g} % of the applied load (limit {eq['tolerance'] * 100:.3g} %). "
+            "The solve is not trustworthy, so no result was kept. Check that the supports hold the part and that "
+            "every part is connected.")
