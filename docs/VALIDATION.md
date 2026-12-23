@@ -82,6 +82,13 @@ pressure. Before this was done, bodies touching the ground (wheels) carried the 
 unbalanced contact area, a spurious down-force of the order of Cl ≈ −20 on a car. Regression test:
 `test_body_touching_ground_has_no_reference_pressure_force`.
 
+**Wheels on the road.** Where a tyre meets the road, the wedge between them narrows below one cell, and a fluid node
+there has walls on opposite sides. The wall function needs a wall direction; there the summed link directions cancel,
+and a slip along whatever direction was left drove the Concept GT example's LBM setup unstable within 50 steps (one
+wheel on a moving road at 33 m/s: at step 350). Nodes whose wall links do not point to one side get plain bounce-back
+instead. Regression test: `test_a_wheel_on_a_moving_road_with_the_wall_model_stays_stable`; the sphere and wall-model
+tests above are unchanged.
+
 **Underbody resolution.** Runs report how many cells resolve the gap between the underbody and the ground
 (`underbody_gap_cells`) and warn below 6 cells. On a uniform grid a road car needs several hundred cells per length
 to reach that, beyond a laptop's memory, so car underbody forces from the LBM should be treated as qualitative.

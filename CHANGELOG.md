@@ -9,6 +9,10 @@
   Joints and tubes import from and export to CSV. Claude can build, import, export and read frames through three new
   MCP tools (set_tube_frame, import_frame_csv, export_frame_csv). New example project: Tube-frame chassis.
 
+- **Fix: LBM runs of cars with wheels on the road became unstable.** The Concept GT example's LBM setup stopped
+  with "LBM became unstable" within its first minute. In the wedge where a tyre meets the road, the wall function
+  slipped the air along a direction that does not exist there (walls on both sides); those few cells now use plain
+  walls, and the run completes.
 - **Faster meshes of imported parts, as accurate.** Parts imported as triangles (STL, and STEP/IGES as Veltr reads
   them) were meshed far too finely: Gmsh read curvature from the triangles and refined almost everywhere towards the
   minimum size (a flat bracket got 218,809 elements where its CAD gets 1,779; a plate with a hole 189,751 for

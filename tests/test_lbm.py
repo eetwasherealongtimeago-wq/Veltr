@@ -142,6 +142,25 @@ def test_wall_model_runs_and_reports_totals():
     assert res.meta["underbody_gap_cells"]["median_cells"] > 0
 
 
+def test_a_wheel_on_a_moving_road_with_the_wall_model_stays_stable():
+    """A rotating wheel touching a moving road at road-car speed (33 m/s, 0.68 m) with the wall model. In the wedge
+    where the tyre meets the road a node has walls on opposite sides and no wall direction; the wall function slipped
+    it along whatever direction was left, and this case blew up at step 350 (the Concept GT example's LBM setup
+    within 50 steps). Such nodes now get plain bounce-back."""
+    R, V = 0.34, 33.3
+    wheel = P.cylinder(R, 0.25, segments=64, axis="y", center=(0.0, 0.0, R))
+    s = LBMSettings(air_speed=V, cells_per_length=16, ref_length=2 * R, upstream=1, downstream=2, lateral=1, top=1,
+                    ground="moving", wall_model="werner-wengle", wall_interpolation=True, ref_area=2 * R * 0.25)
+    sim = LBMSimulation([FlowObject("wheel", wheel, kind="rotating", center=(0.0, 0.0, R), axis=(0, 1, 0),
+                                    omega=-V / R)], s)
+    assert sim.tau0 - 0.5 < 1e-4  # road-car Reynolds number: the molecular viscosity is almost nothing on this grid
+    for _ in range(12):
+        sim.run_steps(50)
+        sim.check_stability()
+    r = sim.rho[~sim.solid]
+    assert 0.8 < r.min() and r.max() < 1.2
+
+
 def test_underbody_gap_flagged_when_unresolved():
     from veltr.cfd.lbm import MIN_GAP_CELLS
     body = P.box((1.0, 0.4, 0.28), center=(0.5, 0.0, 0.16))

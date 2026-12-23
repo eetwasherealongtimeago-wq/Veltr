@@ -13,6 +13,12 @@ bounce-back wall velocity is given a tangential slip u_s chosen so that the
 resolved shear across the half cell, (nu + nu_t)(u_t - u_s)/y, equals
 u_tau^2. This is the slip-velocity form of an equilibrium wall function; it is
 appropriate for attached boundary layers and approximate at separation.
+A node with walls on opposite sides (a gap under one cell wide, such as the
+wedge where a tyre meets the road) has no wall direction: the summed link
+directions cancel, and a slip along whatever direction is left drove the
+Concept GT example unstable within 50 steps. Such nodes (summed wall-link
+direction under WALL_COHERENCE of the summed link weights) get plain
+bounce-back with the wall-node relaxation floor instead.
 """
 from __future__ import annotations
 
@@ -25,6 +31,10 @@ C = np.array([[0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1]
               [0, 1, 1], [0, -1, -1], [0, 1, -1], [0, -1, 1]], dtype=np.int64)
 W = np.array([1 / 3] + [1 / 18] * 6 + [1 / 36] * 12, dtype=np.float64)
 OPP = np.array([0, 2, 1, 4, 3, 6, 5, 8, 7, 10, 9, 12, 11, 14, 13, 16, 15, 18, 17], dtype=np.int64)
+CLEN = np.sqrt((C * C).sum(1)).astype(np.float64)
+# |sum of w_i c_i| / sum of w_i |c_i| over a node's wall links: 0.78 next to a flat wall, 0.51 in a 90-degree
+# inside corner, near 0 between opposite walls
+WALL_COHERENCE = 0.3
 
 
 def _mirror(axis):
@@ -107,6 +117,7 @@ def step(f_src, f_dst, solid, obj, obj_kind, obj_center, obj_omega, obj_vel,
                     awx = 0.0
                     awy = 0.0
                     awz = 0.0
+                    swl = 0.0
                     nl = 0
                     for i in range(1, 19):
                         cx = C[i, 0]
@@ -118,6 +129,7 @@ def step(f_src, f_dst, solid, obj, obj_kind, obj_center, obj_omega, obj_vel,
                         if zs < 0:
                             if bc_zlo == 2:
                                 nl += 1
+                                swl += W[i] * CLEN[i]
                                 nwx += W[i] * cx
                                 nwy += W[i] * cy
                                 nwz += W[i] * cz
@@ -130,6 +142,7 @@ def step(f_src, f_dst, solid, obj, obj_kind, obj_center, obj_omega, obj_vel,
                         if solid[xs, ys, zs]:
                             vx, vy, vz = _wall_velocity(obj[xs, ys, zs], xs, ys, zs, obj_kind, obj_center, obj_omega, obj_vel)
                             nl += 1
+                            swl += W[i] * CLEN[i]
                             nwx += W[i] * cx
                             nwy += W[i] * cy
                             nwz += W[i] * cz
@@ -138,7 +151,9 @@ def step(f_src, f_dst, solid, obj, obj_kind, obj_center, obj_omega, obj_vel,
                             awz += vz
                     if nl > 0:
                         nn = np.sqrt(nwx * nwx + nwy * nwy + nwz * nwz)
-                        if nn > 1e-9:
+                        if nn <= WALL_COHERENCE * swl:  # walls on opposite sides: no wall direction
+                            nut_w = max(0.0, (tau_wall_min - tau_base) / 3.0)
+                        else:
                             nwx /= nn
                             nwy /= nn
                             nwz /= nn
