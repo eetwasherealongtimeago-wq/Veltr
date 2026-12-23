@@ -483,9 +483,12 @@ def foam_estimate(project, setup, p):
     fc = flow_conditions(rc.environment(), p)
     case = _foam_case(rc, p, fc)
     e = case.estimate_cells()
-    cells = e.get("cells_estimate") or e.get("cells") or 0
-    return {"cells": cells, "memory_bytes": cells * 1.6e3, "seconds": cells * p["iterations"] * 1.1e-6 / max(case.nprocs / 4, 0.25) + 60,
-            **{k: v for k, v in e.items() if k not in ("cells",)}}
+    cells = e["estimated_cells"]  # was read as "cells": every RANS estimate said 0 cells, no memory and 60 s
+    # 4 processes: 1.05 us per cell and iteration (Ahmed body 391k cells, 1000 iterations in 411 s; Concept GT 470k
+    # in 452 s); meshing, initialisation and reading the results about 80 s more (runs of 475 s and 571 s)
+    return {"cells": cells, "memory_bytes": cells * 1.6e3,
+            "seconds": cells * p["iterations"] * 1.05e-6 / max(case.nprocs / 4, 0.25) + 80,
+            **{k: v for k, v in e.items() if k not in ("estimated_cells",)}}
 
 
 def _foam_live_coeffs(hist: list, average_fraction: float) -> dict:

@@ -266,6 +266,26 @@ def test_the_mesh_location_point_is_inside_a_cell(upstream, cells):
     assert np.allclose(written, loc, atol=1e-5)
 
 
+def test_the_rans_estimate_counts_the_mesh(tmp_path, monkeypatch):
+    """The estimate read a key the cell count is not stored under, so every RANS run was estimated at 0 cells, no
+    memory and 60 s. Measured, 4 processes, 1000 iterations: the Ahmed body example 390,641 cells in 475 s, the
+    Concept GT 469,834 in 571 s."""
+    monkeypatch.setenv("VELTR_HOME", str(tmp_path / "home"))
+    from veltr.app import sims
+    from veltr.app.state import AppState
+    from veltr.examples import create_example
+    st = AppState(autosave=False)
+    try:
+        for ex, cells, seconds in (("ahmed-body", 390_641, 475), ("concept-gt", 469_834, 571)):
+            p = st.open_project(create_example(ex, str(tmp_path)))
+            s = next(x for x in p.data["setups"].values() if x["type"] == "aero.openfoam")
+            est = sims.estimate(p, s)
+            assert 0.8 * cells < est["cells"] < 1.25 * cells and 0.8 * seconds < est["seconds"] < 1.25 * seconds
+            assert est["memory_bytes"] > 0.3e9
+    finally:
+        st.shutdown()
+
+
 @pytest.mark.external
 @pytest.mark.slow
 def test_a_rans_setup_runs_through_the_app(tmp_path, monkeypatch):

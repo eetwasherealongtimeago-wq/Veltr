@@ -135,7 +135,9 @@ class ExternalAeroCase:
         wk = np.prod(np.array([2.0 * L, ext[1] + 0.4 * L, ext[2] + 0.3 * L])) / (h / 2 ** self.box_levels[0]) ** 3
         area = sum(p.mesh.area for p in self.parts)
         surf = sum(p.mesh.area / (h / 2 ** p.level[1]) ** 2 * 3 for p in self.parts)
-        total = base + nb + wk + surf * (1 + self.layers)
+        # the boxes and surface bands overlap and snapping removes cells: measured meshes have about two thirds of the
+        # sum (Ahmed body example 390,641 cells for 617,847; Concept GT 469,834 for 669,669)
+        total = 0.67 * (base + nb + wk + surf * (1 + self.layers))
         return {"base_cells": base, "estimated_cells": int(total), "base_cell_size": h,
                 "surface_cell_size": h / 2 ** max(p.level[1] for p in self.parts),
                 "estimated_memory_gb": total * 1.2e-6, "estimated_hours_8_cores": total * self.iterations / 8 / 2.2e5 / 3600}

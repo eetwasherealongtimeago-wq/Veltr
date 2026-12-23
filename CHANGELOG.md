@@ -75,6 +75,9 @@
 - **Fix: the Concept GT's RANS setup failed in meshing.** snappyHexMesh stopped with "Point ... is not inside the mesh
   or on a face or edge": the point that marks the fluid side lay exactly on a cell face, as it did for every domain
   length and cell size Veltr offers. It is now placed inside a cell, off the faces of refined cells too.
+- **Fix: RANS run estimates.** Every OpenFOAM estimate showed 0 cells, no memory and 60 s (the cell count was read
+  under the wrong name). Estimates now count the mesh and are calibrated on measured runs: the Ahmed body example
+  8.6 minutes (measured 7.9), the Concept GT 9.2 minutes (measured 9.5) on 4 cores.
 - **Fix: the Wings editor now changes the wing analysis.** Wing (vortex lattice) runs used the old "Wing elements"
   setting and ignored the Wings section, so edits there, and wing variables in an optimisation study, had no effect.
   Runs now use the Wings list; setups made before it keep working from the old setting, and a setup with no wings is
