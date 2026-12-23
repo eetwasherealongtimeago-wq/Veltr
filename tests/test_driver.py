@@ -45,7 +45,7 @@ def test_skill_table_is_ordered():
 
 def test_optimal_driver_lap_is_slower_than_quasi_steady_but_close(setup):
     """The transient lap of the ideal driver cannot beat the quasi-steady lap on the same line, and stays
-    within 20 % of it."""
+    within 20 % of it; and the ideal driver holds its line."""
     v, road, line = setup
     res = DR.drive(v, road, D.Weather(), "optimal", laps=2, seed=1, line=line)
     t = [lp.time for lp in res.laps if lp.valid]
@@ -54,6 +54,12 @@ def test_optimal_driver_lap_is_slower_than_quasi_steady_but_close(setup):
     qss = simulate_lap(v, track).lap_time
     assert min(t) >= 0.97 * qss
     assert min(t) <= 1.25 * qss
+    # it feels the car's yaw and steers against it, so turning in on the brakes and powering out do not carry it
+    # wide (about 1 m RMS and 2.5 m at the 95th percentile when it steered by the preview alone)
+    for lp in res.laps:
+        i = np.array([road.station(float(s)) for s in lp.s])
+        e = np.abs(np.asarray(lp.data["n"], float) - line.n[i])
+        assert np.sqrt(np.mean(e ** 2)) < 0.6 and np.percentile(e, 95) < 1.5, lp.number
     # telemetry is recorded on a distance grid with all channels
     lp = res.laps[-1]
     assert set(DR.CHANNELS) <= set(lp.data)

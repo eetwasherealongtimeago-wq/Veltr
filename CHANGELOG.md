@@ -1,5 +1,18 @@
 # Changelog
 
+## [Unreleased]
+
+- **Automated drivers hold their line near the limit:** they now also feel the car's yaw and steer against rotation
+  beyond the path they steer for, as firmly as their reaction time allows without weaving. Before, they steered by
+  their preview and the understeer learned over the last second of cornering, which is wrong for a moment whenever
+  the car's response changes, as when trail-braking into a fast bend over a crest.
+- **Nordschleife:** the optimal driver laps the coupe in 9:12.9 and 9:14.5 without an incident (in 0.3.1 it went off
+  once a lap, at about 9:25), within 0.44 m RMS of its line. The hatchback, EV and SUV templates lap clean too. On
+  the handling circuit it holds its line about three times as closely (0.3 m RMS) and laps about 0.7 s quicker; the
+  other skill levels are about as quick or quicker, with no more incidents.
+- **Known issue:** with the race template the optimal driver still spins once a lap at Hohenrain: braking at 2 g the
+  rear steps out, its slide catch comes right off the brakes, and it reaches the chicane about 50 km/h over its plan.
+
 ## [0.3.1]
 
 The Nordschleife, measured. Its width, kerbs, height and banking now come from the state survey of
@@ -18,9 +31,9 @@ Rhineland-Palatinate: 0.2 m aerial photos (2023) and a 1 m lidar terrain model (
 - **Not surveyed:** where an edge is hidden by deep tree shade or an overpass it is placed from the other edge (those
   stretches are listed in the track's notes). The five bridge decks are interpolated, and the kerbs' height profile
   and the road's roughness are Veltr's. Other tracks keep their constant width and rule-placed kerbs.
-- **Known issue:** on the measured Nordschleife the optimal automated driver goes off once a lap with the coupe
-  template (Schwedenkreuz–Aremberg, Breidscheid), with laps of about 9:25. It already ran wide at Schwedenkreuz on
-  the 0.3.0 track and recovered there. Its line holding near the limit needs work.
+- **Known issue** (fixed after 0.3.1, see Unreleased): on the measured Nordschleife the optimal automated driver goes
+  off once a lap with the coupe template (Schwedenkreuz–Aremberg, Breidscheid), with laps of about 9:25. It already
+  ran wide at Schwedenkreuz on the 0.3.0 track and recovered there. Its line holding near the limit needs work.
 
 Data: ©GeoBasis-DE / LVermGeoRP 2023 and 2025, Data licence Germany – attribution – 2.0; map data © OpenStreetMap
 contributors, ODbL. How every number was measured: `veltr/vehicle/tracks/README.md`.

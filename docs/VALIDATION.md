@@ -170,10 +170,10 @@ model, the same time step and the same road.
 | Time-step convergence | Halving the time step changes the distance covered and the end speed of a 4 s run by less than 0.3% | `test_time_step_convergence` |
 | Weather | Grip falls in the order dry, wet, snow, ice | `test_weather_lowers_grip` |
 | Racing line | Stays inside the road edges with a smooth curvature | `test_racing_line_stays_on_the_road_and_is_smooth` |
-| Optimal driver | Laps between 97% and 125% of the quasi-steady lap time | `test_optimal_driver_lap_is_slower_than_quasi_steady_but_close` |
+| Optimal driver | Laps between 97% and 125% of the quasi-steady lap time, within 0.6 m RMS of its line (95 % within 1.5 m) | `test_optimal_driver_lap_is_slower_than_quasi_steady_but_close` (0.3 m RMS, 95 % within 0.7 m) |
 | Skill levels | Reaction time, scatter and target grip are ordered from beginner to optimal; a professional is faster than a beginner | `test_skill_table_is_ordered`, `test_skills_rank_and_adaptation_report` |
 | Adaptation report | On synthetic lap times the settled lap, the driving time and the distance to it are exact | `test_adaptation_on_synthetic_laps` |
-| Line holding on a narrow road | The optimal driver gets through the first 4 km of the Nordschleife without an incident, within 1.5 m RMS of its line (95 % within 3 m) | `test_optimal_driver_holds_its_line_through_the_first_kilometres`: **fails on the measured track** (see the Nordschleife section) |
+| Line holding on a narrow road | The optimal driver gets through the first 4 km of the Nordschleife without an incident, within 1.5 m RMS of its line (95 % within 3 m) | `test_optimal_driver_holds_its_line_through_the_first_kilometres` (0.4 m RMS, 95 % within 0.8 m; see the Nordschleife section) |
 | Crests | Over an 80 m-radius crest the driver's speed plan keeps at least a quarter of the tyre load; the load gained in a dip is not counted on | `test_speed_plan_slows_for_a_crest` |
 | Wheel input and force feedback | Calibration with a virtual SDL wheel; steering angle and pedal mapping; force level, clipping, damping and soft lock | `tests/test_drive.py` |
 | Road display | Banked road strips, the ghost car, lap timing and gamepad mapping | `frontend/scripts/check-proving.mjs` (`npm test`) |
@@ -185,9 +185,11 @@ What is calculated and what is an approximation:
   aero, powertrain) that go in.
 - **A model of a driver (approximation):** how an automated driver reacts, how consistent it is, how much grip it uses
   and how it learns the car. The skill levels are parameter sets chosen to span the range from a novice to an
-  optimal driver; they are not fitted to measured people. "Time to get used to the car" is the lap after which the
-  driver's lap times stop improving beyond their own scatter; it is calculated from the simulated laps, but the
-  learning it measures is this model's learning.
+  optimal driver; they are not fitted to measured people. Drivers steer by a preview of their line and against yaw
+  they feel the car make beyond the path they steer for. How firmly is set by their reaction time and lag: at half the
+  gain at which their steering starts to weave, found by driving the model at each skill level, not measured on
+  people. "Time to get used to the car" is the lap after which the driver's lap times stop improving beyond their own
+  scatter; it is calculated from the simulated laps, but the learning it measures is this model's learning.
 - **Judgement:** the scores (drivability, stability, predictability, difficulty, mistake recovery, overall) combine
   calculated measures by stated rules; each score shows its rule. Findings say which measure crossed which threshold.
   Suggested changes are checked by driving the changed car once more; a check shows the direction of a change on that
@@ -230,14 +232,24 @@ from OpenStreetMap. Checks against published figures and against the survey (`te
 - **Assumed:** the kerbs' height profile (25 mm, ribbed) and the road's roughness. The ground around the track in
   the 3D view is for display; beyond the survey tiles it comes from the 30 m Copernicus model.
 
-With the coupe template the optimal driver, from a standing start, lapped in 9:24.6 and 9:26.1, but went off once
-on each lap. On the first it ran wide through Schwedenkreuz and left the road before Aremberg; on the second it went
-off at Breidscheid. So `test_optimal_driver_holds_its_line_through_the_first_kilometres` fails on the measured
-track. The track data does not explain it. The off at Schwedenkreuz stays with the banking, the kerbs or the extra
-height detail removed. On the 0.3.0 approximation the same driver also ran 3.8 m wide of its line there, wheels on
-the grass, and recovered. It is the driver's line holding near the limit, and it remains open. For comparison, the
-quasi-steady lap is 9:27.5 on the centreline and 8:22.4 on the driver's racing line. That figure is the limit at
-every point at once, which no transient driver reaches.
+With the coupe template the optimal driver, from a standing start, laps in 9:12.9 and 9:14.5 without an incident,
+within 0.44 m RMS of its line over both laps (95 % within 0.94 m). The hatchback, EV and SUV templates lap without
+one too (9:56.3, 9:21.2 and 10:12.8). The race template still spins once a lap at Hohenrain: braking at 2 g its rear
+steps out, the optimal driver's slide catch comes right off the brakes, and it reaches the chicane about 50 km/h
+above its plan.
+
+In 0.3.1 the same driver lapped the coupe in 9:24.6 and 9:26.1 but went off on each lap, at Schwedenkreuz–Aremberg
+and at Breidscheid, and every other template went off as well. The track data did not explain it: the off at
+Schwedenkreuz stayed with the banking, the kerbs or the extra height detail removed. The driver steered by its
+preview and the understeer it had learned from the last second or so of cornering. Trail-braking into Schwedenkreuz
+over a crest, the coupe turns in about as a neutral car would, about twice as much for the same steer as in steady
+cornering at 180 km/h: it yawed at 0.17 rad/s where the line needed 0.09 and came in 1.8 m inside its line. The
+understeer the driver had just learned was then negative, so coming off the brakes it steered 0.1° where the bend
+needed about 1.1°, and the car ran 7 m wide onto the grass. Drivers now also steer against yaw they feel the car
+make beyond the path they steer for (see the driver model above); the ideal driver holds its line from a yaw gain of
+3 to 6 and uses 3.5. Below 3 the margin is at Aremberg: at 2.5 its slide catch comes off the brakes on the way in
+and it runs wide. For comparison, the quasi-steady lap is 9:27.5 on the centreline and 8:22.4 on the driver's
+racing line. That figure is the limit at every point at once, which no transient driver reaches.
 
 ## Sound
 

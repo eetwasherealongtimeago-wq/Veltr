@@ -531,6 +531,15 @@ class Driver:
         self.beta_seen = 0.0  # the car's sideslip as the driver reads it from the scene: its steady part (rad)
         self.k_lead = 1.0  # how much of its own delay the driver anticipates
         self.k_prev = 1.0
+        # yaw-rate feedback gain (steer per unit of path-curvature error, over the wheelbase). Felt through the
+        # driver's reaction time and lag (tau), it arrives late against the car's yaw mode (about 1 Hz at speed) and
+        # above about 0.05/tau^2 it feeds a weave instead of damping it (found by driving each skill level: the
+        # weave starts between 0.63 and 1.2 for a professional and between 0.2 and 0.33 for a beginner). Drivers
+        # use half that, so a beginner hardly steers against the yaw. The ideal driver, with almost no delay, is
+        # limited by the car instead: from 3 to 6 it holds the coupe to its line on the Nordschleife (at 2.5 it runs
+        # wide at Aremberg), and above about 4 the steering of heavier cars grows busy.
+        tau = max(skill.reaction + skill.lag, 0.05)
+        self.k_yaw = min(3.5, 0.025 / (tau * tau))
         self.lap_scale = 1.0
         self.smooth = [0.0, 0.0, 0.0]
         self.plan = np.zeros(self.N)
@@ -732,8 +741,15 @@ class Driver:
         kap_ff = float(np.mean(self.line.kappa[idx]))
         # understeer is allowed for on the bend ahead (feed-forward), not on the correction of path errors: a
         # correction scaled by K v^2 would make the loop several times stiffer at speed than the car's response
-        delta = math.atan(self.L * (kap_ff + kap - kap_ref)) + self.belief.understeer * v * v * kap_ff
-        # (no yaw-rate feedback: with a human's delay it arrives late enough to feed a weave instead of damping it)
+        kap_cmd = kap_ff + kap - kap_ref
+        delta = math.atan(self.L * kap_cmd) + self.belief.understeer * v * v * kap_ff
+        # the car turning faster or slower than the path the driver steers for is felt (yaw) and steered against.
+        # The understeer allowed for above is learned from the last second or so of cornering and is wrong for a
+        # moment whenever the car's response changes: trail-braking into a fast bend over a crest the coupe turns in
+        # about as a neutral car would, about twice as much for the same steer at 180 km/h, and on the power out of
+        # it less. The preview alone corrects that metres late, on a 9 m road with wheels on the grass. How hard
+        # the yaw can be steered against is bounded by the driver's delay (see k_yaw).
+        delta += self.k_yaw * min(max((v - 2.0) / 6.0, 0.0), 1.0) * self.L * (kap_cmd - float(S[D.S_R]) / v)
         # oversteer as a driver perceives it: the rear working harder than the front and nearing its peak slip angle,
         # or the car rotating faster than the line asks for. (Road tyres carry several degrees of body sideslip in
         # ordinary limit cornering; that alone is not a slide.) Better drivers sense it sooner.
