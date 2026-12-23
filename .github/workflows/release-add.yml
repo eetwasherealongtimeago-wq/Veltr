@@ -1,0 +1,82 @@
+# Builds packages that a release went out without (GitHub had no build machine for them) and adds
+# them to it: the same build, install, self-test and uninstall as for the release, from the release's
+# own tag. release.yml starts it on the new tag; to run it again, use the Actions tab with
+# "Use workflow from" set to the release's tag. SHA256SUMS.txt is updated before each package is
+# uploaded, so the install scripts and the updater can verify it the moment it appears.
+name: release-add
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: Packages to build and add, comma-separated (mac-arm64, mac-x64, win-x64)
+        type: string
+        default: mac-arm64
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: A published release for this tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ "$GITHUB_REF_TYPE" = tag ] || { echo "::error::run this on a release's tag (Use workflow from: Tags)"; exit 1; }
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'
+
+  package:
+    needs: check
+    uses: ./.github/workflows/package.yml
+    with:
+      targets: ${{ inputs.targets }}
+      retention-days: 30
+
+  attach:
+    needs: [check, package]
+    if: ${{ !cancelled() && needs.check.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Which packages built
+        id: built
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name | test("^package / (mac|win)-")) | "\(.name | sub("^package / "; "")) \(.conclusion)"' > jobs.txt
+          cat jobs.txt
+          echo "built=$(awk '$2 == "success" {print $1}' jobs.txt | sort | paste -sd, -)" >> "$GITHUB_OUTPUT"
+          echo "missing=$(awk '$2 != "success" {print $1 " (" $2 ")"}' jobs.txt | paste -sd, -)" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v8
+        if: ${{ steps.built.outputs.built != '' }}
+        with:
+          path: artifacts
+          pattern: veltr-*
+          merge-multiple: true
+      - name: Add them to the release
+        if: ${{ steps.built.outputs.built != '' }}
+        env:
+          BUILT: ${{ steps.built.outputs.built }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -p SHA256SUMS.txt -D old
+          (cd artifacts && sha256sum -- *) > added.txt
+          cat added.txt
+          # the release's checksums with these files' lines replaced
+          awk 'NR == FNR {new[$2] = 1; next} !($2 in new)' added.txt old/SHA256SUMS.txt > SHA256SUMS.txt
+          cat added.txt >> SHA256SUMS.txt
+          gh release upload "$TAG" SHA256SUMS.txt --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "$TAG" artifacts/* --clobber --repo "$GITHUB_REPOSITORY"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > notes.md
+          python3 .github/release_notes.py added "$BUILT" notes.md
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
+      - name: Anything still missing
+        env:
+          MISSING: ${{ steps.built.outputs.missing }}
+        run: |
+          [ -z "$MISSING" ] || { echo "::error::not added: $MISSING. Run release-add again on $TAG."; exit 1; }
+          echo "All requested packages are in $TAG"

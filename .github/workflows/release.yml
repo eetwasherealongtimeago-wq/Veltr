@@ -1,7 +1,11 @@
 # Publishes the version in pyproject.toml. Either push a tag like v0.2.0 (it must match
 # pyproject.toml and veltr/__init__.py), or run this workflow from the Actions tab: it then creates
-# the tag on the commit it ran on, once every package has installed and passed its self-test.
+# the tag on the commit it ran on, once the packages have installed and passed their self-test.
 # Versions with a hyphen (0.3.0-beta.1) are published as pre-releases (the Beta update channel).
+#
+# A package that fails blocks the release. A package whose build never ran (GitHub had no machine
+# for it, so the job was cancelled) does not: the release goes out with the others, its notes say
+# which is missing, and release-add.yml is started on the new tag to build it and add it.
 name: release
 on:
   push:
@@ -40,13 +44,29 @@ jobs:
 
   publish:
     needs: [check, package]
+    # also when a package job was cancelled; the next step decides whether that may be released
+    if: ${{ !cancelled() && needs.check.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: write
     env:
       TAG: ${{ needs.check.outputs.tag }}
     steps:
       - uses: actions/checkout@v7
+      - name: Which packages built
+        id: built
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name | test("^package / (mac|win)-")) | "\(.name | sub("^package / "; "")) \(.conclusion)"' > jobs.txt
+          cat jobs.txt
+          if grep -q ' failure$' jobs.txt; then echo "::error::a package failed its build or self-test"; exit 1; fi
+          grep -q ' success$' jobs.txt || { echo "::error::no package built"; exit 1; }
+          missing=$(awk '$2 != "success" {print $1}' jobs.txt | sort | paste -sd, -)
+          echo "missing=$missing" >> "$GITHUB_OUTPUT"
+          [ -z "$missing" ] || echo "::warning::published without $missing (its build never ran); release-add.yml adds it"
       - uses: actions/download-artifact@v8
         with:
           path: artifacts
@@ -61,11 +81,16 @@ jobs:
           sha256sum -- * > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Release notes
+        env:
+          MISSING: ${{ steps.built.outputs.missing }}
         run: |
           v="${TAG#v}"
           # The section for this version in CHANGELOG.md, up to the next "## " heading.
           awk -v v="$v" '$0 ~ "^## \\[?"v"\\]?" {on=1; next} on && /^## / {exit} on {print}' CHANGELOG.md > notes.md || true
           [ -s notes.md ] || echo "Veltr $v" > notes.md
+          if [ -n "$MISSING" ]; then
+            python3 .github/release_notes.py missing "$MISSING" notes.md
+          fi
           cat >> notes.md <<'NOTES'
 
           ### Install
@@ -90,3 +115,9 @@ jobs:
           # A pushed tag must already exist; a run from the Actions tab creates it on this commit.
           if [ "$GITHUB_EVENT_NAME" = push ]; then args+=(--verify-tag); else args+=(--target "$GITHUB_SHA"); fi
           gh release create "$TAG" release/* "${args[@]}"
+      - name: Build the missing packages and add them
+        if: ${{ steps.built.outputs.missing != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MISSING: ${{ steps.built.outputs.missing }}
+        run: gh workflow run release-add.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" -f targets="$MISSING"

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "../api";
 import { errorToast, useStore, type Quality, type UpdateStatus } from "../store";
+import { copyText } from "./CopyStats";
 import { Icon } from "./Icon";
 import { Modal } from "./ui";
 import { bytes } from "../viz/format";
@@ -17,6 +18,7 @@ const SECTIONS: { id: string; label: string }[] = [
   { id: "solvers", label: "Solvers" },
   { id: "display", label: "Display" },
   { id: "updates", label: "Updates" },
+  { id: "claude", label: "Claude" },
   { id: "data", label: "Storage and data" },
   { id: "about", label: "About" },
 ];
@@ -397,6 +399,83 @@ function Updates() {
   );
 }
 
+type ClaudeConfig = {
+  entry: { command: string; args: string[]; env?: Record<string, string> };
+  command_exists: boolean;
+  json: string;
+  claude_code: string;
+  claude_desktop: { config_path: string; exists: boolean; readable: boolean; configured: boolean; has_other_entry: boolean };
+};
+
+function CopyBlock({ text, label }: { text: string; label: string }) {
+  const [done, setDone] = useState(false);
+  const copy = () => copyText(text).then(() => { setDone(true); setTimeout(() => setDone(false), 1600); }).catch(errorToast);
+  return (
+    <div className="set-copy">
+      <pre className="set-code" aria-label={label}>{text}</pre>
+      <button className="btn small" onClick={copy} title={`Copy ${label.toLowerCase()}`}>
+        <Icon name={done ? "check" : "copy"} size={12} />{done ? "Copied" : "Copy"}
+      </button>
+    </div>
+  );
+}
+
+/* Claude: Veltr's MCP server (veltr-cli mcp) lets Claude Desktop and Claude Code drive the app's own solvers. */
+function Claude() {
+  const [c, setC] = useState<ClaudeConfig | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { api.get<ClaudeConfig>("/claude").then(setC).catch(errorToast); }, []);
+  const add = () => {
+    setBusy(true);
+    api.post<{ config: ClaudeConfig; config_path: string }>("/claude/desktop")
+      .then((r) => {
+        setC(r.config);
+        useStore.getState().toast("Added to Claude Desktop. Quit and reopen Claude Desktop to use it.");
+      })
+      .catch(errorToast)
+      .finally(() => setBusy(false));
+  };
+  if (!c) return <div className="hint">Loading…</div>;
+  const d = c.claude_desktop;
+  return (
+    <>
+      <p className="set-explain" style={{ marginTop: 0 }}>
+        Claude can use Veltr through its MCP server. It can open and create projects, import models, set up and run
+        simulations, and read results. Claude runs the same solvers you do, and it reports each result with the solver
+        and its validation status. While this window is open, Claude works in it and you see every change. When the
+        window is closed, Claude starts Veltr without a window.
+      </p>
+      {!c.command_exists && (
+        <p className="set-explain warn-text"><Icon name="warn" size={12} /> {c.entry.command} was not found, so Claude could not start Veltr from it.</p>
+      )}
+      <h3 className="set-h3">Claude Desktop</h3>
+      <div className="set-grid">
+        <Row label="Status" help={<>Config file: <span className="set-path">{d.config_path}</span></>}>
+          <span className={d.configured ? "" : "muted"}>
+            {d.configured ? "Added. Claude Desktop starts Veltr when it needs it."
+              : d.has_other_entry ? "Claude Desktop has an older Veltr entry that points somewhere else."
+              : !d.readable ? "The config file could not be read: fix it in Claude Desktop (Settings, Developer, Edit Config)."
+              : "Not added yet."}
+          </span>
+        </Row>
+        <Row label="" help={d.exists ? "Only the Veltr entry is changed. A copy of the old file is kept next to it, ending in .before-veltr." : undefined}>
+          <button className="btn" onClick={add} disabled={busy || !d.readable || d.configured}>
+            <Icon name={d.configured ? "check" : "link"} size={14} />
+            {d.configured ? "Added to Claude Desktop" : d.has_other_entry ? "Update in Claude Desktop" : "Add to Claude Desktop"}
+          </button>
+        </Row>
+      </div>
+      <p className="set-explain">After adding it, quit Claude Desktop fully and open it again. Veltr then appears under its connectors (the tools menu in a chat).</p>
+      <h3 className="set-h3">Claude Code</h3>
+      <p className="set-explain" style={{ marginTop: 0 }}>Run this once in a terminal, then Veltr is available in every Claude Code session:</p>
+      <CopyBlock text={c.claude_code} label="Claude Code command" />
+      <h3 className="set-h3">Other MCP clients</h3>
+      <p className="set-explain" style={{ marginTop: 0 }}>Veltr's MCP server talks over stdio. Add this to the client's MCP server configuration:</p>
+      <CopyBlock text={c.json} label="MCP server configuration" />
+    </>
+  );
+}
+
 function Data() {
   const [f, setF] = useState<Record<string, string | null> | null>(null);
   const { u } = useUpdates(false);
@@ -521,6 +600,7 @@ export function SettingsPage() {
             : cur.id === "solvers" ? <Solvers s={s} patch={patch} />
             : cur.id === "display" ? <Display />
             : cur.id === "updates" ? <Updates />
+            : cur.id === "claude" ? <Claude />
             : cur.id === "data" ? <Data />
             : <About />}
         </div>

@@ -6,11 +6,14 @@
     veltr report PROJECT RUN   write an HTML report for a run
     veltr examples             list example projects;  veltr example ID [--folder DIR] creates one
     veltr info                 hardware, solvers and settings
+    veltr mcp                  MCP server for Claude Desktop, Claude Code and other MCP clients (stdio)
     veltr --self-test          start-up check used by the installers (JSON report, exit code 0 = healthy)
     veltr --uninstall [--purge] remove the installed app; --purge also deletes settings, caches and logs
 
 The server only listens on 127.0.0.1 and every API call needs the per-launch
-session token, so other programs and web pages cannot drive it.
+session token, so web pages and other users of the computer cannot drive it. While the
+app runs, the token is also in a file only this user can read, so that Veltr's own MCP
+server (``veltr mcp``, started by Claude) can work in the open app.
 """
 from __future__ import annotations
 
@@ -163,11 +166,22 @@ def _wait_until_quit(st) -> None:
         pass
 
 
+def _publish(server, st, kind: str) -> None:
+    """Let `veltr mcp` (started by Claude) find this app; best effort, the app works without it."""
+    from .app import mcp
+    try:
+        mcp.publish_session(server.config.port, st.token, kind)
+        st.quit_handlers.append(mcp.clear_session)
+    except OSError as e:
+        print(f"Claude cannot connect to this window: {e}", file=sys.stderr)
+
+
 def cmd_app(args) -> int:
-    from .app import paths
+    from .app import mcp, paths
     mutex = _instance_marker()  # noqa: F841 - held for the life of the process
     port = args.port or (APP_PORT if _port_free(APP_PORT) else 0)
     server, url, st = start_server(port)
+    _publish(server, st, "app")
     webview, why = (None, "browser requested") if args.browser else _webview_usable()
     opened = False
     if webview is not None:
@@ -183,18 +197,27 @@ def cmd_app(args) -> int:
         print(f"Veltr is running at {url}\n(Opening your web browser: {why}.)\nPress Ctrl+C to quit.", flush=True)
         webbrowser.open(url)
         _wait_until_quit(st)
+    mcp.clear_session()
     _stop(server, st)
     return 0
 
 
 def cmd_serve(args) -> int:
+    from .app import mcp
     server, url, st = start_server(args.port)
+    _publish(server, st, "serve")
     print(f"Veltr server: {url}", flush=True)
     if args.open:
         webbrowser.open(url)
     _wait_until_quit(st)
+    mcp.clear_session()
     _stop(server, st)
     return 0
+
+
+def cmd_mcp(args) -> int:
+    from .app.mcp import run_stdio
+    return run_stdio()
 
 
 def _find_setup(p, ref: str) -> dict:
@@ -328,6 +351,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("id")
     s.add_argument("--folder")
     sub.add_parser("info", help="hardware, solvers and settings")
+    sub.add_parser("mcp", help="MCP server for Claude (stdio): lets Claude Desktop or Claude Code use Veltr")
     frozen_setup()
     args = ap.parse_args(argv)
     if args.self_test:
@@ -336,7 +360,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.uninstall:
         return cmd_uninstall(args)
     handlers = {None: cmd_app, "serve": cmd_serve, "run": cmd_run, "report": cmd_report, "examples": cmd_examples,
-                "example": cmd_example, "info": cmd_info}
+                "example": cmd_example, "info": cmd_info, "mcp": cmd_mcp}
     return handlers[args.cmd](args)
 
 

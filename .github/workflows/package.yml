@@ -1,6 +1,6 @@
 # Builds the installable Veltr packages for each platform, installs them with the real install
 # scripts, runs the installed app's self-test, and removes them again with the app's own
-# uninstaller. Called by ci.yml and release.yml.
+# uninstaller. Called by ci.yml, release.yml and release-add.yml.
 name: package
 on:
   workflow_call:
@@ -8,19 +8,47 @@ on:
       retention-days:
         type: number
         default: 7
+      targets:
+        description: The packages to build, comma-separated (mac-arm64, mac-x64, win-x64)
+        type: string
+        default: mac-arm64,mac-x64,win-x64
 
 permissions:
   contents: read
 
 jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      include: ${{ steps.plan.outputs.include }}
+    steps:
+      - name: Platforms to build
+        id: plan
+        env:
+          TARGETS: ${{ inputs.targets }}
+        shell: python
+        run: |
+          import json, os
+          all_ = [
+              {"os": "macos-15", "target": "mac-arm64", "platform": "aarch64-apple-darwin"},
+              {"os": "macos-15-intel", "target": "mac-x64", "platform": "x86_64-apple-darwin"},
+              {"os": "windows-latest", "target": "win-x64", "platform": "x86_64-pc-windows-msvc"},
+          ]
+          want = [t.strip() for t in os.environ["TARGETS"].split(",") if t.strip()]
+          unknown = sorted(set(want) - {m["target"] for m in all_})
+          if unknown or not want:
+              raise SystemExit(f"unknown or no targets: {unknown or want}; use mac-arm64, mac-x64, win-x64")
+          include = [m for m in all_ if m["target"] in want]
+          print(include)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("include=" + json.dumps(include) + "\n")
+
   package:
+    needs: plan
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: macos-15, target: mac-arm64, platform: aarch64-apple-darwin }
-          - { os: macos-15-intel, target: mac-x64, platform: x86_64-apple-darwin }
-          - { os: windows-latest, target: win-x64, platform: x86_64-pc-windows-msvc }
+        include: ${{ fromJSON(needs.plan.outputs.include) }}
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
