@@ -55,6 +55,39 @@ def test_a_part_free_to_move_is_refused_by_every_solver(model, method):
             model.solve_static(held_in_x_only, LOAD, solver=method)
 
 
+def test_a_thin_sheet_is_solved_although_rounding_leaves_a_residual():
+    """400 x 200 x 1.5 mm steel sheet clamped at one end, 1 N at the other. Its stiffness equations are so
+    ill-conditioned that the exact answer rounded to double precision leaves a relative residual of about 7e-6, and
+    every solver was refused on it; the backward error shows that what is left is rounding."""
+    import scipy.sparse.linalg as spla
+
+    from veltr.app.sims import solver_check
+    from veltr.geometry import primitives as P
+    from veltr.meshing.tet import gmsh_mesh
+    sheet = P.box((0.4, 0.2, 0.0015), center=(0.2, 0, 0))
+    h = sheet.diagonal / 30
+    m = gmsh_mesh([("sheet", sheet)], size=h, size_min=0.2 * h, order=2, wall_layers=0)
+    model = S.SolidModel(m, [STEEL])
+    fix = [{"selection": {"kind": "plane", "point": [0, 0, 0], "normal": [1, 0, 0]}}]
+    load = [{"type": "force", "selection": {"kind": "plane", "point": [0.4, 0, 0], "normal": [1, 0, 0]},
+             "value": [0, 0, -1.0]}]
+    r = model.solve_static(fix, load)
+    info = r.summary["solver"]
+    assert info["relative_residual"] > S.RESIDUAL_LIMIT and info["backward_error"] < S.BACKWARD_LIMIT
+    assert solver_check(info)[0]["ok"] and r.summary["equilibrium"]["ok"]
+    # exact to rounding: a step of iterative refinement changes the answer by far less than it would need to matter
+    K, f = model.stiffness(), model.load_vector(load, None, 293.15)
+    cd, _ = model.constrained_dofs(fix)
+    free = np.setdiff1d(np.arange(model.ndof), cd)
+    A, u = K[free][:, free].tocsc(), r.displacement.ravel()[free]
+    du = spla.spsolve(A, f[free] - A @ u)
+    assert np.abs(du).max() < 1e-5 * np.abs(u).max()
+    # and physical: between beam bending (PL^3/3EI, 1.896 mm) and plate bending (that times 1 - nu^2, 1.726 mm)
+    tip = -r.displacement.reshape(-1, 3)[np.abs(m.nodes[:, 0] - 0.4) < 1e-6, 2].mean()
+    beam = 1.0 * 0.4**3 / (3 * 200e9 * 0.2 * 0.0015**3 / 12)
+    assert (1 - 0.3**2) * beam < tip < beam
+
+
 def test_reactions_balance_the_loads(direct):
     eq = direct.summary["equilibrium"]
     assert eq["ok"] and eq["tolerance"] == 0.01

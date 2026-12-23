@@ -9,6 +9,11 @@
   Joints and tubes import from and export to CSV. Claude can build, import, export and read frames through three new
   MCP tools (set_tube_frame, import_frame_csv, export_frame_csv). New example project: Tube-frame chassis.
 
+- **Fix: thin sheet-metal parts were refused with "did not satisfy the equations".** A thin sheet's stiffness
+  equations are so ill-conditioned that even its exact answer, rounded to double precision, leaves a relative residual
+  above the 1e-6 limit (a 400 x 200 x 1.5 mm sheet: 7e-6), so every solver's answer was refused. A residual up to 1e-3
+  is now accepted when the rest is rounding, which the backward error shows (at most 1e-14); the results check shows
+  both. Parts free to move are still refused.
 - **Fix: studies with more than one part failed to mesh, and round parts meshed wrongly or not at all.** A
   structural or thermal study uses every visible part unless you pick some; with two or more imported parts Gmsh
   merged them into one volume and made no elements. Imported round parts (shafts, pins, tubes, hubs: CAD exports a

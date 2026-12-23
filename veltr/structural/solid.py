@@ -545,7 +545,14 @@ class SolveError(RuntimeError):
 DIRECT_MAX_DOFS = 150_000  # "auto" uses the direct solver below this many unknowns
 AMG_MAXITER = 400
 CG_MAXITER = 20_000
-RESIDUAL_LIMIT = 1e-6  # relative residual |A x - b| / |b| above which a solution is refused, whatever the method
+RESIDUAL_LIMIT = 1e-6  # relative residual |A x - b| / |b| a solution must meet, whatever the method...
+# ...unless what is left is rounding: the backward error |A x - b| / (|A| |x| + |b|) (infinity norms) is at rounding
+# level and the residual is still small. A thin sheet's stiffness matrix is so ill-conditioned that its exact answer,
+# rounded to double precision, leaves a relative residual of about 5e-6 (400 x 200 x 1.5 mm plate; backward error
+# 6e-16, and a step of iterative refinement changes the answer by 2e-7 of itself); every solver was refused on it.
+# A part free to move leaves a backward error just as small, but a relative residual of about 2.
+ROUNDING_RESIDUAL_LIMIT = 1e-3
+BACKWARD_LIMIT = 1e-14
 EQUILIBRIUM_TOL = 0.01  # support reactions must balance the applied loads within 1 %
 
 def _advice(method: str) -> str:
@@ -558,11 +565,27 @@ def _advice(method: str) -> str:
     return out + "."
 
 
-def _relative_residual(A, x, b) -> float:
+def _residuals(A, x, b, anorm: float | None = None) -> tuple[float, float]:
+    """(relative residual |A x - b| / |b|, backward error |A x - b| / (|A| |x| + |b|) in infinity norms)."""
+    if x is None or not np.all(np.isfinite(x)):
+        return float("inf"), float("inf")
+    r = A @ x - b
     nb = float(np.linalg.norm(b))
-    if not np.all(np.isfinite(x)):
-        return float("inf")
-    return float(np.linalg.norm(A @ x - b)) / nb if nb > 0 else float(np.linalg.norm(A @ x))
+    rr = float(np.linalg.norm(r)) / nb if nb > 0 else float(np.linalg.norm(r))
+    if anorm is None:
+        anorm = float(abs(A).sum(axis=1).max())
+    den = anorm * float(np.abs(x).max()) + float(np.abs(b).max())
+    be = float(np.abs(r).max()) / den if den > 0 else (0.0 if not r.any() else float("inf"))
+    return (rr if np.isfinite(rr) else float("inf")), be
+
+
+def solution_ok(rr: float, be: float) -> bool:
+    """Does a solve's answer satisfy the equations: a relative residual within RESIDUAL_LIMIT, or within
+    ROUNDING_RESIDUAL_LIMIT with the rest rounding (backward error within BACKWARD_LIMIT)?"""
+    return bool(rr <= RESIDUAL_LIMIT or (rr <= ROUNDING_RESIDUAL_LIMIT and be <= BACKWARD_LIMIT))
+
+
+LIMIT_TEXT = f"at most {RESIDUAL_LIMIT:.0e}, or {ROUNDING_RESIDUAL_LIMIT:.0e} where the rest is rounding error"
 
 
 class _Progress:
@@ -592,7 +615,8 @@ class _Stalled(Exception):
 
 class _Best:
     """Follows an iterative solve: keeps the iterate with the lowest true residual |A x - b| / |b| (checked every
-    `every` iterations) and stops the solve once that has stopped improving after meeting RESIDUAL_LIMIT.
+    `every` iterations) and stops the solve once that has stopped improving after satisfying the equations
+    (solution_ok).
 
     CG reaches a floor set by rounding, about 1e-8 for a thin-walled quadratic mesh, below the 1e-9 target, and
     can then drift back up (to 1e-4 on a tube joint by iteration 400). Without this the last, drifted iterate was
@@ -600,36 +624,36 @@ class _Best:
 
     def __init__(self, A, b, every: int, stall: int):
         self.A, self.b, self.every, self.stall = A, b, every, stall
-        self.nb = max(float(np.linalg.norm(b)), 1e-300)
-        self.k, self.rr, self.x, self.k_best = 0, float("inf"), None, 0
+        self.anorm = float(abs(A).sum(axis=1).max())
+        self.k, self.rr, self.be, self.x, self.k_best = 0, float("inf"), float("inf"), None, 0
         self.mark_rr, self.mark_k = float("inf"), 0
         self.last_rr = None
 
-    def residual(self, x) -> float:
-        r = float(np.linalg.norm(self.b - self.A @ x)) / self.nb
-        return r if np.isfinite(r) else float("inf")
+    def residuals(self, x) -> tuple[float, float]:
+        return _residuals(self.A, x, self.b, self.anorm)
 
     def step(self, x) -> None:
         self.k += 1
         if self.k % self.every:
             return
-        rr = self.last_rr = self.residual(x)
+        rr, be = self.residuals(x)
+        self.last_rr = rr
         if rr < self.rr:
-            self.rr, self.x, self.k_best = rr, x.copy(), self.k
+            self.rr, self.be, self.x, self.k_best = rr, be, x.copy(), self.k
         if rr < 0.5 * self.mark_rr:
             self.mark_rr, self.mark_k = rr, self.k
-        elif self.k - self.mark_k >= self.stall and self.rr <= RESIDUAL_LIMIT:
+        elif self.k - self.mark_k >= self.stall and solution_ok(self.rr, self.be):
             raise _Stalled()
 
     def result(self, x, converged: bool):
-        """(x, relative residual, iteration, how it stopped): the solver's own answer when it converged, otherwise the
-        better of its last iterate and the best one seen."""
+        """(x, relative residual, backward error, iteration, how it stopped): the solver's own answer when it
+        converged, otherwise the better of its last iterate and the best one seen."""
         if converged and x is not None:
-            return x, self.residual(x), self.k, "converged"
-        rr = self.residual(x) if x is not None else float("inf")
+            return (x, *self.residuals(x), self.k, "converged")
+        rr, be = self.residuals(x)
         if self.x is not None and self.rr < rr:
-            return self.x, self.rr, self.k_best, "best iterate"
-        return x, rr, self.k, "last iterate"
+            return self.x, self.rr, self.be, self.k_best, "best iterate"
+        return x, rr, be, self.k, "last iterate"
 
 
 def _direct_seconds(n: int) -> float:
@@ -667,9 +691,10 @@ def linear_solve(A, b, method: str = "auto", coords=None, free=None, tol: float 
 
     progress(fraction, message), optional, is called during the solve (iterations and residual for iterative
     methods, time spent for direct ones); it may raise to stop the solve. Iterative methods aim for `tol`; when
-    rounding stops them short of it, the best iterate is kept (see _Best). Raises SolveError when the answer's
-    relative residual |A x - b| / |b| exceeds RESIDUAL_LIMIT, whatever the method. The returned info carries the
-    method, iterations (for iterative methods), how an iterative solve stopped, and that residual."""
+    rounding stops them short of it, the best iterate is kept (see _Best). Raises SolveError when the answer does not
+    satisfy the equations (solution_ok), whatever the method. The returned info carries the method, iterations (for
+    iterative methods), how an iterative solve stopped, the relative residual |A x - b| / |b| and the backward
+    error."""
     n = A.shape[0]
     auto = method == "auto"
     if auto:
@@ -706,13 +731,13 @@ def linear_solve(A, b, method: str = "auto", coords=None, free=None, tol: float 
             except _Stalled:
                 pass
             converged = x is not None and len(res) > 0 and res[-1] <= tol * max(res[0], 1e-300)
-            x, rr, it, how = best.result(x, converged)
+            x, rr, be, it, how = best.result(x, converged)
             info = {"method": "pyamg SA-AMG + CG", "iterations": it, "stopped": how}
-            if rr > RESIDUAL_LIMIT:
+            if not solution_ok(rr, be):
                 raise SolveError(f"The multigrid solver (pyamg AMG-CG) did not converge: after {best.k} iterations the "
-                                 f"remaining error (relative residual) is {rr:.1e}; it must be at most "
-                                 f"{RESIDUAL_LIMIT:.0e}. " + _advice("amg"))
-            return x, _accepted(info, rr, "amg")
+                                 f"remaining error (relative residual) is {rr:.1e}; it must be {LIMIT_TEXT}. "
+                                 + _advice("amg"))
+            return x, _accepted(info, rr, be, "amg")
     if method == "cg":
         d = A.diagonal()
         Mi = spla.LinearOperator(A.shape, matvec=lambda v: v / d)
@@ -729,19 +754,19 @@ def linear_solve(A, b, method: str = "auto", coords=None, free=None, tol: float 
             x, info = spla.cg(A, b, M=Mi, rtol=tol, maxiter=maxiter, callback=_step)
         except _Stalled:
             pass
-        x, rr, it, how = best.result(x, info == 0)
-        if rr > RESIDUAL_LIMIT:
+        x, rr, be, it, how = best.result(x, info == 0)
+        if not solution_ok(rr, be):
             why = (f"stopped after {best.k:,} iterations without converging" if info >= 0
                    else "broke down (the stiffness matrix is not positive definite: the part can probably move freely)")
             raise SolveError(f"The iterative solver (Jacobi-preconditioned CG) {why}: the remaining error (relative "
-                             f"residual) is {rr:.1e}; it must be at most {RESIDUAL_LIMIT:.0e}. " + _advice("cg"))
-        out = _accepted({"method": "Jacobi-PCG", "info": int(info), "iterations": it, "stopped": how}, rr, "cg")
+                             f"residual) is {rr:.1e}; it must be {LIMIT_TEXT}. " + _advice("cg"))
+        out = _accepted({"method": "Jacobi-PCG", "info": int(info), "iterations": it, "stopped": how}, rr, be, "cg")
         return x, ({**out, "note": note} if note else out)
     try:
         import pypardiso  # type: ignore
 
         x = _with_heartbeat(lambda: pypardiso.spsolve(A.tocsr(), b), progress, n, "direct, PARDISO")
-        return x, _accepted({"method": "PARDISO (MKL)"}, _relative_residual(A, x, b))
+        return x, _accepted({"method": "PARDISO (MKL)"}, *_residuals(A, x, b))
     except ImportError:
         pass
     import warnings
@@ -751,17 +776,17 @@ def linear_solve(A, b, method: str = "auto", coords=None, free=None, tol: float 
             warnings.simplefilter("ignore", spla.MatrixRankWarning)
             return spla.spsolve(A.tocsc(), b)
     x = _with_heartbeat(_superlu, progress, n, "direct")
-    return x, _accepted({"method": "SuperLU direct"}, _relative_residual(A, x, b))
+    return x, _accepted({"method": "SuperLU direct"}, *_residuals(A, x, b))
 
 
-def _accepted(info: dict, rr: float, method: str = "direct") -> dict:
-    """The solve's info with its residual, or SolveError if the equations are not satisfied."""
-    if not rr <= RESIDUAL_LIMIT:
+def _accepted(info: dict, rr: float, be: float, method: str = "direct") -> dict:
+    """The solve's info with its residuals, or SolveError if the equations are not satisfied (solution_ok)."""
+    if not solution_ok(rr, be):
         raise SolveError(f"The {info['method']} solve did not satisfy the equations: the relative residual is "
-                         f"{rr:.1e} (limit {RESIDUAL_LIMIT:.0e}). This usually means the part can move freely in some "
+                         f"{rr:.1e} ({LIMIT_TEXT}). This usually means the part can move freely in some "
                          "direction (a rigid-body motion the supports do not hold) or a part is not connected to the "
                          "rest. " + _advice(method))
-    return {**info, "relative_residual": rr}
+    return {**info, "relative_residual": rr, "backward_error": be}
 
 
 def equilibrium(nodes, loads, reactions, moments=None, reaction_moments=None, tol: float = EQUILIBRIUM_TOL) -> dict:

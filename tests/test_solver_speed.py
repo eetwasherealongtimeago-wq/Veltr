@@ -150,7 +150,7 @@ def test_the_best_iterate_is_kept_when_the_residual_drifts_back_up():
         for r in seq:
             best.step((1 - r) * b)
     assert best.k == 7  # stopped three iterations after the last halving
-    x, rr, k, how = best.result(None, converged=False)
+    x, rr, _, k, how = best.result(None, converged=False)
     assert how == "best iterate" and k == 4 and rr == pytest.approx(1e-8, rel=1e-6)
     assert np.allclose(x, (1 - 1e-8) * b)
 

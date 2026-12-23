@@ -276,14 +276,20 @@ def solver_check(info: dict | None, what: str = "") -> list[dict]:
     """The linear solve's convergence (solid.linear_solve info) as a results check."""
     if not info or info.get("relative_residual") is None:
         return []
-    from ...structural.solid import RESIDUAL_LIMIT
+    from ...structural.solid import LIMIT_TEXT, RESIDUAL_LIMIT, solution_ok
     how = info.get("method", "")
     if info.get("iterations") is not None:
         how += f", {info['iterations']:,} iterations"
-    return [{"name": "Equations solved" + (f" ({what})" if what else ""), "ok": info["relative_residual"] <= RESIDUAL_LIMIT,
-             "value": f"residual {info['relative_residual']:.1e}", "limit": f"at most {RESIDUAL_LIMIT:.0e}",
+    rr, be = info["relative_residual"], info.get("backward_error")
+    rounding = be is not None and rr > RESIDUAL_LIMIT
+    return [{"name": "Equations solved" + (f" ({what})" if what else ""),
+             "ok": solution_ok(rr, be) if be is not None else rr <= RESIDUAL_LIMIT,
+             "value": f"residual {rr:.1e}" + (f" (rounding: backward error {be:.0e})" if rounding else ""),
+             "limit": LIMIT_TEXT,
              "detail": f"{how}. The residual is |K u − f| / |f|: how far the displacements are from satisfying the "
-                       "stiffness equations."}]
+                       "stiffness equations. Where it is above 1e-06 only because of rounding (thin walls make the "
+                       "equations ill-conditioned: the answer rounded to double precision leaves that much), the "
+                       "backward error |K u − f| / (|K| |u| + |f|) shows it: at most 1e-14."}]
 
 
 def estimate(project, setup: dict) -> dict:

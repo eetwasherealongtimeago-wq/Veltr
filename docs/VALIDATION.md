@@ -143,7 +143,12 @@ Example project `beam`: tip deflection 0.383 mm against 0.381 mm by hand calcula
 
 Every static solve (solid and tube frame) is checked before its result is kept: the relative residual |K u − f| / |f|
 must be at most 1e-6, an iterative solve must reach its own tolerance (1e-9) within its iteration limit, and the
-support reactions must balance the applied loads within 1 % in force and in moment. A solve that fails a check fails
+support reactions must balance the applied loads within 1 % in force and in moment. A residual between 1e-6 and 1e-3
+is accepted only when it is rounding error, shown by a backward error |K u − f| / (|K| |u| + |f|) of at most 1e-14:
+thin sheets make the stiffness equations so ill-conditioned that their exact answer, rounded to double precision,
+leaves more than 1e-6 (a 400 × 200 × 1.5 mm sheet: 7e-6, backward error 5e-16; a step of iterative refinement
+changes the answer by less than 1e-5 of itself, and its deflection lies between beam and plate theory). A part free
+to move leaves a backward error just as small but a residual of about 2, and is still refused. A solve that fails a check fails
 the run with the reason; the passed checks are shown with the result (`tests/test_solver_safety.py`).
 
 Tube frames are beam models: joints are rigid, every tube is a round tube of constant section, and local effects at
