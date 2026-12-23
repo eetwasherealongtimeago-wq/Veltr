@@ -20,6 +20,10 @@ from ..results import chart, write_surface
 from . import Param, RunOutput, SimType, equilibrium_check, register, solver_check
 
 # ------------------------------------------------------------------ mesh cache
+# Thin walls get elements no larger than their thickness divided by this: 4 thicknesses. On cantilever sheets 1 to 4 mm
+# thick that is within 0.6 % (deflection and peak stress) of elements no larger than the wall, on a half to a tenth of
+# the unknowns (tests/test_mesh_sizing.py).
+WALL_LAYERS = 0.25
 MESH_PARAMS = ("element_size", "element_order", "size_min_fraction", "wall_layers", "refinements")
 MESHER = "3"  # mesher version, in the mesh cache key: 2 = Veltr's sizing of tessellated parts, 3 = their own patches
 
@@ -94,7 +98,7 @@ def prepare_mesh(project, setup, p, progress=None, threads: int = 0) -> tuple[So
     size, size_min = _mesh_sizes(comps, p)
     m = gmsh_mesh([(c["name"], mm) for c, mm in comps], size=size, order=p.get("element_order", 2),
                   size_min=size_min, progress=progress, threads=threads,
-                  refinements=p.get("refinements") or None, wall_layers=p.get("wall_layers", 1.0))
+                  refinements=p.get("refinements") or None, wall_layers=p.get("wall_layers", WALL_LAYERS))
     m.meta.update({"components": [c["key"] for c, _ in comps], "element_size": size})
     save_solid_mesh(fn, m)
     return m, {"cached": False, "key": key, "path": fn}
@@ -215,9 +219,11 @@ def _mesh_params():
         Param("element_order", 2, "Element order", kind="choice", choices=[1, 2], group="Mesh",
               help="Quadratic (10-node) tetrahedra are strongly recommended for stress."),
         Param("size_min_fraction", 0.2, "Minimum size (fraction)", min=0.01, max=1, group="Mesh", advanced=True),
-        Param("wall_layers", 1.0, "Elements through thin walls", min=0, max=4, group="Mesh", advanced=True,
+        Param("wall_layers", WALL_LAYERS, "Elements per thin-wall thickness", min=0, max=4, group="Mesh", advanced=True,
               help="Walls thinner than the element size get elements no larger than their thickness divided by this "
-                   "(never below the minimum size). 0 meshes them at the element size: faster."),
+                   "(never below the minimum size). 0.25: up to 4 wall thicknesses, within about 0.6 % of finer meshes "
+                   "on thin sheets. 1: no larger than the wall, to check convergence (several times the unknowns). "
+                   "0: off, the element size everywhere."),
         Param("refinements", [], "Local refinements", kind="json", group="Mesh", advanced=True,
               help='[{"type": "sphere", "center": [x,y,z], "radius": r, "size": h}]'),
         Param("default_material", "", "Material for unassigned components", kind="text", group="Materials", advanced=True),
@@ -255,7 +261,7 @@ def _surface_probe(project, setup, p, comps, size, size_min) -> dict | None:
     t0 = time.time()
     try:
         counts = surface_mesh_counts([(c["name"], mm) for c, mm in comps], size=size, size_min=size_min,
-                                     refinements=p.get("refinements") or None, wall_layers=p.get("wall_layers", 1.0))
+                                     refinements=p.get("refinements") or None, wall_layers=p.get("wall_layers", WALL_LAYERS))
     except Exception:
         return None
     if counts is None or len(counts) != len(comps):  # Gmsh busy with a run, or one file holding several solids
@@ -319,7 +325,7 @@ def _mesh_estimate(project, setup, p):
             mesh_s = probe["seconds"]
             basis = "Element count predicted from a surface mesh of the parts (the run's first meshing step); within about 20 %."
         else:
-            n_surf_i = [_surface_count_rule(mm, size, size_min, p.get("wall_layers", 1.0)) for _, mm in comps]
+            n_surf_i = [_surface_count_rule(mm, size, size_min, p.get("wall_layers", WALL_LAYERS)) for _, mm in comps]
             mesh_s = 1e-4 * sum(mm.n_faces for _, mm in comps)
             basis = ("Element count from the part's volume, surfaces and wall thickness (rough: the part is too large "
                      "to surface-mesh for an estimate, or a mesh is being made).")

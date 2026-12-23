@@ -42,8 +42,11 @@
   them) were meshed far too finely: Gmsh read curvature from the triangles and refined almost everywhere towards the
   minimum size (a flat bracket got 218,809 elements where its CAD gets 1,779; a plate with a hole 189,751 for
   2,950). Veltr now sizes them itself, like CAD: 12 elements round curved surfaces, the element size on flat ones,
-  and, new, elements no larger than a thin wall's thickness. Flat and bulky parts mesh and solve many times faster; thin-walled
-  parts cost about what they did. The thin-wall rule is a mesh setting (Elements through thin walls; 0 = off).
+  and, new, elements no larger than four times a thin wall's thickness, which on cantilever sheets 1 to 4 mm thick is
+  within 0.6 % (deflection and peak stress) of elements no larger than the wall, on a half to a tenth of the unknowns
+  (a 400 x 200 x 1.5 mm sheet: 18 s instead of 7 minutes). Flat and bulky parts mesh and solve many times faster. The
+  thin-wall rule is a mesh setting (Elements per thin-wall thickness: 0.25; 1 for elements no larger than the wall;
+  0 = off).
   Meshes made by earlier versions are remade on the next run.
 - **Fix: OpenFOAM (RANS) runs from the app failed.** They stopped at the first line of solver output (a logging call
   with the wrong arguments), and OpenFOAM refuses folders whose path has a space, as the example projects' do
@@ -86,7 +89,8 @@
   That is the first step of the run's own meshing, so thin walls are counted correctly. A 25.4 × 1.6 mm tube T-joint
   is now estimated at 48,800 elements and 99 s; its mesh has 48,520 elements and the run took 91 s. The old rule
   said 1,000 elements and 5 s. The estimate is within 20 % on twelve test parts. Parts over 80,000 input triangles,
-  or a part estimated while another mesh is being made, use a rougher rule that is within a factor of 2. Time and
+  or a part estimated while another mesh is being made, use a rougher rule that is within a factor of 2 on solid
+  parts and plates; on thin curved walls such as tubes it can count half the elements the mesh gets. Time and
   memory follow the solver the run will use, and the panel names that solver and what the count is based on. Once a
   setup is meshed, the estimate shows the mesh's own count.
 - **Fix: multigrid on thin walls.** On a thin-walled tube T-joint (25.4 × 1.6 mm, 290,000 unknowns), multigrid

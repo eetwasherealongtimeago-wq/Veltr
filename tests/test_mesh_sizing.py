@@ -114,12 +114,39 @@ def test_thin_walls_get_elements_no_larger_than_the_wall():
     assert (wall_samples(cyl.vertices, cyl.faces, 0.007, 0.0014)[2] == 0.007).all()
 
 
+def test_the_default_thin_wall_rule_is_accurate_at_a_fraction_of_the_cost():
+    """A 200 x 100 x 1 mm cantilever sheet, 100 N at its end, at the automatic element size (7.5 mm, 7.5 wall
+    thicknesses). Reference, elements no larger than the wall (wall_layers 1): 384,918 unknowns, 401 s on 4 cores,
+    tip 153.303 mm, largest von Mises away from the ends 1091.5 MPa (0.5: 153.252 mm, 1092.9 MPa). The app's default
+    gets within 0.25 % on 54k unknowns in about 8 s; with the rule off the peak stress is 1.9 % low."""
+    from veltr.app.sims import get_type
+    default = next(p.default for p in get_type("structural.static").params if p.name == "wall_layers")
+    assert default == 0.25
+    L, b, t = 0.2, 0.1, 0.001
+    sheet = P.box((L, b, t), center=(L / 2, 0, 0))
+    h = sheet.diagonal / 30
+    fix = [{"selection": {"kind": "plane", "point": [0, 0, 0], "normal": [1, 0, 0]}}]
+    load = [{"type": "force", "selection": {"kind": "plane", "point": [L, 0, 0], "normal": [1, 0, 0]}, "value": [0, 0, -100.0]}]
+    out = {}
+    for layers in (default, 0.0):
+        m = gmsh_mesh([("sheet", sheet)], size=h, size_min=0.2 * h, order=2, wall_layers=layers)
+        model = SolidModel(m, [STEEL])
+        r = model.solve_static(fix, load)
+        away = (m.nodes[:, 0] > 0.1 * L) & (m.nodes[:, 0] < 0.9 * L)
+        out[layers] = (model.ndof, -r.displacement[np.abs(m.nodes[:, 0] - L) < 1e-6, 2].mean(), r.von_mises[away].max())
+    n, tip, peak = out[default]
+    assert n < 0.2 * 384_918
+    assert tip == pytest.approx(153.303e-3, rel=0.004) and peak == pytest.approx(1091.5e6, rel=0.005)
+    assert out[0.0][2] < 0.99 * 1091.5e6  # the rule is worth having: off, the peak stress is low
+
+
 @pytest.mark.slow
 def test_a_thin_walled_tube_joint_is_meshed_finely_enough(tmp_path):
     """25.4 x 1.6 mm tube T-joint, ends fixed, 500 N sideways on the branch. Uniform meshes of 4, 3 and 2 mm gave tip
     deflections of 0.7751, 0.7912 and 0.7963 mm (445k unknowns at 2 mm), converging to about 0.798 mm. At the automatic
-    size (11.4 mm) the joint is within 2.5 % with the wall rule (350k unknowns) and without it (63k). (Before Veltr
-    split tessellated surfaces into remeshable pieces, the mesh without the wall rule was 9 % too stiff.)"""
+    size (11.4 mm) the joint is within 2.5 % with elements no larger than the wall (350k unknowns), with the default
+    rule (elements up to 4 wall thicknesses) and without the rule (63k). (Before Veltr split tessellated surfaces into
+    remeshable pieces, the mesh without the wall rule was 9 % too stiff.)"""
     from test_solver_speed import _tube_tee
     _tube_tee(tmp_path / "tee.stl")
     tee = io.load(str(tmp_path / "tee.stl"), unit="m").components[0].mesh
@@ -127,9 +154,10 @@ def test_a_thin_walled_tube_joint_is_meshed_finely_enough(tmp_path):
     fix = [{"selection": {"kind": "plane", "point": [x, 0, 0], "normal": [1, 0, 0]}} for x in (-0.15, 0.15)]
     load = [{"type": "force", "selection": {"kind": "plane", "point": [0, 0, 0.15], "normal": [0, 0, 1]}, "value": [500.0, 0, 0]}]
     tips = []
-    for layers in (1.0, 0.0):
+    for layers in (1.0, 0.0, 0.25):
         m = gmsh_mesh([("tee", tee)], size=h, size_min=0.2 * h, order=2, wall_layers=layers)
         r = SolidModel(m, [STEEL]).solve_static(fix, load)
         tips.append(r.displacement[np.abs(m.nodes[:, 2] - 0.15) < 1e-6, 0].mean())
     assert tips[0] == pytest.approx(0.798e-3, rel=0.025)
     assert tips[1] == pytest.approx(0.798e-3, rel=0.025)
+    assert tips[2] == pytest.approx(0.798e-3, rel=0.025)
