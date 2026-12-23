@@ -72,6 +72,9 @@
   ("Concept GT.veltr"). Cases in such folders now run in a folder without spaces and are moved into the run when
   done; the run log gets each stage's start and its warnings and errors (every line stays in the case folder). The
   Ahmed body example's RANS setup now runs end to end: Cd 0.263 at the preview preset against the measured 0.285.
+- **Fix: the Concept GT's RANS setup failed in meshing.** snappyHexMesh stopped with "Point ... is not inside the mesh
+  or on a face or edge": the point that marks the fluid side lay exactly on a cell face, as it did for every domain
+  length and cell size Veltr offers. It is now placed inside a cell, off the faces of refined cells too.
 - **Fix: the Wings editor now changes the wing analysis.** Wing (vortex lattice) runs used the old "Wing elements"
   setting and ignored the Wings section, so edits there, and wing variables in an optimisation study, had no effect.
   Runs now use the Wings list; setups made before it keep working from the old setting, and a setup with no wings is

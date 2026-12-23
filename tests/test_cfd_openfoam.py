@@ -243,6 +243,29 @@ def test_the_run_log_keeps_each_stage_start_and_its_problems():
     assert lines == ["blockMesh: started", "simpleFoam: started", "simpleFoam: --> FOAM Warning : bounding k, min: -1e-3"]
 
 
+@pytest.mark.parametrize("upstream", [1.0, 1.5, 2.0, 2.5, 3.0])
+@pytest.mark.parametrize("cells", [8, 10, 12, 16, 20])
+def test_the_mesh_location_point_is_inside_a_cell(upstream, cells):
+    """snappyHexMesh in parallel stops when locationInMesh lies on a cell face; half a body length upstream did
+    whenever (upstream - 0.5) x cells per length was whole (the Concept GT example, 18 cells: "Point (-2.25 -0.9165
+    2.915) is not inside the mesh or on a face or edge"). The point is now inside a base cell, and stays off the
+    faces of the cells refined from it."""
+    import re
+    body = P.ahmed_body(25.0)
+    case = ExternalAeroCase([FoamPart("ahmed", body)], speed=40.0, ground="moving", upstream=upstream,
+                            base_cells_per_length=cells, nprocs=4, wheelbase=None)
+    loc = case.location_in_mesh()
+    dlo, dhi, _, L, h = case.domain()
+    lo, hi = case.bounds()
+    assert np.all(loc > dlo) and np.all(loc < dhi) and loc[0] < lo[0] and loc[2] > hi[2]  # fluid, upstream, above
+    for level in range(6):  # base cells and five levels of refinement
+        f = (loc - dlo) / h * 2 ** level
+        assert np.all(np.abs(f - np.round(f)) > 0.01)
+    text = case._snappy(lo, hi, L, h)
+    written = [float(v) for v in re.search(r"locationInMesh \(([^)]*)\)", text).group(1).split()]
+    assert np.allclose(written, loc, atol=1e-5)
+
+
 @pytest.mark.external
 @pytest.mark.slow
 def test_a_rans_setup_runs_through_the_app(tmp_path, monkeypatch):

@@ -113,6 +113,18 @@ class ExternalAeroCase:
         dhi = dlo + n * h
         return dlo, dhi, n, L, h
 
+    LOCATION_FRACTION = 0.3711  # of a base cell: no dyadic fraction, so off every face also after refinement
+
+    def location_in_mesh(self) -> np.ndarray:
+        """A point in the fluid, upstream and above the body, inside a cell. snappyHexMesh in parallel fails ("is not
+        inside the mesh or on a face or edge") when it lies on a cell face, as half a body length upstream did
+        whenever (upstream - 0.5) x cells per length was a whole number (the Concept GT example: 18 cells)."""
+        lo, hi = self.bounds()
+        dlo, _, n, L, h = self.domain()
+        raw = np.array([lo[0] - 0.5 * L, lo[1] + 0.013 * L, max(hi[2], 0.1) + 0.37 * L])
+        cell = np.clip(np.floor((raw - dlo) / h), 0, n - 1)
+        return dlo + (cell + self.LOCATION_FRACTION) * h
+
     def estimate_cells(self) -> dict:
         dlo, dhi, n, L, h = self.domain()
         base = int(np.prod(n))
@@ -262,8 +274,7 @@ boundary
         surfs = "\n".join(f"        {p.name} {{ level ({p.level[0]} {p.level[1]}); patchInfo {{ type wall; }} }}" for p in self.parts)
         regions = (f"        wake {{ mode inside; levels ((1e15 {self.box_levels[0]})); }}\n"
                    f"        nearBody {{ mode inside; levels ((1e15 {self.box_levels[1]})); }}")
-        # location in mesh: a point in the fluid, upstream above ground
-        loc = np.array([lo[0] - 0.5 * L, lo[1] + 0.013 * L, max(hi[2], 0.1) + 0.37 * L])
+        loc = self.location_in_mesh()
         layers = "\n".join(f"        \"{p.name}\" {{ nSurfaceLayers {p.layers if p.layers is not None else self.layers}; }}" for p in self.parts)
         return f"""castellatedMesh true;
 snap            true;
