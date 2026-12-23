@@ -99,6 +99,7 @@ export interface RunRecord extends RunSummary {
     kinematics?: boolean;
   };
   notes: string[];
+  checks?: { name: string; ok: boolean; value?: string; limit?: string; detail?: string }[];
   setup_snapshot?: Setup;
 }
 
@@ -238,6 +239,7 @@ export interface Param {
   help: string;
   advanced: boolean;
   group: string;
+  hidden?: boolean;
 }
 
 export interface SimType {

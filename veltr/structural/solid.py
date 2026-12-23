@@ -254,6 +254,8 @@ class SolidModel:
                         Mvec = np.asarray(ld["value"], float)
                     else:
                         F = np.asarray(ld["value"], float)
+                        if np.shape(ld.get("point")) != (3,):
+                            raise ValueError(f"remote force '{ld.get('name', t)}' needs the point it acts at: [x, y, z] in m")
                         pt = np.asarray(ld["point"], float)
                         Mvec = np.cross(pt - c, F)
                         fn = wts[:, None] * F[None, :] / wts.sum()
@@ -342,13 +344,19 @@ class SolidModel:
         Kff = K[free][:, free]
         if progress:
             progress(0.25, f"Solving {len(free):,} equations")
-        uf, info = linear_solve(Kff, rhs, method=solver, coords=self.mesh.nodes, free=free)
+        uf, info = linear_solve(Kff, rhs, method=solver, coords=self.mesh.nodes, free=free,
+                                progress=(lambda fr, msg: progress(0.25 + 0.55 * fr, msg)) if progress else None)
         u[free] = uf
         if progress:
             progress(0.8, "Recovering stresses")
         react = K @ u - f
         R = react.reshape(-1, 3)
         res_nodes = np.unique(cd // 3)
+        Rs = np.zeros_like(R)
+        Rs[res_nodes] = R[res_nodes]
+        eq = equilibrium(self.mesh.nodes, f.reshape(-1, 3), Rs)
+        if not eq["ok"]:
+            raise SolveError(equilibrium_error(eq))
         stress_q = self.stress_at_quadrature(u, temperature, t_ref)
         nodal = self.nodal_stress(u, temperature, t_ref)
         vm = von_mises(nodal)
@@ -371,6 +379,7 @@ class SolidModel:
             "mass": self.total_mass(),
             "dofs": int(self.ndof), "free_dofs": int(len(free)), "elements": int(self.mesh.n_elements),
             "solver": info, "solve_time_s": time.time() - t0,
+            "equilibrium": eq,
         }
         if progress:
             progress(1.0, "Done")
@@ -494,7 +503,8 @@ class SolidModel:
         for i in range(len(lf)):
             shapes[i] /= np.abs(shapes[i]).max() or 1.0
         summary = {"load_factors": lf.tolist(), "critical_load_factor": float(lf[0]) if len(lf) else None,
-                   "solve_time_s": time.time() - t0}
+                   "solve_time_s": time.time() - t0,
+                   "prestress": {"solver": st.summary["solver"], "equilibrium": st.summary["equilibrium"]}}
         if progress:
             progress(1.0, "Done")
         return BucklingResult(lf, shapes.reshape(len(lf), -1, 3), summary)
@@ -528,35 +538,269 @@ def rigid_body_modes(coords: np.ndarray) -> np.ndarray:
     return B
 
 
-def linear_solve(A, b, method: str = "auto", coords=None, free=None, tol: float = 1e-9):
-    """Solve SPD system. auto: direct below ~150k dofs, AMG-CG above (if pyamg installed)."""
+class SolveError(RuntimeError):
+    """A linear solve that did not produce a usable answer (not converged, or the equations are not satisfied)."""
+
+
+DIRECT_MAX_DOFS = 150_000  # "auto" uses the direct solver below this many unknowns
+AMG_MAXITER = 400
+CG_MAXITER = 20_000
+RESIDUAL_LIMIT = 1e-6  # relative residual |A x - b| / |b| above which a solution is refused, whatever the method
+EQUILIBRIUM_TOL = 0.01  # support reactions must balance the applied loads within 1 %
+
+def _advice(method: str) -> str:
+    out = ("The displacements and stresses would be wrong, so no result was kept. Check that the supports hold the "
+           "part in every direction and that every part is connected")
+    if method == "cg":
+        return out + "; for a very large model, install pyamg (multigrid) or use a coarser mesh (larger element size)."
+    if method == "amg":
+        return out + "; or use a coarser mesh (larger element size)."
+    return out + "."
+
+
+def _relative_residual(A, x, b) -> float:
+    nb = float(np.linalg.norm(b))
+    if not np.all(np.isfinite(x)):
+        return float("inf")
+    return float(np.linalg.norm(A @ x - b)) / nb if nb > 0 else float(np.linalg.norm(A @ x))
+
+
+class _Progress:
+    """Throttled progress reports from inside a solve: progress(fraction of the solve, message)."""
+
+    def __init__(self, cb, n: int, tol: float, label: str):
+        self.cb, self.n, self.tol, self.label = cb, n, tol, label
+        self.last = 0.0
+
+    def iteration(self, k: int, rel_residual: float | None):
+        if not self.cb:
+            return
+        now = time.time()
+        if now - self.last < 0.5:
+            return
+        self.last = now
+        frac = 0.0
+        if rel_residual is not None and rel_residual > 0:
+            frac = min(max(np.log(1.0 / rel_residual) / np.log(1.0 / self.tol), 0.0), 0.99)
+        res = f", residual {rel_residual:.1e}" if rel_residual is not None else ""
+        self.cb(frac, f"Solving {self.n:,} equations ({self.label}): iteration {k:,}{res}")
+
+
+class _Stalled(Exception):
+    pass
+
+
+class _Best:
+    """Follows an iterative solve: keeps the iterate with the lowest true residual |A x - b| / |b| (checked every
+    `every` iterations) and stops the solve once that has stopped improving after meeting RESIDUAL_LIMIT.
+
+    CG reaches a floor set by rounding, about 1e-8 for a thin-walled quadratic mesh, below the 1e-9 target, and
+    can then drift back up (to 1e-4 on a tube joint by iteration 400). Without this the last, drifted iterate was
+    returned."""
+
+    def __init__(self, A, b, every: int, stall: int):
+        self.A, self.b, self.every, self.stall = A, b, every, stall
+        self.nb = max(float(np.linalg.norm(b)), 1e-300)
+        self.k, self.rr, self.x, self.k_best = 0, float("inf"), None, 0
+        self.mark_rr, self.mark_k = float("inf"), 0
+        self.last_rr = None
+
+    def residual(self, x) -> float:
+        r = float(np.linalg.norm(self.b - self.A @ x)) / self.nb
+        return r if np.isfinite(r) else float("inf")
+
+    def step(self, x) -> None:
+        self.k += 1
+        if self.k % self.every:
+            return
+        rr = self.last_rr = self.residual(x)
+        if rr < self.rr:
+            self.rr, self.x, self.k_best = rr, x.copy(), self.k
+        if rr < 0.5 * self.mark_rr:
+            self.mark_rr, self.mark_k = rr, self.k
+        elif self.k - self.mark_k >= self.stall and self.rr <= RESIDUAL_LIMIT:
+            raise _Stalled()
+
+    def result(self, x, converged: bool):
+        """(x, relative residual, iteration, how it stopped): the solver's own answer when it converged, otherwise the
+        better of its last iterate and the best one seen."""
+        if converged and x is not None:
+            return x, self.residual(x), self.k, "converged"
+        rr = self.residual(x) if x is not None else float("inf")
+        if self.x is not None and self.rr < rr:
+            return self.x, self.rr, self.k_best, "best iterate"
+        return x, rr, self.k, "last iterate"
+
+
+def _direct_seconds(n: int) -> float:
+    """Rough SuperLU time for tet10 elasticity (measured on a 4-core machine): only to move the progress bar."""
+    return max(1.0, 4.0 * (n / 14_000) ** 1.7)
+
+
+def _with_heartbeat(fn, cb, n: int, label: str):
+    """Run fn() (a direct solve, which reports nothing itself) while reporting the time spent every second."""
+    if not cb:
+        return fn()
+    import threading
+
+    done = threading.Event()
+    est = _direct_seconds(n)
+    t0 = time.time()
+
+    def beat():
+        while not done.wait(1.0):
+            el = time.time() - t0
+            try:
+                cb(min(0.9, el / est), f"Solving {n:,} equations ({label}): {el:.0f} s")
+            except Exception:  # a report must never break the solve
+                pass
+    th = threading.Thread(target=beat, daemon=True)
+    th.start()
+    try:
+        return fn()
+    finally:
+        done.set()
+
+
+def linear_solve(A, b, method: str = "auto", coords=None, free=None, tol: float = 1e-9, progress=None):
+    """Solve SPD system. auto: direct below DIRECT_MAX_DOFS unknowns, AMG-CG above (Jacobi-CG if pyamg is missing).
+
+    progress(fraction, message), optional, is called during the solve (iterations and residual for iterative
+    methods, time spent for direct ones); it may raise to stop the solve. Iterative methods aim for `tol`; when
+    rounding stops them short of it, the best iterate is kept (see _Best). Raises SolveError when the answer's
+    relative residual |A x - b| / |b| exceeds RESIDUAL_LIMIT, whatever the method. The returned info carries the
+    method, iterations (for iterative methods), how an iterative solve stopped, and that residual."""
     n = A.shape[0]
-    if method == "auto":
-        method = "direct" if n < 150_000 else "amg"
+    auto = method == "auto"
+    if auto:
+        method = "direct" if n < DIRECT_MAX_DOFS else "amg"
+    note = None
     if method == "amg":
         try:
             import pyamg
-
+        except ImportError:
+            method = "cg"
+            if auto:
+                note = (f"pyamg is not installed, so this model ({n:,} unknowns) was solved with the slower "
+                        "Jacobi-preconditioned CG. The Veltr app includes pyamg; from source, pip install pyamg.")
+        else:
             Bm = None
             if coords is not None and free is not None:
                 Bfull = rigid_body_modes(coords)
                 Bm = Bfull[free]
+            if progress:
+                progress(0.0, f"Solving {n:,} equations (multigrid): building the hierarchy")
             ml = pyamg.smoothed_aggregation_solver(A.tocsr(), B=Bm, max_coarse=500)
             res = []
-            x = ml.solve(b, tol=tol, accel="cg", maxiter=400, residuals=res)
-            return x, {"method": "pyamg SA-AMG + CG", "iterations": len(res), "residual": float(res[-1] / max(res[0], 1e-300))}
-        except ImportError:
-            method = "cg"
+            maxiter = AMG_MAXITER
+            rep = _Progress(progress, n, tol, "multigrid")
+            best = _Best(A, b, every=5, stall=50)
+
+            def _step(xk):
+                best.step(xk)
+                rep.iteration(best.k, best.last_rr if best.last_rr is not None else
+                              (res[-1] / max(res[0], 1e-300) if res else None))
+            x = None
+            try:
+                x = ml.solve(b, tol=tol, accel="cg", maxiter=maxiter, residuals=res, callback=_step)
+            except _Stalled:
+                pass
+            converged = x is not None and len(res) > 0 and res[-1] <= tol * max(res[0], 1e-300)
+            x, rr, it, how = best.result(x, converged)
+            info = {"method": "pyamg SA-AMG + CG", "iterations": it, "stopped": how}
+            if rr > RESIDUAL_LIMIT:
+                raise SolveError(f"The multigrid solver (pyamg AMG-CG) did not converge: after {best.k} iterations the "
+                                 f"remaining error (relative residual) is {rr:.1e}; it must be at most "
+                                 f"{RESIDUAL_LIMIT:.0e}. " + _advice("amg"))
+            return x, _accepted(info, rr, "amg")
     if method == "cg":
         d = A.diagonal()
         Mi = spla.LinearOperator(A.shape, matvec=lambda v: v / d)
-        x, info = spla.cg(A, b, M=Mi, rtol=tol, maxiter=20000)
-        return x, {"method": "Jacobi-PCG", "info": int(info)}
+        rep = _Progress(progress, n, tol, "Jacobi CG")
+        best = _Best(A, b, every=20, stall=1000)
+
+        def _step(xk):
+            best.step(xk)
+            if best.k % 20 == 0:
+                rep.iteration(best.k, best.last_rr)
+        maxiter = CG_MAXITER
+        x, info = None, 1
+        try:
+            x, info = spla.cg(A, b, M=Mi, rtol=tol, maxiter=maxiter, callback=_step)
+        except _Stalled:
+            pass
+        x, rr, it, how = best.result(x, info == 0)
+        if rr > RESIDUAL_LIMIT:
+            why = (f"stopped after {best.k:,} iterations without converging" if info >= 0
+                   else "broke down (the stiffness matrix is not positive definite: the part can probably move freely)")
+            raise SolveError(f"The iterative solver (Jacobi-preconditioned CG) {why}: the remaining error (relative "
+                             f"residual) is {rr:.1e}; it must be at most {RESIDUAL_LIMIT:.0e}. " + _advice("cg"))
+        out = _accepted({"method": "Jacobi-PCG", "info": int(info), "iterations": it, "stopped": how}, rr, "cg")
+        return x, ({**out, "note": note} if note else out)
     try:
         import pypardiso  # type: ignore
 
-        return pypardiso.spsolve(A.tocsr(), b), {"method": "PARDISO (MKL)"}
+        x = _with_heartbeat(lambda: pypardiso.spsolve(A.tocsr(), b), progress, n, "direct, PARDISO")
+        return x, _accepted({"method": "PARDISO (MKL)"}, _relative_residual(A, x, b))
     except ImportError:
         pass
-    x = spla.spsolve(A.tocsc(), b)
-    return x, {"method": "SuperLU direct"}
+    import warnings
+
+    def _superlu():
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", spla.MatrixRankWarning)
+            return spla.spsolve(A.tocsc(), b)
+    x = _with_heartbeat(_superlu, progress, n, "direct")
+    return x, _accepted({"method": "SuperLU direct"}, _relative_residual(A, x, b))
+
+
+def _accepted(info: dict, rr: float, method: str = "direct") -> dict:
+    """The solve's info with its residual, or SolveError if the equations are not satisfied."""
+    if not rr <= RESIDUAL_LIMIT:
+        raise SolveError(f"The {info['method']} solve did not satisfy the equations: the relative residual is "
+                         f"{rr:.1e} (limit {RESIDUAL_LIMIT:.0e}). This usually means the part can move freely in some "
+                         "direction (a rigid-body motion the supports do not hold) or a part is not connected to the "
+                         "rest. " + _advice(method))
+    return {**info, "relative_residual": rr}
+
+
+def equilibrium(nodes, loads, reactions, moments=None, reaction_moments=None, tol: float = EQUILIBRIUM_TOL) -> dict:
+    """Do the support reactions balance the applied loads?
+
+    nodes (n,3); loads and reactions (n,3) nodal forces (reactions zero away from the supports); optional nodal
+    moments (n,3) for beam models. Sums forces, and moments about the centroid of the nodes, of loads plus reactions.
+    The out-of-balance force is relative to the net applied force, the moment to the net applied moment; where the
+    loads (nearly) cancel, to 1 % of the gross load (sum of nodal load magnitudes, and of their moments)."""
+    x = np.asarray(nodes, float)
+    F = np.asarray(loads, float).reshape(-1, 3)
+    R = np.asarray(reactions, float).reshape(-1, 3)
+    r = x - x.mean(0)
+    Ma = np.cross(r, F).sum(0) + (np.asarray(moments, float).reshape(-1, 3).sum(0) if moments is not None else 0.0)
+    Mr = np.cross(r, R).sum(0) + (np.asarray(reaction_moments, float).reshape(-1, 3).sum(0) if reaction_moments is not None else 0.0)
+    Fa, Fr = F.sum(0), R.sum(0)
+    dF, dM = Fa + Fr, Ma + Mr
+    gross_F = float(np.linalg.norm(F, axis=1).sum())
+    gross_M = float((np.linalg.norm(r, axis=1) * np.linalg.norm(F, axis=1)).sum())
+    if moments is not None:
+        gross_M += float(np.linalg.norm(np.asarray(moments, float).reshape(-1, 3), axis=1).sum())
+    size = float(np.linalg.norm(x.max(0) - x.min(0))) if len(x) else 0.0
+    basis_F = max(float(np.linalg.norm(Fa)), 0.01 * gross_F)
+    basis_M = max(float(np.linalg.norm(Ma)), 0.01 * gross_M, 0.01 * basis_F * size)
+    if basis_F <= 0 and basis_M <= 0:
+        rel_F = rel_M = 0.0  # no load at all
+    else:
+        tiny = 1e-300
+        rel_F = float(np.linalg.norm(dF)) / max(basis_F, tiny) if basis_F > 0 else 0.0
+        rel_M = float(np.linalg.norm(dM)) / max(basis_M, tiny) if basis_M > 0 else 0.0
+    rel = max(rel_F, rel_M)
+    return {"applied_force_N": Fa.tolist(), "reaction_force_N": Fr.tolist(), "force_imbalance_N": dF.tolist(),
+            "applied_moment_Nm": Ma.tolist(), "reaction_moment_Nm": Mr.tolist(), "moment_imbalance_Nm": dM.tolist(),
+            "moment_about": x.mean(0).tolist(),
+            "relative_force": rel_F, "relative_moment": rel_M, "relative": rel, "tolerance": tol, "ok": bool(rel <= tol)}
+
+
+def equilibrium_error(eq: dict) -> str:
+    return (f"The support reactions do not balance the loads: the out-of-balance {'force' if eq['relative_force'] >= eq['relative_moment'] else 'moment'} "
+            f"is {eq['relative'] * 100:.3g} % of the applied load (limit {eq['tolerance'] * 100:.3g} %). "
+            "The solve is not trustworthy, so no result was kept. Check that the supports hold the part and that "
+            "every part is connected.")

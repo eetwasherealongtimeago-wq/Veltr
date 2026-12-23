@@ -145,6 +145,11 @@ def run_report(project, rid: str, compare_to: str | None = None, level: str = "b
         blocks.append({"type": "text", "title": "Method", "text": " ".join(method)})
     if run.get("validation"):
         blocks.append({"type": "text", "title": "Validation basis", "text": run["validation"]})
+    if run.get("checks"):
+        blocks.append({"type": "table", "title": "Checks of this solve", "columns": ["Check", "Result", "Limit", "Passed"],
+                       "rows": [[c["name"], c.get("value", ""), c.get("limit", ""), "yes" if c.get("ok") else "NO"]
+                                for c in run["checks"]],
+                       "caption": " ".join(c.get("detail", "") for c in run["checks"] if c.get("detail"))})
     items = list(run.get("assumptions") or [])
     if items:
         blocks.append({"type": "assumptions", "items": items})

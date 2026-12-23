@@ -1,0 +1,216 @@
+"""Large structural models: multigrid (pyamg) ships with the app and is used above the direct-solver limit, the
+fallback without it says so, and every solver reports progress while it runs."""
+import os
+import sys
+import time
+
+import numpy as np
+import pytest
+
+from veltr.meshing.tet import box_mesh
+from veltr.structural import solid as S
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STEEL = {"E": 200e9, "nu": 0.3, "density": 7850, "alpha": 12e-6, "yield": 250e6, "uts": 400e6, "k": 50, "cp": 480}
+FIX = [{"selection": {"kind": "plane", "point": [0, 0, 0], "normal": [1, 0, 0]}}]
+LOAD = [{"type": "force", "selection": {"kind": "plane", "point": [1.0, 0, 0], "normal": [1, 0, 0]}, "value": [0, 0, -1000.0]}]
+
+
+@pytest.fixture(scope="module")
+def model():
+    return S.SolidModel(box_mesh((1.0, 0.05, 0.1), (20, 2, 3)), [STEEL])
+
+
+@pytest.fixture(scope="module")
+def direct(model):
+    return model.solve_static(FIX, LOAD)
+
+
+def test_the_app_bundles_pyamg_with_its_metadata():
+    """pyamg's __init__ reads its version from its package metadata; PyInstaller leaves that out unless asked, and
+    then `import pyamg` fails in the app (the 0.3.x apps reported pyamg: false and used Jacobi-CG)."""
+    spec = open(os.path.join(ROOT, "packaging", "veltr.spec"), encoding="utf-8").read()
+    assert 'copy_metadata("pyamg")' in spec and 'collect_submodules("pyamg")' in spec
+    import tomllib
+    with open(os.path.join(ROOT, "pyproject.toml"), "rb") as f:
+        extras = tomllib.load(f)["project"]["optional-dependencies"]
+    assert any(d.startswith("pyamg") for d in extras["all"])  # the package build installs .[all]
+    wf = open(os.path.join(ROOT, ".github", "workflows", "package.yml"), encoding="utf-8").read()
+    assert ".[all" in wf
+
+
+def test_self_test_runs_a_multigrid_solve_and_requires_it_in_the_app():
+    from veltr import selftest
+    out = selftest._multigrid()
+    assert out["difference_from_direct"] < 1e-6 and out["iterations"] > 0
+    src = open(selftest.__file__, encoding="utf-8").read()
+    assert 'rep.run("multigrid solver (large models)", _multigrid, required=frozen)' in src
+
+
+def test_auto_uses_multigrid_above_the_direct_limit(model, direct, monkeypatch):
+    monkeypatch.setattr(S, "DIRECT_MAX_DOFS", 1000)
+    r = model.solve_static(FIX, LOAD)
+    info = r.summary["solver"]
+    assert info["method"].startswith("pyamg") and "note" not in info
+    assert np.abs(r.displacement - direct.displacement).max() <= 1e-6 * np.abs(direct.displacement).max()
+
+
+def test_below_the_limit_the_direct_solver_is_unchanged(model, direct):
+    assert model.ndof < S.DIRECT_MAX_DOFS == 150_000
+    assert direct.summary["solver"]["method"] in ("SuperLU direct", "PARDISO (MKL)")
+
+
+def test_without_pyamg_the_fallback_says_so(model, direct, monkeypatch):
+    monkeypatch.setattr(S, "DIRECT_MAX_DOFS", 1000)
+    monkeypatch.setitem(sys.modules, "pyamg", None)
+    r = model.solve_static(FIX, LOAD)
+    info = r.summary["solver"]
+    assert info["method"] == "Jacobi-PCG" and "pyamg is not installed" in info["note"]
+    assert np.abs(r.displacement - direct.displacement).max() <= 1e-6 * np.abs(direct.displacement).max()
+
+
+@pytest.mark.parametrize("method", ["amg", "cg"])
+def test_iterative_solves_report_iterations_and_residual(model, method):
+    seen = []
+    model.solve_static(FIX, LOAD, solver=method, progress=lambda f, m: seen.append((f, m)))
+    solving = [(f, m) for f, m in seen if m.startswith("Solving")]
+    assert solving, seen
+    assert any("iteration" in m and "residual" in m for _, m in solving)
+    fr = [f for f, _ in solving]
+    assert all(0.25 <= f <= 0.8 for f in fr)  # the solve's share of solve_static's progress
+
+
+def test_direct_solves_report_the_time_spent():
+    seen = []
+    S._with_heartbeat(lambda: time.sleep(2.3), lambda f, m: seen.append((f, m)), 200_000, "direct")
+    assert len(seen) >= 2 and all("200,000 equations (direct)" in m and m.endswith(" s") for _, m in seen)
+    assert 0 < seen[0][0] < seen[-1][0] <= 0.9
+
+
+def test_a_progress_callback_can_stop_a_long_solve(model):
+    class Stop(Exception):
+        pass
+
+    def cb(f, m):
+        if "iteration" in m:
+            raise Stop()
+    with pytest.raises(Stop):
+        model.solve_static(FIX, LOAD, solver="cg", progress=cb)
+
+
+def test_run_notes_name_the_fallback(tmp_path, monkeypatch):
+    monkeypatch.setenv("VELTR_HOME", str(tmp_path / "home"))
+    from veltr.app.state import AppState
+    from veltr.examples import create_example
+    st = AppState(autosave=False)
+    try:
+        p = st.open_project(create_example("beam", str(tmp_path / "projects")))
+        sid = next(s["id"] for s in p.data["setups"].values() if s["type"] == "structural.static")
+        p.update("setups", sid, {"params": {"element_size": 0.025}})
+        monkeypatch.setattr(S, "DIRECT_MAX_DOFS", 1000)
+        monkeypatch.setitem(sys.modules, "pyamg", None)
+        rec = st.run_sync(sid, timeout=600, use_cache=False)
+        assert rec["status"] == "done"
+        assert any("pyamg is not installed" in n for n in rec["notes"])
+        assert rec["checks"][0]["ok"] and "Jacobi-PCG" in rec["checks"][0]["detail"]
+    finally:
+        st.shutdown()
+
+
+# ------------------------------------------------------------------ rounding floor
+def _system(model):
+    K = model.stiffness()
+    f = model.load_vector(LOAD)
+    cd, _ = model.constrained_dofs(FIX)
+    free = np.setdiff1d(np.arange(model.ndof), cd)
+    return K[free][:, free].tocsr(), f[free], free
+
+
+def test_a_solve_that_reaches_its_target_is_unchanged(model):
+    """Following the solve only watches it: a multigrid solve that converges returns pyamg's own answer."""
+    import pyamg
+    A, b, free = _system(model)
+    np.random.seed(7)  # pyamg estimates spectral radii from a random start vector
+    x, info = S.linear_solve(A, b, method="amg", coords=model.mesh.nodes, free=free)
+    assert info["stopped"] == "converged"
+    np.random.seed(7)
+    ml = pyamg.smoothed_aggregation_solver(A, B=S.rigid_body_modes(model.mesh.nodes)[free], max_coarse=500)
+    x0 = ml.solve(b, tol=1e-9, accel="cg", maxiter=S.AMG_MAXITER)
+    assert np.abs(x - x0).max() <= 1e-12 * np.abs(x0).max()
+
+
+def test_the_best_iterate_is_kept_when_the_residual_drifts_back_up():
+    """CG can reach a rounding floor above its target and drift up from it (a thin-walled tube joint went from 1e-8
+    to 1e-4 by iteration 400); the best iterate is the answer, and the solve stops once it stops improving."""
+    import scipy.sparse as sp
+    A, b = sp.identity(4, format="csr"), np.ones(4)
+    best = S._Best(A, b, every=1, stall=3)
+    seq = [1e-1, 1e-3, 1e-7, 1e-8, 2e-8, 1e-7, 1e-5]
+    with pytest.raises(S._Stalled):
+        for r in seq:
+            best.step((1 - r) * b)
+    assert best.k == 7  # stopped three iterations after the last halving
+    x, rr, k, how = best.result(None, converged=False)
+    assert how == "best iterate" and k == 4 and rr == pytest.approx(1e-8, rel=1e-6)
+    assert np.allclose(x, (1 - 1e-8) * b)
+
+
+def test_a_drift_above_the_limit_does_not_stop_the_solve_early():
+    import scipy.sparse as sp
+    best = S._Best(sp.identity(2, format="csr"), np.ones(2), every=1, stall=2)
+    for r in [1e-1, 1e-3, 1e-3, 1e-3, 1e-3]:  # stalled, but nothing acceptable yet: keep iterating
+        best.step((1 - r) * np.ones(2))
+    assert best.rr > S.RESIDUAL_LIMIT
+
+
+@pytest.mark.parametrize("method", ["amg", "cg"])
+def test_a_target_below_rounding_still_gives_an_accepted_answer(model, direct, method):
+    A, b, free = _system(model)
+    x, info = S.linear_solve(A, b, method=method, coords=model.mesh.nodes, free=free, tol=1e-18)
+    assert info["stopped"] != "converged" and info["relative_residual"] <= S.RESIDUAL_LIMIT
+    u = np.zeros(model.ndof)
+    u[free] = x
+    assert np.abs(u.reshape(-1, 3) - direct.displacement).max() <= 1e-6 * np.abs(direct.displacement).max()
+
+
+def _tube_tee(path, od=0.0254, wall=0.0016, length=0.3, branch=0.15):
+    """A sealed-off thin-walled tube T-joint (25.4 x 1.6 mm), written as STL by Gmsh's OpenCASCADE kernel."""
+    import gmsh
+    gmsh.initialize()
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        o = gmsh.model.occ
+        a = o.addCylinder(-length / 2, 0, 0, length, 0, 0, od / 2)
+        c = o.addCylinder(0, 0, 0, 0, 0, branch, od / 2)
+        ai = o.addCylinder(-length / 2 - 0.01, 0, 0, length + 0.02, 0, 0, od / 2 - wall)
+        ci = o.addCylinder(0, 0, 0, 0, 0, branch + 0.01, od / 2 - wall)
+        outer, _ = o.fuse([(3, a)], [(3, c)])
+        inner, _ = o.fuse([(3, ai)], [(3, ci)])
+        o.cut(outer, inner)
+        o.synchronize()
+        gmsh.option.setNumber("Mesh.MeshSizeMax", 0.004)
+        gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 36)
+        gmsh.model.mesh.generate(2)
+        gmsh.write(str(path))
+    finally:
+        gmsh.finalize()
+
+
+@pytest.mark.slow
+def test_a_thin_walled_tube_joint_solves_with_multigrid(tmp_path):
+    """The case that failed: 290k unknowns, multigrid reaches about 1e-8 and drifted back up to 1e-4."""
+    from veltr.geometry import io
+    from veltr.meshing.tet import gmsh_mesh
+    _tube_tee(tmp_path / "tee.stl")
+    mesh = io.load(str(tmp_path / "tee.stl"), unit="m").components[0].mesh
+    h = mesh.diagonal / 30
+    m = gmsh_mesh([("tee", mesh)], size=h, order=2, size_min=0.2 * h, sizing="gmsh")  # the mesh it failed on
+    model = S.SolidModel(m, [STEEL])
+    assert model.ndof > S.DIRECT_MAX_DOFS
+    r = model.solve_static([{"selection": {"kind": "plane", "point": [-0.15, 0, 0], "normal": [1, 0, 0]}},
+                            {"selection": {"kind": "plane", "point": [0.15, 0, 0], "normal": [1, 0, 0]}}],
+                           [{"type": "force", "selection": {"kind": "plane", "point": [0, 0, 0.15], "normal": [0, 0, 1]},
+                             "value": [500.0, 0, 0]}])
+    info = r.summary["solver"]
+    assert info["method"].startswith("pyamg") and info["relative_residual"] <= 1e-7
+    assert r.summary["equilibrium"]["ok"]

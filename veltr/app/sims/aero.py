@@ -423,14 +423,36 @@ def _foam_live_coeffs(hist: list, average_fraction: float) -> dict:
 
 
 def foam_run(rc) -> RunOutput:
+    import shutil
+
+    from ...cfd.openfoam.runner import case_workdir
+    foam = _foam_env(rc)
+    final = rc.path("case")
+    cdir = case_workdir(final, foam, rc.run["id"])
+    if cdir != final:
+        rc.log(f"OpenFOAM rejects this run folder's path; running the case in {cdir} and moving it here afterwards")
+    try:
+        out = _foam_run(rc, foam, cdir)
+    finally:
+        if cdir != final and os.path.isdir(cdir):
+            try:
+                if os.path.isdir(final):
+                    shutil.rmtree(final)
+                shutil.move(cdir, final)
+            except OSError as e:
+                rc.log(f"the case stays in {cdir}: moving it to the run folder failed ({e})")
+                final = cdir
+    out.summary["case_dir"] = final
+    return out
+
+
+def _foam_run(rc, foam, cdir: str) -> RunOutput:
     from ...cfd.openfoam import post
     from ...cfd.openfoam.runner import run_case
     p = rc.params
     env = rc.environment()
     fc = flow_conditions(env, p)
-    foam = _foam_env(rc)
     case = _foam_case(rc, p, fc)
-    cdir = rc.path("case")
     rc.progress(0.01, "Writing OpenFOAM case")
     case.write(cdir)
     hist = []
@@ -453,7 +475,7 @@ def foam_run(rc) -> RunOutput:
                     live[0] if live else None)
 
     out = run_case(cdir, foam, nprocs=case.nprocs, iterations=p["iterations"], progress=progress, cancel=rc.cancelled,
-                   log_cb=rc.log, on_write=on_write)
+                   log_cb=foam_log(rc.log), on_write=on_write)
     if rc.cancelled() and len(hist) < 2:
         from ..jobs import Cancelled
         raise Cancelled()
@@ -512,6 +534,21 @@ def _tri_to_vertex(V, T, vals):
     return num / np.maximum(den, 1e-300)
 
 
+def foam_log(log):
+    """The runner's (stage, line) log callback, for the run's log: each stage's start, and warnings and errors.
+    OpenFOAM prints thousands of lines per run; every line stays in the case folder (log.<stage>)."""
+    seen = set()
+
+    def cb(stage: str, line: str):
+        if stage not in seen:
+            seen.add(stage)
+            log(f"{stage}: started")
+        low = line.lower()
+        if "fatal" in low or "error" in low or "warning" in low:
+            log(f"{stage}: {line.strip()}")
+    return cb
+
+
 def _foam_available():
     from ..system import solvers
     s = solvers().get("openfoam", {})
@@ -556,12 +593,19 @@ register(SimType(
 
 
 # ================================================================== VLM
+def vlm_wings(setup: dict, p: dict) -> list:
+    """The wing elements to analyse: the setup's Wings list (what the Wings editor and the optimiser change), or, for
+    setups made before it existed, the 'wings' setting."""
+    w = setup.get("wings")
+    return p["wings"] if w is None else w
+
+
 def vlm_run(rc) -> RunOutput:
     from ...cfd import vlm
     p = rc.params
-    wings = p["wings"]
+    wings = vlm_wings(rc.setup, p)
     if not wings:
-        raise ValueError("define at least one wing element")
+        raise ValueError("define at least one wing element (Simulation > Wings)")
     surfaces = []
     for i, w in enumerate(wings):
         inv = w.get("inverted", True)
@@ -610,8 +654,8 @@ register(SimType(
         Param("alpha_deg", 0.0, "Angle of attack", "deg", min=-20, max=20),
         Param("ground_effect", True, "Ground effect", kind="bool"),
         Param("wings", [{"name": "rear wing", "span": 1.2, "chord": 0.30, "airfoil": "6412", "incidence_deg": 8.0, "height": 1.05,
-                         "x_le": 4.2, "inverted": True}], "Wing elements", kind="json",
-              help="span, chord (m), airfoil (NACA 4-digit), incidence_deg (for inverted elements positive = leading edge down = more downforce), "
+                         "x_le": 4.2, "inverted": True}], "Wing elements", kind="json", hidden=True,
+              help="Used only when the setup has no Wings list (setups made before it existed). span, chord (m), airfoil (NACA 4-digit), incidence_deg (for inverted elements positive = leading edge down = more downforce), "
                    "height above ground (m), x_le, taper, sweep_deg, inverted"),
         Param("n_chord", 8, "Chordwise panels", kind="int", min=2, max=30, advanced=True),
         Param("n_span", 24, "Spanwise panels (half span)", kind="int", min=4, max=120, advanced=True),
@@ -619,7 +663,9 @@ register(SimType(
     presets={"preview": {"n_chord": 4, "n_span": 12}, "standard": {"n_chord": 8, "n_span": 24}, "high": {"n_chord": 14, "n_span": 48}},
     preset_notes={"preview": "Coarse lattice (≈1-2% on CL).", "standard": "Converged to <0.5% on CL for typical wings.",
                   "high": "Lattice-converged; remaining error is the potential-flow model itself."},
-    estimate=lambda project, setup, p: {"seconds": 1.0 + 1e-6 * (len(p["wings"]) * p["n_chord"] * p["n_span"] * 2) ** 2, "memory_bytes": 5e7},
+    estimate=lambda project, setup, p: {"seconds": 1.0 + 1e-6 * (len(vlm_wings(setup, p)) * p["n_chord"] * p["n_span"] * 2) ** 2,
+                                        "memory_bytes": 5e7},
+    check=lambda project, setup, p: [] if vlm_wings(setup, p) else ["There are no wing elements: add one in the Wings section."],
     resource="light", needs=("none",), insight_kinds=(), version="1",
     validation="Lift slope vs lifting-surface reference values, elliptic-wing span efficiency, high-AR limit, camber zero-lift angle, ground-effect trend (tests/test_aero_vlm.py).",
     status="validated"))

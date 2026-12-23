@@ -197,6 +197,9 @@ class AppState:
         ok, why = st.is_available()
         if not ok:
             raise RuntimeError(f"{st.name} is unavailable: {why}")
+        blocking = sims.problems(p, setup)
+        if blocking:
+            raise ValueError("This run cannot start yet: " + " ".join(blocking))
         est = sims.estimate(p, setup)
         if "error" in est:
             raise ValueError(f"setup is incomplete: {est['error']}")

@@ -2,15 +2,96 @@
 
 ## [Unreleased]
 
-- **Automated drivers hold their line near the limit:** they now also feel the car's yaw and steer against rotation
+- **Tube frames.** A new simulation type for space-frame chassis: joints, round tubes (outside diameter, wall,
+  material), fixed joints, and forces and moments at joints. Results per tube: stress and safety factor, movement,
+  axial force, Euler buckling factor, the frame's buckling load factor, and in a torsion test the frame's torsional
+  stiffness and each tube's share of the twist, all coloured on the tubes in 3D and listed in a sortable table.
+  Joints and tubes import from and export to CSV. Claude can build, import, export and read frames through three new
+  MCP tools (set_tube_frame, import_frame_csv, export_frame_csv). New example project: Tube-frame chassis.
+
+- **Faster meshes of imported parts, as accurate.** Parts imported as triangles (STL, and STEP/IGES as Veltr reads
+  them) were meshed far too finely: Gmsh read curvature from the triangles and refined almost everywhere towards the
+  minimum size (a flat bracket got 218,809 elements where its CAD gets 1,779; a plate with a hole 189,751 for
+  2,950). Veltr now sizes them itself, like CAD: 12 elements round curved surfaces, the element size on flat ones,
+  and, new, elements no larger than a thin wall's thickness, which keeps the stiffness of thin-walled parts right
+  (a tube joint was 9 % too stiff without it). Flat and bulky parts mesh and solve many times faster; thin-walled
+  parts cost about what they did. The thin-wall rule is a mesh setting (Elements through thin walls; 0 = off).
+  Meshes made by earlier versions are remade on the next run.
+- **Fix: OpenFOAM (RANS) runs from the app failed.** They stopped at the first line of solver output (a logging call
+  with the wrong arguments), and OpenFOAM refuses folders whose path has a space, as the example projects' do
+  ("Concept GT.veltr"). Cases in such folders now run in a folder without spaces and are moved into the run when
+  done; the run log gets each stage's start and its warnings and errors (every line stays in the case folder). The
+  Ahmed body example's RANS setup now runs end to end: Cd 0.263 at the preview preset against the measured 0.285.
+- **Fix: the Wings editor now changes the wing analysis.** Wing (vortex lattice) runs used the old "Wing elements"
+  setting and ignored the Wings section, so edits there, and wing variables in an optimisation study, had no effect.
+  Runs now use the Wings list; setups made before it keep working from the old setting, and a setup with no wings is
+  reported before the run starts.
+- **Fix: list settings are no longer overwritten.** Settings that hold a list or an object (local mesh refinements,
+  torsion probe, fatigue) showed as "[object Object]", and clicking into one and away saved that text over the real
+  value. They are now edited as JSON, text that does not parse is not saved (with the reason shown), and the solver
+  service rejects such text from any client.
+
+- **Sharp corners.** When the peak stress sits on a sharp inside corner, where linear elasticity has no finite
+  stress, the results now say it may be a mesh effect and report the stress a short distance away: half the wall
+  thickness there, or two element sizes if that is further. It appears as a warning at the top of the run's results
+  (with "Show the corner" to mark it in the viewport), a "von Mises near the sharp corner" result, the
+  stress-concentration insight, a run note in reports and in Claude's get_run. The peak and safety factor
+  are reported as before. Checked on an L-bracket: the corner's peak climbs from 75.8 to 83.7 MPa as the mesh is
+  refined, while the reading stays within 1 % and matches beam theory (58.0 MPa) within 3 %. A 4 mm fillet is not
+  flagged.
+- **Missing material.** A part without a material (or with an unknown one) is now reported beside the Run button
+  as soon as the setup is opened, and the run refuses to start, naming the part and where to fix it. Before,
+  the run started, meshed the part and only then failed. The estimate (and Claude's estimate_run) lists the same
+  problems.
+- **Remote force.** The load menu now offers a remote force: a force acting at a point, which can lie off the part
+  (a bolt or wheel centre), carried by the picked faces as the same force plus its moment. The point is typed in
+  mm or picked by clicking the part, and a marker shows it in the viewport. Checked against beam theory: 1 kN acting
+  0.2 m beyond a cantilever's tip deflects it as an end load plus a 200 N·m end moment, within 1 %.
+- **Hollow parts.** Sealed hollow parts now keep their inner cavity, from STEP and STL. Before, a sealed tube's
+  cavity surface became a separate solid part, and the import turned every closed surface outward. A 40 × 2 mm
+  steel tube weighed 5.3 kg instead of 0.596 kg (8.9×), and the outer surface alone meshed as a solid rod. A
+  surface inside a closed part is now a cavity when the file winds it inward, as CAD exporters write a void. In a
+  STEP solid, every inner surface is a cavity. A part sitting inside a closed body, wound like the body, stays a
+  separate part. The tube now weighs 0.5956 kg from STEP and 0.5935 kg from STL (its flat facets), and its volume
+  mesh fills only the walls. The import notes say when a cavity was kept.
+- **Run estimate.** Structural and thermal runs now predict their element count from a surface mesh of the parts.
+  That is the first step of the run's own meshing, so thin walls are counted correctly. A 25.4 × 1.6 mm tube T-joint
+  is now estimated at 48,800 elements and 99 s; its mesh has 48,520 elements and the run took 91 s. The old rule
+  said 1,000 elements and 5 s. The estimate is within 20 % on twelve test parts. Parts over 80,000 input triangles,
+  or a part estimated while another mesh is being made, use a rougher rule that is within a factor of 2. Time and
+  memory follow the solver the run will use, and the panel names that solver and what the count is based on. Once a
+  setup is meshed, the estimate shows the mesh's own count.
+- **Fix: multigrid on thin walls.** On a thin-walled tube T-joint (25.4 × 1.6 mm, 290,000 unknowns), multigrid
+  reached a residual of 1e-8 and then drifted back up, to 1e-4 by its 400th iteration. The last, drifted answer was
+  returned without a warning. Rounding sets that floor, above the 1e-9 target. Solves now keep their best answer
+  and stop once it stops improving. The tube joint solves in 86 s instead of 124 s, to a residual of 1e-8.
+- **Speed on big meshes.** The app now really includes pyamg (multigrid). It was installed for the build but could
+  not be imported in the app, because PyInstaller left out the package metadata pyamg reads at import. So structural
+  models above 150,000 unknowns fell back to the slow Jacobi-CG solver. Measured on a cantilever (4 cores): 159,000
+  unknowns in 14 s instead of 38 s; 416,000 unknowns in 39 s with 2.3 GB. The app's self-test now runs a multigrid
+  solve, so a package without it fails its build. Without pyamg (from source), the run notes say which solver was
+  used. Every solve now reports progress: iterations and residual for iterative solvers, time spent for direct ones.
+  A long iterative solve can be cancelled.
+- **Solver safety.** A structural solve that did not finish now fails with a message saying so, instead of showing
+  its numbers as a result. This covers an iterative solve that stops at its iteration limit (the Jacobi-CG fallback
+  used to ignore it), and any solve whose answer does not satisfy the equations, such as a part the supports do not
+  hold in every direction. Every static, thermal-stress, buckling and tube-frame result now shows a Checks section:
+  the equations' residual and that the support reactions balance the applied loads within 1 % (forces and moments).
+  The checks are also in reports and in what Claude reads.
+- **Fix: changed loads re-run.** Changing a setup's loads, supports, thermal conditions, analysed parts, reported
+  object, probes or hardpoints now marks its earlier runs out of date, and the next run computes instead of reusing
+  the stored result. Before, such a run could return the result of the old loads from the cache. Existing structural,
+  thermal and kinematics runs show as out of date once after updating.
+
+- **Automated drivers hold their line near the limit.** They now also feel the car's yaw and steer against rotation
   beyond the path they steer for, as firmly as their reaction time allows without weaving. Before, they steered by
   their preview and the understeer learned over the last second of cornering, which is wrong for a moment whenever
   the car's response changes, as when trail-braking into a fast bend over a crest.
-- **Nordschleife:** the optimal driver laps the coupe in 9:12.9 and 9:14.5 without an incident (in 0.3.1 it went off
-  once a lap, at about 9:25), within 0.44 m RMS of its line. The hatchback, EV and SUV templates lap clean too. On
-  the handling circuit it holds its line about three times as closely (0.3 m RMS) and laps about 0.7 s quicker; the
-  other skill levels are about as quick or quicker, with no more incidents.
-- **Known issue:** with the race template the optimal driver still spins once a lap at Hohenrain: braking at 2 g the
+- **Fix: the optimal driver went off on the Nordschleife.** It now laps the coupe in 9:12.9 and 9:14.5 without an
+  incident (in 0.3.1 and 0.3.2 it went off once a lap, at about 9:25), within 0.44 m RMS of its line. The hatchback,
+  EV and SUV templates lap clean too. On the handling circuit it holds its line about three times as closely (0.3 m
+  RMS) and laps about 0.7 s quicker; the other skill levels are about as quick or quicker, with no more incidents.
+- **Known issue.** With the race template the optimal driver still spins once a lap at Hohenrain: braking at 2 g the
   rear steps out, its slide catch comes right off the brakes, and it reaches the chicane about 50 km/h over its plan.
 
 ## [0.3.2]

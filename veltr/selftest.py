@@ -93,6 +93,28 @@ def _structural():
     return {"tip_deflection_m": tip, "beam_theory_m": theory, "relative_error": round(err, 4)}
 
 
+def _multigrid():
+    """pyamg (multigrid for large structural models) imports and solves; the same cantilever as the direct solve."""
+    import numpy as np
+    import pyamg
+
+    from .meshing.tet import box_mesh
+    from .structural.solid import SolidModel
+    m = box_mesh((1.0, 0.05, 0.1), (16, 2, 3))
+    steel = {"E": 200e9, "nu": 0.3, "density": 7850, "alpha": 12e-6, "yield": 250e6, "uts": 400e6, "k": 50, "cp": 480}
+    model = SolidModel(m, [steel])
+    fix = [{"selection": {"kind": "plane", "point": [0, 0, 0], "normal": [1, 0, 0]}}]
+    load = [{"type": "force", "selection": {"kind": "plane", "point": [1.0, 0, 0], "normal": [1, 0, 0]}, "value": [0, 0, -1000.0]}]
+    amg = model.solve_static(fix, load, solver="amg")
+    if not amg.summary["solver"]["method"].startswith("pyamg"):
+        raise RuntimeError(f"the multigrid solve used {amg.summary['solver']['method']}")
+    direct = model.solve_static(fix, load, solver="direct")
+    diff = float(np.abs(amg.displacement - direct.displacement).max() / np.abs(direct.displacement).max())
+    if diff > 1e-6:
+        raise RuntimeError(f"multigrid and direct solutions differ by {diff:.1e}")
+    return {"pyamg": pyamg.__version__, "iterations": amg.summary["solver"]["iterations"], "difference_from_direct": diff}
+
+
 def _gmsh():
     import gmsh
     gmsh.initialize(interruptible=False)
@@ -257,6 +279,7 @@ def main() -> int:
     rep.run("imports", _imports)
     rep.run("numba", _numba, required=frozen)
     rep.run("structural solver", _structural)
+    rep.run("multigrid solver (large models)", _multigrid, required=frozen)
     rep.run("gmsh (CAD import and meshing)", _gmsh, required=frozen)
     rep.run("web UI files", _web_ui)
     rep.run("local server and WebSocket", _server)

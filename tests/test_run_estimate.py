@@ -1,0 +1,130 @@
+"""Run estimate before a structural run: element count, unknowns, solver, time and memory, thin walls included.
+
+A thin-walled tube joint was estimated at 1,000 elements and 5 s; its mesh had 53,431 elements. The old rule
+divided the volume by the volume of one element of the maximum size; a thin wall's mesh follows its surfaces."""
+import threading
+
+import numpy as np
+import pytest
+
+from veltr.app import sims
+from veltr.geometry import io, primitives as P
+from veltr.geometry.io import GMSH_LOCK
+
+from test_solver_speed import _tube_tee
+
+
+@pytest.fixture
+def app(tmp_path, monkeypatch):
+    monkeypatch.setenv("VELTR_HOME", str(tmp_path / "home"))
+    from veltr.app.sims import solid as SS
+    SS._probes.clear()
+    from veltr.app.state import AppState
+    st = AppState(autosave=False)
+    yield st, tmp_path
+    st.shutdown()
+
+
+def _setup(st, tmp_path, name, meshes, **params):
+    p = st.create_project(name, folder=str(tmp_path / name))
+    m = p.add_model_meshes(name, meshes, materials={n: "steel_1020" for n, _ in meshes})
+    s = p.add("setups", {"type": "structural.static", "name": "s", "model": m["id"], "params": params})
+    return p, s
+
+
+def _real(p, s):
+    from veltr.app.sims.solid import prepare_mesh
+    m, _ = prepare_mesh(p, s, sims.resolve_params(sims.get_type(s["type"]), s))
+    return m.n_elements, 3 * len(m.nodes)
+
+
+def _tee_mesh(tmp_path):
+    _tube_tee(tmp_path / "tee.stl", length=0.2, branch=0.1)
+    return io.load(str(tmp_path / "tee.stl"), unit="m").components[0].mesh
+
+
+def test_thin_walled_tube_joint(app):
+    st, tmp = app
+    p, s = _setup(st, tmp, "tee", [("tee", _tee_mesh(tmp))])
+    est = sims.estimate(p, s)
+    n_el, dofs = _real(p, s)
+    assert n_el > 20_000  # the old rule said 1,000
+    assert est["elements"] == pytest.approx(n_el, rel=0.25)
+    assert est["dofs"] == pytest.approx(dofs, rel=0.25)
+    assert "surface mesh" in est["basis"] and "Thin walls (about 1.6 mm" in est["basis"]
+    assert est["seconds"] > 20 and est["solver"]
+    # once meshed, the estimate is the mesh's own count
+    again = sims.estimate(p, s)
+    assert again["elements"] == n_el and again["dofs"] == dofs and "this setup's mesh" in again["basis"]
+
+
+@pytest.mark.parametrize("shape", ["plate", "block"])
+def test_plates_and_solid_parts(app, shape):
+    st, tmp = app
+    mesh = P.box((0.2, 0.1, 0.002)) if shape == "plate" else P.cylinder(0.03, 0.2, segments=96)
+    p, s = _setup(st, tmp, shape, [(shape, mesh)])
+    est = sims.estimate(p, s)
+    n_el, _ = _real(p, s)
+    assert est["elements"] == pytest.approx(n_el, rel=0.25)
+    assert ("Thin walls" in est["basis"]) == (shape == "plate")
+
+
+def test_the_estimate_follows_the_element_size(app):
+    st, tmp = app
+    p, s = _setup(st, tmp, "rod", [("rod", P.cylinder(0.03, 0.2, segments=96))], element_size=0.004)
+    fine = sims.estimate(p, s)["elements"]
+    assert fine == pytest.approx(_real(p, s)[0], rel=0.25)
+    p.update("setups", s["id"], {"params": {"element_size": 0.012}})
+    s = p.get("setups", s["id"])
+    coarse = sims.estimate(p, s)["elements"]
+    assert coarse == pytest.approx(_real(p, s)[0], rel=0.25)
+    assert fine > 5 * coarse
+
+
+def test_a_busy_mesher_gives_a_rough_estimate_without_waiting(app):
+    """Gmsh is one session per process: while a run meshes, the estimate does not wait for it."""
+    st, tmp = app
+    p, s = _setup(st, tmp, "tee", [("tee", _tee_mesh(tmp))])
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with GMSH_LOCK:
+            held.set()
+            release.wait(30)
+    th = threading.Thread(target=hold)
+    th.start()
+    try:
+        held.wait(5)
+        est = sims.estimate(p, s)
+    finally:
+        release.set()
+        th.join()
+    assert "rough" in est["basis"]
+    n_el, _ = _real(p, s)
+    assert n_el / 2 <= est["elements"] <= 2 * n_el  # the geometric rule: within a factor of 2
+    assert "surface mesh" in sims.estimate(p, s)["basis"] or "this setup's mesh" in sims.estimate(p, s)["basis"]
+
+
+def test_solver_choice_time_and_memory_follow_the_size():
+    from veltr.app.sims.solid import _direct_cost, _solve_cost
+    from veltr.structural.solid import DIRECT_MAX_DOFS
+    assert _solve_cost(DIRECT_MAX_DOFS - 1, False)[2].startswith("direct")
+    assert _solve_cost(DIRECT_MAX_DOFS, False)[2].startswith("multigrid")
+    # measured: a 3.7 mm bracket, 157k unknowns, SuperLU 49 s and 2.9 GB; a solid beam, 86k unknowns, 87 s and 6 GB
+    sec, mem = _direct_cost(157_000, thin=True)
+    assert 30 < sec < 80 and 2e9 < mem < 4.5e9
+    sec, mem = _direct_cost(86_000, thin=False)
+    assert 60 < sec < 120 and 4e9 < mem < 8e9
+    # a 1.6 mm tube joint, 287k unknowns, multigrid 86 s
+    assert 60 < _solve_cost(287_000, True)[0] < 120
+
+
+def test_modal_and_thermal_estimates_name_their_solver(app):
+    st, tmp = app
+    p, s = _setup(st, tmp, "plate", [("plate", P.box((0.2, 0.1, 0.01)))])
+    for kind, word in [("structural.modal", "Lanczos"), ("thermal.conduction", "direct")]:
+        s2 = p.add("setups", {"type": kind, "name": kind, "model": s["model"]})
+        est = sims.estimate(p, s2)
+        assert word in est["solver"] and est["elements"] > 0
+        if kind == "thermal.conduction":
+            assert est["dofs"] < sims.estimate(p, s)["dofs"] / 2  # one unknown per node, not three

@@ -41,9 +41,9 @@ def _concept_gt(p: Project) -> None:
     p.add("setups", {"name": "Aero, 120 km/h (RANS)", "type": "aero.openfoam", "environment": env["id"], "vehicle": veh["id"],
                      "subject": "car", "preset": "standard", "params": {"speed_kmh": 120.0}})
     p.add("setups", {"name": "Rear wing", "type": "aero.vlm", "preset": "standard",
-                     "params": {"speed_kmh": 200.0, "ground_effect": True,
-                                "wings": [{"name": "rear wing", "span": 1.6, "chord": 0.30, "airfoil": "6412", "incidence_deg": 8.0,
-                                           "height": 1.16, "x_le": 3.99, "inverted": True}]}})
+                     "params": {"speed_kmh": 200.0, "ground_effect": True},
+                     "wings": [{"name": "rear wing", "span": 1.6, "chord": 0.30, "airfoil": "6412", "incidence_deg": 8.0,
+                                "height": 1.16, "x_le": 3.99, "inverted": True}]})
     p.add("setups", {"name": "Handling circuit lap", "type": "vehicle.lapsim", "vehicle": veh["id"], "environment": env["id"],
                      "track": "handling"})
     p.add("setups", {"name": "Straight-line performance", "type": "vehicle.performance", "vehicle": veh["id"], "environment": env["id"]})
@@ -175,6 +175,55 @@ def _disc(p: Project) -> None:
           "'Brake temperatures' setup of the Concept GT example; this one resolves the temperature through the disc.")
 
 
+# --------------------------------------------------------------------------- tube frame
+def space_frame() -> dict:
+    """A generic box space frame, 2.4 m long, 0.7 m wide and 0.4 m tall in five bays: lower and upper rails, cross
+    tubes, uprights and diagonals in every side, floor and roof bay. x along the car from the front (x = 0), y to the
+    right, z up; metres. Main tubes 25.4 x 1.65 mm, bracing 25.4 x 1.24 mm, 4130 steel."""
+    xs = [0.0, 0.6, 1.2, 1.8, 2.4]
+    joints = []
+    for i, x in enumerate(xs):
+        for side, y in (("L", -0.35), ("R", 0.35)):
+            for lvl, z in (("low", 0.10), ("up", 0.50)):
+                joints.append({"name": f"{side}{lvl}{i}", "x": x, "y": y, "z": z})
+    main = {"od": 0.0254, "wall": 0.00165, "material": "steel_4130_n"}
+    brace = {"od": 0.0254, "wall": 0.00124, "material": "steel_4130_n"}
+    tubes = []
+
+    def tube(a, b, sec, group):
+        tubes.append({"name": f"{a}-{b}", "a": a, "b": b, **sec, "group": group})
+    for i in range(len(xs)):
+        for lvl in ("low", "up"):
+            tube(f"L{lvl}{i}", f"R{lvl}{i}", main, "Cross tubes")
+        for side in "LR":
+            tube(f"{side}low{i}", f"{side}up{i}", main, "Uprights")
+    for i in range(len(xs) - 1):
+        for side in "LR":
+            for lvl in ("low", "up"):
+                tube(f"{side}{lvl}{i}", f"{side}{lvl}{i + 1}", main, "Rails")
+            tube(f"{side}low{i}", f"{side}up{i + 1}", brace, "Side diagonals")
+        for lvl in ("low", "up"):
+            tube(f"L{lvl}{i}", f"R{lvl}{i + 1}", brace, "Floor diagonals" if lvl == "low" else "Roof diagonals")
+    g3 = 3 * 9.81
+    return {"joints": joints, "tubes": tubes,
+            "supports": [{"joint": j, "dofs": [1, 1, 1, 0, 0, 0]} for j in ("Llow0", "Rlow0", "Llow4", "Rlow4")],
+            "loads": [{"joint": j, "force": [0.0, 0.0, -80 * g3 / 2], "moment": [0, 0, 0]} for j in ("Llow2", "Rlow2")]
+            + [{"joint": j, "force": [0.0, 0.0, -150 * g3 / 4], "moment": [0, 0, 0]} for j in ("Llow3", "Rlow3", "Llow4", "Rlow4")],
+            "torsion_test": {"front_left": "Llow0", "front_right": "Rlow0", "rear_left": "Llow4", "rear_right": "Rlow4",
+                             "torque_Nm": 1000.0}}
+
+
+def _tube_frame(p: Project) -> None:
+    p.add("setups", {"name": "Space frame: 3 g vertical and torsion test", "type": "structural.frame", "preset": "standard",
+                     "frame": space_frame()})
+    _note(p, "About this frame",
+          "A generic five-bay box space frame (2.4 x 0.7 x 0.4 m) in 4130 tube, held by pins at the four lower corners. "
+          "The load case is a 80 kg driver and a 150 kg engine at 3 g vertical. The torsion test twists the front corners "
+          "with 1000 N·m while the rear corners hold. Results list every tube; colour the 3D view by safety factor, "
+          "buckling factor or share of the twist to find the tubes that matter. Export the joints and tubes as CSV to "
+          "start your own frame from it.")
+
+
 EXAMPLES: dict[str, dict] = {
     "concept-gt": {"title": "Concept GT: aero, lap and suspension", "category": "vehicle",
                    "description": "A generic GT car with setups for LBM and RANS aero, a rear-wing VLM, a lap simulation, "
@@ -190,6 +239,10 @@ EXAMPLES: dict[str, dict] = {
     "beam": {"title": "Cantilever beam: stress, modes, buckling", "category": "structural",
              "description": "A steel box beam with static, modal and buckling setups and hand calculations to check against.",
              "build": _beam},
+    "tube-frame": {"title": "Tube-frame chassis: stress, buckling, torsion", "category": "structural",
+                   "description": "A five-bay space frame in 4130 tube with a 3 g load case and the chassis torsion test, "
+                                  "results per tube.",
+                   "build": _tube_frame},
     "brake-disc": {"title": "Brake disc: hard stop and cool-down", "category": "thermal",
                    "description": "Transient conduction, convection and radiation in a cast-iron disc after a 200-0 km/h stop.",
                    "build": _disc},

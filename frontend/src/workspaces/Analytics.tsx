@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { create } from "zustand";
 import { api, apiUrl, f32, u32, type FieldInfo, type Insight, type Metric, type RunRecord, type RunSummary } from "../api";
+import { TubeResults, isFrame } from "./Frame";
 import { errorToast, useStore } from "../store";
 import { useFetch, useRun, useSimType } from "../hooks";
 import { runSurface, surfaceToMeshes, type SurfacePayload } from "../viewport/content";
@@ -742,6 +743,7 @@ function AnalyticsInspector() {
           {run.viewport?.field && <FlowDisplay run={run} />}
           {run.stale && <div className="callout warning" style={{ margin: "0 10px 8px" }}>The model or setup changed after this run. These numbers describe the earlier inputs.</div>}
           {run.status === "partial" && <div className="callout warning" style={{ margin: "0 10px 8px" }}>Partial result: the run stopped early. Values are from the last completed step.</div>}
+          {run.summary?.sharp_corner && <CornerWarning c={run.summary.sharp_corner} />}
           {groupMetrics(run.metrics || {}).map(([g, ms]) => {
             const sl = sectionLabels(g, ms);
             return (
@@ -752,6 +754,20 @@ function AnalyticsInspector() {
               </Section>
             );
           })}
+          {!!run.checks?.length && (
+            <Section title="Checks">
+              <div className="stack" style={{ gap: 6 }}>
+                {run.checks.map((c) => (
+                  <div key={c.name} className="check-row" title={c.detail}>
+                    <span className={c.ok ? "good" : "critical"}><Icon name={c.ok ? "check" : "warn"} size={13} title={c.ok ? "Passed" : "Failed"} /></span>
+                    <span className="check-name">{c.name}</span>
+                    <span className="v">{c.value}</span>
+                    <span className="hint check-limit">{c.ok ? "passed" : "failed"}, {c.limit}</span>
+                  </div>
+                ))}
+              </div>
+            </Section>
+          )}
           {conv && (
             <Section title="Convergence">
               <ConvergenceView c={conv} />
@@ -846,6 +862,25 @@ function runStatRows(run: RunRecord, typeName: string | undefined, base?: RunSum
   return rows;
 }
 
+/** The peak stress sits on a sharp inside corner: it may be a mesh effect; the stress a short distance away. */
+function CornerWarning({ c }: { c: { point: number[]; peak: number; read_distance: number; stress_at_distance: number | null } }) {
+  const show = () => useVp.getState().set({
+    tool: "probe",
+    probe: { point: new THREE.Vector3(c.point[0], c.point[1], c.point[2]), text: `${fmt(c.peak / 1e6, 4)} MPa`, name: "Peak on a sharp inside corner" },
+  });
+  return (
+    <div className="callout warning" style={{ margin: "0 10px 8px" }}>
+      The peak stress sits on a sharp inside corner, so it may be a mesh effect: there the computed stress keeps rising as
+      the mesh is refined, and the safety factor taken from it falls.
+      {c.stress_at_distance != null && <> {fmt(c.read_distance * 1000, 2)} mm from the corner it is <b>{fmt(c.stress_at_distance / 1e6, 4)} MPa</b>.</>}
+      {" "}Model the real fillet radius for a trustworthy peak.
+      <div className="row" style={{ marginTop: 6 }}>
+        <button className="btn small" onClick={show}>Show the corner</button>
+      </div>
+    </div>
+  );
+}
+
 function FragmentKV({ k, v }: { k: string; v: string }) {
   return (
     <>
@@ -907,6 +942,11 @@ function CompareDock() {
   );
 }
 
+function TubesDock() {
+  const { run } = useSelectedRun();
+  return <TubeResults run={run} />;
+}
+
 function LogDock() {
   const rid = useStore((s) => s.sel.run);
   const log = useFetch<{ log: string[] }>(rid ? `/runs/${rid}/log` : null);
@@ -931,6 +971,7 @@ export const analyticsWs: WorkspaceDef = {
   docks: [
     { id: "charts", label: "Charts", C: ChartsDock },
     { id: "compare", label: "Comparison", C: CompareDock },
+    { id: "tubes", label: "Tubes", C: TubesDock, when: (s) => isFrame(s.project?.runs[s.sel.run || ""]?.type) },
     { id: "log", label: "Log", C: LogDock },
   ],
 };

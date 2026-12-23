@@ -116,15 +116,34 @@ Limitations:
 | Simulation | Benchmark | Tolerance | Test |
 |---|---|---|---|
 | Static stress (tet10) | Cantilever tip deflection vs Timoshenko beam; bending stress at mid-span; reaction balance | 1% (reaction 1e-6) | `test_cantilever_tip_deflection` |
+| Static stress | Sharp inside corner of an L-bracket: flagged; stress half the wall away vs beam theory M/Z + F/A in the upright leg; fixed 10 mm reading on two meshes; peak at the corner rises with refinement; 4 mm fillet not flagged | 3 %, 2 %, 1 % | `tests/test_sharp_corner.py` |
+| Static stress | Remote force 0.2 m beyond a cantilever's tip vs end load plus end moment (Timoshenko + ML²/2EI); offset to the side vs Saint-Venant torsion; at the face centre identical to a plain force | 1 %, 10 %, 1e-9 | `test_a_force_off_the_end_adds_its_moment`, `test_a_force_beside_the_part_twists_it` |
 | Static stress | Cross-check against CalculiX on the same mesh and loads (skipped when CalculiX is absent) | see test | `test_cross_check_calculix` |
 | Modal | First two cantilever bending modes vs Euler–Bernoulli | 1% | `test_cantilever_modes` |
 | Buckling | Fixed-free Euler column | 1% | `test_euler_buckling` |
 | Thermal stress | Unconstrained expansion: zero stress, exact elongation | < 1 kPa, 1e-6 | `test_free_thermal_expansion_is_stress_free` |
 | Frame (beam elements) | Cantilever deflection and column buckling | see test | `test_frame_cantilever_and_buckling` |
+| Tube frame | Clamped tube under an end load vs PL³/3EI, and exactly the Timoshenko value (bending plus shear); root stress Mc/I; reaction balance | 1% (Timoshenko 1e-6) | `test_cantilever_tube_matches_PL3_over_3EI` |
+| Tube frame | Pinned tube column: Euler load per tube and global eigen-buckling | exact per tube, 1% global | `test_pinned_column_buckles_at_the_euler_load` |
+| Tube frame | Torsion test on an H frame: twist = atan(TL/GJ + 4δ/track), spine's share of the stored energy | 1e-4, 1e-3 | `test_torsion_test_matches_the_closed_form` |
+| Meshing imported parts | Tessellated (STL, or CAD imported as triangles) parts are sized like their CAD: a flat L-bracket gets the CAD mesh's element count (Gmsh's own curvature sizing gave 123 times as many); a plate with a hole gets 12 elements round the hole and the element size elsewhere, and its peak stress is within 5 % of Peterson's K<sub>t</sub> on about 3,000 elements; thin walls get elements no larger than their thickness: a 25.4 × 1.6 mm tube T-joint at the automatic size is within 2.5 % of the converged tip deflection (9 % too stiff without the wall rule) | 10 %, 5 %, 2.5 % | `tests/test_mesh_sizing.py` |
+| Part weight | Sealed hollow steel tube (40 × 2 mm, 300 mm, 2 mm end caps) from STEP and from STL vs its hand-calculated weight (0.596 kg); the tet mesh's volume vs the walls' volume | 0.2 % STEP, 1 % STL and mesh | `test_sealed_tube_weighs_its_walls`, `test_the_volume_mesh_is_hollow` |
 | Composites | Quasi-isotropic laminate in-plane stiffness | see test | `test_laminate_quasi_isotropic` |
 | Fatigue | Rainflow counting (ASTM E1049 example), Miner's rule at constant amplitude | exact | `test_rainflow_astm_example`, `test_miner_constant_amplitude` |
 
 Example project `beam`: tip deflection 0.383 mm against 0.381 mm by hand calculation (bending plus shear).
+
+Every static solve (solid and tube frame) is checked before its result is kept: the relative residual |K u − f| / |f|
+must be at most 1e-6, an iterative solve must reach its own tolerance (1e-9) within its iteration limit, and the
+support reactions must balance the applied loads within 1 % in force and in moment. A solve that fails a check fails
+the run with the reason; the passed checks are shown with the result (`tests/test_solver_safety.py`).
+
+Tube frames are beam models: joints are rigid, every tube is a round tube of constant section, and local effects at
+the welds (joint flexibility, stress concentration, local wall buckling) are not modelled. The per-tube buckling
+factor is the Euler load of the tube as a pinned column (times the effective-length factor you set) over its
+compression; the frame buckling load factor comes from the eigenvalue solve of the whole frame. A tube's share of the
+twist is its share of the strain energy stored in the torsion test, which is also, to first order, the percentage gain
+in torsional stiffness per percent of extra stiffness in that tube.
 
 ## Heat transfer
 

@@ -17,10 +17,11 @@ from ...analytics.metrics import Metric, modal, structural_static
 from ...meshing.tet import SolidMesh
 from ..paths import jsonable
 from ..results import chart, write_surface
-from . import Param, RunOutput, SimType, register
+from . import Param, RunOutput, SimType, equilibrium_check, register, solver_check
 
 # ------------------------------------------------------------------ mesh cache
-MESH_PARAMS = ("element_size", "element_order", "size_min_fraction", "refinements")
+MESH_PARAMS = ("element_size", "element_order", "size_min_fraction", "wall_layers", "refinements")
+MESHER = "2"  # mesh sizing version, in the mesh cache key: 2 = Veltr's sizing of tessellated parts
 
 
 def _components(project, setup) -> list[tuple[dict, object]]:
@@ -46,6 +47,7 @@ def mesh_key(project, setup, p) -> str:
     h.update(project.model_hash(setup["model"]).encode())
     h.update(json.dumps([c["key"] for c, _ in comps]).encode())
     h.update(json.dumps(jsonable({k: p.get(k) for k in MESH_PARAMS}), sort_keys=True).encode())
+    h.update(MESHER.encode())
     return h.hexdigest()[:16]
 
 
@@ -65,6 +67,19 @@ def load_solid_mesh(path: str) -> SolidMesh:
                      patch_names=[str(s) for s in d["patch_names"]], meta=json.loads(str(d["meta"])))
 
 
+def _mesh_sizes(comps, p) -> tuple[float, float]:
+    """(maximum, minimum) element size of a setup's volume mesh; the maximum defaults to 1/30 of the parts' diagonal."""
+    lo = np.min([mm.bounds[0] for _, mm in comps], axis=0)
+    hi = np.max([mm.bounds[1] for _, mm in comps], axis=0)
+    diag = float(np.linalg.norm(hi - lo))
+    size = p.get("element_size") or diag / 30.0
+    return size, size * p.get("size_min_fraction", 0.2)
+
+
+def _mesh_path(project, setup, p) -> str:
+    return os.path.join(project.model_dir(setup["model"]), "meshes", f"solid-{mesh_key(project, setup, p)}.npz")
+
+
 def prepare_mesh(project, setup, p, progress=None, threads: int = 0) -> tuple[SolidMesh, dict]:
     """Volume mesh for a setup, cached per model revision + mesh parameters."""
     from ...meshing.tet import gmsh_mesh
@@ -76,13 +91,10 @@ def prepare_mesh(project, setup, p, progress=None, threads: int = 0) -> tuple[So
     if os.path.exists(fn):
         m = load_solid_mesh(fn)
         return m, {"cached": True, "key": key, "path": fn}
-    lo = np.min([mm.bounds[0] for _, mm in comps], axis=0)
-    hi = np.max([mm.bounds[1] for _, mm in comps], axis=0)
-    diag = float(np.linalg.norm(hi - lo))
-    size = p.get("element_size") or diag / 30.0
+    size, size_min = _mesh_sizes(comps, p)
     m = gmsh_mesh([(c["name"], mm) for c, mm in comps], size=size, order=p.get("element_order", 2),
-                  size_min=size * p.get("size_min_fraction", 0.2), progress=progress, threads=threads,
-                  refinements=p.get("refinements") or None)
+                  size_min=size_min, progress=progress, threads=threads,
+                  refinements=p.get("refinements") or None, wall_layers=p.get("wall_layers", 1.0))
     m.meta.update({"components": [c["key"] for c, _ in comps], "element_size": size})
     save_solid_mesh(fn, m)
     return m, {"cached": False, "key": key, "path": fn}
@@ -134,6 +146,39 @@ def _remap_all(items, table):
 
 
 # ------------------------------------------------------------------ helpers
+def _material_problems(project, setup, p) -> list[str]:
+    """Parts without a material, or with one Veltr does not know: found before the run is queued, not after meshing."""
+    from ...materials import get as get_material
+    default = p.get("default_material") or None
+    mid = setup.get("model")
+    if not mid or mid not in project.data["models"]:
+        return []  # the estimate says what is missing
+    keys = setup.get("components")
+    comps = [c for c in project.data["models"][mid]["components"]
+             if (c["key"] in keys if keys else c.get("visible", True) and c.get("closed", True))]
+    missing, unknown = [], []
+    for c in comps:
+        mid = c.get("material") or default
+        if not mid:
+            missing.append(c["name"])
+            continue
+        if mid not in project.data["materials"]:
+            try:
+                get_material(mid)
+            except KeyError:
+                unknown.append(f"{c['name']} ({mid})")
+
+    def names(xs):
+        return ", ".join(xs[:6]) + (f" and {len(xs) - 6} more" if len(xs) > 6 else "")
+    out = []
+    if missing:
+        out.append(f"No material is assigned to {names(missing)}. Assign one in Model > Materials, or set 'Material "
+                   "for unassigned components' in this setup's Materials settings.")
+    if unknown:
+        out.append(f"Unknown material for {names(unknown)}: choose one from the library in Model > Materials.")
+    return out
+
+
 def _materials(rc, m: SolidMesh):
     comps = {c["name"]: c for c, _ in _components(rc.project, rc.setup)}
     mats = []
@@ -170,6 +215,10 @@ def _mesh_params():
         Param("element_order", 2, "Element order", kind="choice", choices=[1, 2], group="Mesh",
               help="Quadratic (10-node) tetrahedra are strongly recommended for stress."),
         Param("size_min_fraction", 0.2, "Minimum size (fraction)", min=0.01, max=1, group="Mesh", advanced=True),
+        Param("wall_layers", 1.0, "Elements through thin walls", min=0, max=4, group="Mesh", advanced=True,
+              help="Walls thinner than the element size get elements no larger than their thickness divided by this "
+                   "(never below the minimum size). 0 meshes them at the element size: faster, but stiff where a wall "
+                   "bends locally (a tube joint was 7 % too stiff)."),
         Param("refinements", [], "Local refinements", kind="json", group="Mesh", advanced=True,
               help='[{"type": "sphere", "center": [x,y,z], "radius": r, "size": h}]'),
         Param("default_material", "", "Material for unassigned components", kind="text", group="Materials", advanced=True),
@@ -179,17 +228,170 @@ def _mesh_params():
 MESH_PRESETS = {"preview": {"element_order": 1}, "standard": {"element_order": 2}, "high": {"element_order": 2, "size_min_fraction": 0.1}}
 
 
+# ------------------------------------------------------------------ run estimate
+# Element counts: a volume mesh follows its surface mesh. Gmsh sizes the surface by curvature, which on a
+# triangulated (STL or tessellated STEP) part refines towards the minimum size; a thin wall gets one or two
+# elements through its thickness whatever the element size. So the count is predicted from the surface mesh the
+# run makes first, and the volume:
+#     n_tets = cbrt((1.5 n_surface)^3 + (V / (0.236 h^3))^3),  h = min(sqrt(A / (0.433 n_surface)), element size)
+# (a single layer under a thin wall; Delaunay tets of size h in bulk). Checked against the real mesh on twelve
+# parts (tube T-joint, tube, 2 and 4 mm plates, bracket, cylinders, box, thick tube, coarse and fine STL): within
+# 17 %.
+# Nodes: 1.32 n_tets + n_surface (quadratic), n_tets / 6 + n_surface / 4.5 (linear), within 3 %.
+# Times and memory were measured on a 4-core PC: SuperLU, pyamg and the whole run.
+PROBE_MAX_TRIANGLES = 80_000  # larger inputs take too long to surface-mesh for an estimate: geometric rule instead
+_probes: dict[str, dict] = {}
+
+
+def _surface_probe(project, setup, p, comps, size, size_min) -> dict | None:
+    """Surface triangles per component, from the same surface mesh the run makes first (cached per mesh)."""
+    import time
+
+    from ...meshing.tet import surface_mesh_counts
+    key = mesh_key(project, setup, p)
+    if key in _probes:
+        return _probes[key]
+    if sum(mm.n_faces for _, mm in comps) > PROBE_MAX_TRIANGLES:
+        return None
+    t0 = time.time()
+    try:
+        counts = surface_mesh_counts([(c["name"], mm) for c, mm in comps], size=size, size_min=size_min,
+                                     refinements=p.get("refinements") or None, wall_layers=p.get("wall_layers", 1.0))
+    except Exception:
+        return None
+    if counts is None or len(counts) != len(comps):  # Gmsh busy with a run, or one file holding several solids
+        return None
+    if len(_probes) > 64:
+        _probes.clear()
+    _probes[key] = {"counts": counts, "seconds": time.time() - t0}
+    return _probes[key]
+
+
+def _surface_count_rule(mm, size: float, size_min: float, wall_layers: float) -> float:
+    """Surface triangles when no surface mesh is made: each input triangle's area over the area of a mesh triangle of
+    the size the mesher will use there (the element size, finer on curved surfaces and thin walls:
+    veltr.meshing.sizing)."""
+    from ...meshing.sizing import face_sizes
+    F = mm.faces if mm.signed_volume >= 0 else mm.faces[:, ::-1]
+    h = face_sizes(mm.vertices, F, size, size_min, layers=wall_layers)
+    a = 0.5 * np.linalg.norm(np.cross(mm.vertices[mm.faces[:, 1]] - mm.vertices[mm.faces[:, 0]],
+                                      mm.vertices[mm.faces[:, 2]] - mm.vertices[mm.faces[:, 0]]), axis=1)
+    return float((a / (0.433 * h ** 2)).sum())
+
+
+def _direct_cost(n: int, thin: bool) -> tuple[float, float]:
+    """(seconds, bytes) of a SuperLU solve of n unknowns. Thin-walled meshes fill in far less than bulky ones:
+    157k unknowns of a 3.7 mm bracket took 49 s and 2.9 GB; 86k of a solid beam took 87 s and 6 GB."""
+    r = n / 14_000
+    if thin:
+        return 1.0 * r ** 1.6, 2.7e3 * n + 0.2e9 * r ** 1.1
+    return 4.0 * r ** 1.7, 2.7e3 * n + 0.6e9 * r ** 1.27
+
+
+def _solve_cost(n: int, thin: bool) -> tuple[float, float, str]:
+    """(seconds, bytes, solver) of the static solve the run will use (linear_solve's automatic choice)."""
+    from ...structural.solid import DIRECT_MAX_DOFS
+    if n < DIRECT_MAX_DOFS:
+        sec, mem = _direct_cost(n, thin)
+        return sec, mem, "direct (SuperLU)"
+    try:
+        import pyamg  # noqa: F401
+    except ImportError:
+        return (1.2e-3 if thin else 6e-4) * n, 3.5e3 * n, "Jacobi-CG (pyamg is not installed)"
+    # 287k unknowns of a 1.6 mm tube joint: 86 s; 313k of a box: 59 s; 503k of a thick tube: 75 s; 5.5 kB each
+    return (3e-4 if thin else 1.5e-4) * n, 5.5e3 * n, "multigrid (pyamg)"
+
+
 def _mesh_estimate(project, setup, p):
     comps = _components(project, setup)
-    vol = sum(abs(mm.mass_properties().volume) for _, mm in comps if hasattr(mm, "mass_properties"))
-    lo = np.min([mm.bounds[0] for _, mm in comps], axis=0)
-    hi = np.max([mm.bounds[1] for _, mm in comps], axis=0)
-    h = p.get("element_size") or float(np.linalg.norm(hi - lo)) / 30.0
-    n_el = max(vol / (h ** 3 / 6.0 * 0.7), 1000) if vol else 50_000
-    nodes = n_el * (1.4 if p.get("element_order", 2) == 2 else 0.2)
-    dof = 3 * nodes
-    return {"elements": int(n_el), "dofs": int(dof), "memory_bytes": dof * 2.5e3 * (1 if dof < 1e6 else 1.5),
-            "seconds": 5 + dof ** 1.3 * 2e-6}
+    order = p.get("element_order", 2)
+    size, size_min = _mesh_sizes(comps, p)
+    vols = [abs(float(mm.volume)) for _, mm in comps]
+    areas = [float(mm.area) for _, mm in comps]
+    wall = 2 * sum(vols) / max(sum(areas), 1e-30)  # thickness of a wall with this volume and surface
+    fn = _mesh_path(project, setup, p)
+    mesh_s, basis = 0.0, None
+    if os.path.exists(fn):  # meshed already (the run reuses it): exact counts
+        with np.load(fn, allow_pickle=False) as d:
+            n_el, nodes, n_surf = len(d["elements"]), len(d["nodes"]), len(d["boundary_faces"])
+        basis = "Element count from this setup's mesh."
+    else:
+        probe = _surface_probe(project, setup, p, comps, size, size_min)
+        if probe:
+            n_surf_i = probe["counts"]
+            mesh_s = probe["seconds"]
+            basis = "Element count predicted from a surface mesh of the parts (the run's first meshing step); within about 20 %."
+        else:
+            n_surf_i = [_surface_count_rule(mm, size, size_min, p.get("wall_layers", 1.0)) for _, mm in comps]
+            mesh_s = 1e-4 * sum(mm.n_faces for _, mm in comps)
+            basis = ("Element count from the part's volume, surfaces and wall thickness (rough: the part is too large "
+                     "to surface-mesh for an estimate, or a mesh is being made).")
+        n_el = 0.0
+        for ns, v, a in zip(n_surf_i, vols, areas):
+            hb = min(np.sqrt(a / (0.433 * max(ns, 1))), size)  # the inside is no coarser than the element size
+            n_el += ((1.5 * ns) ** 3 + (v / (0.236 * hb ** 3)) ** 3) ** (1 / 3)
+        n_surf = sum(n_surf_i)
+        nodes = 1.32 * n_el + n_surf if order == 2 else n_el / 6 + n_surf / 4.5
+        mesh_s += (2e-5 if order == 2 else 1e-5) * n_el + 0.3
+    hs = float(np.sqrt(sum(areas) / (0.433 * max(n_surf, 1))))
+    thin = wall < 3 * hs  # at most about three elements through the wall: fills in like a shell, not a solid
+    kind = setup.get("type", "structural.static")
+    dofs = 3 * nodes
+    if kind == "thermal.conduction":
+        dofs = nodes
+        sec, mem = _direct_cost(int(dofs), thin)
+        sec, solver = 3 * sec, "direct (SuperLU)"
+    else:
+        sec, mem, solver = _solve_cost(int(dofs), thin)
+        if kind in ("structural.modal", "structural.buckling"):  # eigen solves factorise the stiffness directly
+            dsec, dmem = _direct_cost(int(dofs), thin)
+            sec = (sec if kind == "structural.buckling" else 0) + 1.5 * dsec
+            mem, solver = max(mem, dmem), "direct (SuperLU) + Lanczos"
+        elif kind == "multiphysics.thermal_stress":
+            tsec, tmem = _direct_cost(int(nodes), thin)
+            sec, mem = sec + tsec, max(mem, tmem)
+    if thin and wall < 0.5 * size:  # walls thinner than the elements would be: the walls set the mesh
+        basis += f" Thin walls (about {wall * 1e3:.1f} mm on average) set the element size."
+    return {"elements": int(round(n_el)), "dofs": int(round(dofs)), "memory_bytes": float(mem),
+            "seconds": float(2 + mesh_s + 1e-4 * n_el + sec), "solver": solver, "basis": basis}
+
+
+def _stage(rc, start: float, span: float):
+    """Progress callback for a solve that runs from start to start + span of the run; stops it when cancelled."""
+    def cb(frac: float, msg: str | None = None):
+        rc.progress(start + span * frac, msg)
+        if rc.cancelled():
+            from ..jobs import Cancelled
+            raise Cancelled()
+    return cb
+
+
+def _solver_notes(res) -> list[str]:
+    note = (res.summary.get("solver") or {}).get("note")
+    return [note] if note else []
+
+
+def _corner(m: SolidMesh, res, metrics: dict, summary: dict, ctx: dict, notes: list, src: dict) -> None:
+    """Peak stress on a sharp inside corner: say it may be a mesh effect, and report the stress a short distance away.
+    Adds to the run's outputs; the solver's own results (peak, safety factor) are left as they are."""
+    from ...structural.corners import corner_note, read_basis_text, sharp_corner_at_peak
+    try:
+        c = sharp_corner_at_peak(m, res.von_mises)
+    except Exception:  # an advisory check must never lose a result
+        import logging
+        logging.getLogger(__name__).exception("sharp-corner check failed")
+        return
+    if not c:
+        return
+    summary["sharp_corner"] = c
+    ctx["sharp_corner"] = c
+    notes.append(corner_note(c))
+    if c.get("stress_at_distance") is not None:
+        metrics["von_mises_near_corner_MPa"] = Metric(
+            "von_mises_near_corner_MPa", c["stress_at_distance"] / 1e6, "MPa", "von Mises near the sharp corner",
+            direction="min", group="structural", source=src,
+            basis=f"Highest surface value {c['read_distance'] * 1e3:.2g} to {1.5 * c['read_distance'] * 1e3:.2g} mm from the "
+                  f"corner ({read_basis_text(c)}), away from the corner's mesh-dependent peak")
 
 
 # ------------------------------------------------------------------ static
@@ -208,7 +410,7 @@ def static_run(rc) -> RunOutput:
         raise ValueError("add supports (fixed faces) so the part cannot move as a rigid body")
     if not loads:
         raise ValueError("add at least one load")
-    res = model.solve_static(supports, loads, progress=lambda f, s: rc.progress(0.35 + 0.55 * f, s))
+    res = model.solve_static(supports, loads, progress=_stage(rc, 0.35, 0.55))
     rc.progress(0.92, "Post-processing")
     fields = res.fields()
     metrics = structural_static(res, mats, rc.run["id"])
@@ -254,9 +456,12 @@ def static_run(rc) -> RunOutput:
         summary["fatigue"] = {"cycles": [list(c) for c in cyc], "sn_curves": curves}
     surf = write_surface(rc.path("surface.npz"), _surface(m, fields, {"displacement": res.displacement}))
     assumptions = list(res.assumptions) + [f"Volume mesh from the tessellated surface; element size {m.meta.get('element_size', 0):.4g} m."]
+    notes = _solver_notes(res)
+    _corner(m, res, metrics, summary, ctx, notes, src)
     return RunOutput(metrics=metrics, summary=summary, assumptions=assumptions, files=["surface.npz", "surface.json"],
                      insight_ctx=ctx, viewport={"surface": "surface.npz", "fields": surf["fields"], "default_field": "von_mises",
-                                                "deform": "displacement"})
+                                                "deform": "displacement"}, notes=notes,
+                     checks=solver_check(res.summary.get("solver")) + equilibrium_check(res.summary.get("equilibrium")))
 
 
 register(SimType(
@@ -275,7 +480,7 @@ register(SimType(
     preset_notes={"preview": "Linear tetrahedra: stiff and stress-poor - trends only.",
                   "standard": "Quadratic tetrahedra; cantilever tip deflection and root stress within 1% of beam theory in the test suite.",
                   "high": "Finer minimum size near features; check peak stresses with a mesh study."},
-    estimate=_mesh_estimate, resource="heavy", needs=("model",), insight_kinds=("structural",), version="1",
+    estimate=_mesh_estimate, check=_material_problems, resource="heavy", needs=("model",), insight_kinds=("structural",), version="1",
     available=lambda: (bool(__import__("veltr.geometry.io", fromlist=["gmsh_available"]).gmsh_available()),
                        "gmsh is not installed (pip install gmsh)"),
     validation="Cantilever deflection/stress vs Timoshenko beam (1%), reaction balance, CalculiX cross-check when installed (tests/test_structural.py).",
@@ -311,7 +516,7 @@ register(SimType(
     description="Natural frequencies, mode shapes and effective modal mass; flags modes inside typical vehicle excitation bands.",
     params=_mesh_params() + [Param("n_modes", 8, "Number of modes", kind="int", min=1, max=60)],
     presets=MESH_PRESETS, preset_notes={"standard": "Cantilever bending modes within 1% of Euler-Bernoulli in the test suite."},
-    estimate=_mesh_estimate, resource="heavy", needs=("model",), insight_kinds=("structural",), version="1",
+    estimate=_mesh_estimate, check=_material_problems, resource="heavy", needs=("model",), insight_kinds=("structural",), version="1",
     validation="First two cantilever bending modes vs Euler-Bernoulli within 1% (tests/test_structural.py).", status="validated"))
 
 
@@ -332,9 +537,11 @@ def buckling_run(rc) -> RunOutput:
     shapes = np.asarray(res.shapes)
     surf = write_surface(rc.path("surface.npz"), _surface(m, {f"mode{i + 1}_magnitude": np.linalg.norm(s, axis=1) for i, s in enumerate(shapes)},
                                                           modes=shapes))
+    pre = res.summary.get("prestress") or {}
     return RunOutput(metrics=metrics, summary={**res.summary, "mesh": {**m.summary(), **minfo}}, assumptions=list(res.assumptions),
                      files=["surface.npz", "surface.json"], insight_ctx={"buckling_factor": float(lf[0]) if len(lf) else None},
-                     viewport={"surface": "surface.npz", "fields": surf["fields"], "default_field": "mode1_magnitude", "modes": len(shapes)})
+                     viewport={"surface": "surface.npz", "fields": surf["fields"], "default_field": "mode1_magnitude", "modes": len(shapes)},
+                     checks=solver_check(pre.get("solver"), "load case") + equilibrium_check(pre.get("equilibrium"), "load case"))
 
 
 register(SimType(
@@ -342,7 +549,7 @@ register(SimType(
     description="Load factors at which slender or thin-walled parts buckle under the applied loads, with buckled shapes.",
     params=_mesh_params() + [Param("n_modes", 4, "Number of modes", kind="int", min=1, max=20)],
     presets=MESH_PRESETS, preset_notes={"standard": "Euler column within 1% in the test suite; real collapse loads are lower (imperfections)."},
-    estimate=_mesh_estimate, resource="heavy", needs=("model",), insight_kinds=("structural",), version="1",
+    estimate=_mesh_estimate, check=_material_problems, resource="heavy", needs=("model",), insight_kinds=("structural",), version="1",
     validation="Fixed-free Euler column vs closed form within 1% (tests/test_structural.py).", status="validated"))
 
 
@@ -447,7 +654,7 @@ register(SimType(
              "high": {"element_order": 2, "size_min_fraction": 0.1, "step_tolerance_K": 0.01, "step_rel_tolerance": 2e-4}},
     preset_notes={"standard": "Fin, lumped-capacitance, radiation-equilibrium and radiative-cooling references reproduced in the test suite; "
                               "adaptive steps hold each step's error below 0.05 K or 0.1% of the temperature range."},
-    estimate=_mesh_estimate, resource="heavy", needs=("model",), insight_kinds=("thermal",), version="1",
+    estimate=_mesh_estimate, check=_material_problems, resource="heavy", needs=("model",), insight_kinds=("thermal",), version="1",
     validation="Fin with adiabatic tip (<0.1 K), lumped-capacitance transient (<0.05 K), radiation equilibrium (0.2%), "
                "nonlinear radiative + convective cooling vs ODE (0.5 K) (tests/test_thermal.py).", status="validated"))
 
@@ -466,17 +673,23 @@ def thermostructural_run(rc) -> RunOutput:
     model = SolidModel(m, mats)
     res = model.solve_static(_remap_all(rc.setup.get("supports"), table), _remap_all(rc.setup.get("loads"), table),
                              temperature=th.temperature, t_ref=p["reference_temperature_c"] + 273.15,
-                             progress=lambda f, s: rc.progress(0.55 + 0.4 * f, s))
+                             progress=_stage(rc, 0.55, 0.4))
     metrics = structural_static(res, mats, rc.run["id"])
     metrics["max_temperature_C"] = Metric("max_temperature_C", float(th.temperature.max() - 273.15), "°C", "Maximum temperature",
                                           group="thermal", source={"solver": "Veltr FEM", "run": rc.run["id"]})
     fields = {**res.fields(), "temperature": th.temperature - 273.15}
     surf = write_surface(rc.path("surface.npz"), _surface(m, fields, {"displacement": res.displacement}))
-    return RunOutput(metrics=metrics, summary={**res.summary, "thermal": th.summary, "mesh": {**m.summary(), **minfo}},
+    summary = {**res.summary, "thermal": th.summary, "mesh": {**m.summary(), **minfo}}
+    ctx = {"von_mises": res.von_mises, "max_stress_location": res.summary.get("max_von_mises_at")}
+    notes = _solver_notes(res)
+    _corner(m, res, metrics, summary, ctx, notes, {"solver": "Veltr FEM", "run": rc.run["id"]})
+    return RunOutput(metrics=metrics, summary=summary,
                      assumptions=list(res.assumptions) + list(th.assumptions) + ["One-way coupling: deformation does not change the heat flow."],
                      files=["surface.npz", "surface.json"],
-                     insight_ctx={"von_mises": res.von_mises, "max_stress_location": res.summary.get("max_von_mises_at")},
-                     viewport={"surface": "surface.npz", "fields": surf["fields"], "default_field": "von_mises", "deform": "displacement"})
+                     insight_ctx=ctx,
+                     viewport={"surface": "surface.npz", "fields": surf["fields"], "default_field": "von_mises", "deform": "displacement"},
+                     notes=notes,
+                     checks=solver_check(res.summary.get("solver")) + equilibrium_check(res.summary.get("equilibrium")))
 
 
 register(SimType(
@@ -485,5 +698,5 @@ register(SimType(
     description="Steady temperature field followed by a static stress analysis including thermal expansion.",
     params=_mesh_params() + [Param("reference_temperature_c", 20.0, "Stress-free temperature", "°C")],
     presets=MESH_PRESETS, preset_notes={"standard": "Free thermal expansion is stress-free with exact elongation in the test suite."},
-    estimate=_mesh_estimate, resource="heavy", needs=("model",), insight_kinds=("structural", "thermal"), version="1",
+    estimate=_mesh_estimate, check=_material_problems, resource="heavy", needs=("model",), insight_kinds=("structural", "thermal"), version="1",
     validation="Unconstrained thermal expansion: zero stress, exact elongation (tests/test_structural.py).", status="validated"))

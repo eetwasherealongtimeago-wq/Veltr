@@ -75,7 +75,8 @@ function Dock({ ws }: { ws: WorkspaceDef }) {
   const layout = useStore((s) => s.layout);
   const setLayout = useStore((s) => s.setLayout);
   const jobs = useStore((s) => s.jobs);
-  const tabs = [...(ws.docks || []), { id: "jobs", label: "Jobs", C: JobsDock }];
+  const shown = useStore((s) => (ws.docks || []).map((t) => (!t.when || t.when(s) ? "1" : "0")).join(""));
+  const tabs = [...(ws.docks || []).filter((_, i) => shown[i] === "1"), { id: "jobs", label: "Jobs", C: JobsDock }];
   const [tab, setTab] = useState<Record<string, string>>({});
   const cur = tabs.find((t) => t.id === tab[ws.id]) || tabs[0];
   const h0 = useRef(0);

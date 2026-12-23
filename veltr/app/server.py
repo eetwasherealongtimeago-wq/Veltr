@@ -659,7 +659,14 @@ def create_app(state: AppState | None = None, require_token: bool = True) -> Fas
         s = p.get("setups", sid)
         est = sims.estimate(p, s)
         return J({"estimate": est, "warning": st.check_resources(est) if "error" not in est else None,
+                  "problems": sims.problems(p, s),
                   "params": sims.resolve_params(sims.get_type(s["type"]), s) if "error" not in est else None})
+
+    @app.get("/api/setups/{sid}/problems")
+    def setup_problems(sid: str):
+        """What would stop this setup's run (missing materials...), found before it is queued."""
+        p = proj()
+        return J({"problems": sims.problems(p, p.get("setups", sid))})
 
     @app.post("/api/setups/{sid}/run")
     def setup_run(sid: str, body: dict = Body(default={})):
@@ -696,6 +703,119 @@ def create_app(state: AppState | None = None, require_token: bool = True) -> Fas
         d = np.load(fn)
         return J({"positions": results.b64(d["v"]), "indices": results.b64(d["f"]), "face_patch": results.b64(d["patch"]),
                   "n_faces": int(len(d["f"]))})
+
+    # ---------------------------------------------------------------- tube frames
+    def _frame_materials_by_name(p, tubes):
+        """Tubes may name a material by id or by its full name; store ids."""
+        from ..materials import all_materials
+        lib = all_materials(p.data["materials"])
+        lib = lib if isinstance(lib, dict) else {m["id"]: m for m in lib}
+        by_name = {str(m.get("name", "")).lower(): k for k, m in lib.items()}
+        for t in tubes:
+            m = str(t.get("material") or "").strip()
+            if m and m not in lib and m.lower() in by_name:
+                t["material"] = by_name[m.lower()]
+        return tubes
+
+    def _frame_report(p, s):
+        from .sims.frame import _desc, frame_materials
+        from ..structural.tubeframe import FrameError, check, stats
+        params = sims.resolve_params(sims.get_type(s["type"]), s)
+        d = _desc(s, params)
+        try:
+            c = check(d, need_analysis=False)
+        except FrameError as e:
+            return {"ok": False, "problem": str(e)}
+        out = {**stats(c, frame_materials(p, c))}
+        try:
+            check(d)
+            out["ok"], out["problem"] = not out["unknown_materials"], (
+                f"unknown material: {', '.join(out['unknown_materials'])}" if out["unknown_materials"] else None)
+        except FrameError as e:
+            out["ok"], out["problem"] = False, str(e)
+        return out
+
+    @app.post("/api/setups/{sid}/frame")
+    def setup_frame(sid: str, body: dict = Body(...)):
+        """Replace parts of a setup's tube frame: joints, tubes, supports, loads, torsion_test. Lengths (joint x/y/z,
+        tube od/wall) are in body["unit"] (m, cm, mm, in; default m). Returns the setup and the frame's check."""
+        from ..structural.tubeframe import UNITS, check, empty
+        p = proj()
+        s = p.get("setups", sid)
+        unit = body.get("unit") or "m"
+        if unit not in UNITS:
+            raise ValueError(f"unit must be one of {', '.join(UNITS)}")
+        k = UNITS[unit]
+        cur = {**empty(), **(s.get("frame") or {})}
+        if "joints" in body:
+            cur["joints"] = [{**j, **{a: float(j[a]) * k for a in "xyz" if j.get(a) is not None}} for j in body["joints"] or []]
+        if "tubes" in body:
+            cur["tubes"] = _frame_materials_by_name(p, [{**t, **{a: float(t[a]) * k for a in ("od", "wall") if t.get(a) is not None}}
+                                                         for t in body["tubes"] or []])
+        for key in ("supports", "loads", "torsion_test"):
+            if key in body:
+                cur[key] = body[key]
+        cur = check(cur, need_analysis=False)  # 400 with the joint or tube to fix
+        s = p.update("setups", sid, {"frame": {**cur, "__replace__": True}})
+        return J({"setup": s, "check": _frame_report(p, s)})
+
+    @app.get("/api/frame-template")
+    def frame_template():
+        """A generic five-bay space frame to start from (the tube-frame example's frame)."""
+        from ..examples import space_frame
+        return J(space_frame())
+
+    @app.get("/api/setups/{sid}/frame/check")
+    def setup_frame_check(sid: str):
+        p = proj()
+        return J(_frame_report(p, p.get("setups", sid)))
+
+    @app.post("/api/setups/{sid}/frame/csv")
+    def setup_frame_csv_import(sid: str, body: dict = Body(...)):
+        """Read joints and/or tubes from CSV text (body: joints, tubes, unit for columns without one); each given list
+        replaces the setup's. Fixed joints, loads and the torsion test on joints no longer in the frame are dropped
+        (listed in notes); tubes that would end at missing joints refuse the import instead."""
+        from ..structural.tubeframe import FrameError, TEST_JOINTS, check, empty, parse_csv
+        p = proj()
+        s = p.get("setups", sid)
+        if not body.get("joints") and not body.get("tubes"):
+            raise ValueError("give the text of a joints CSV, a tubes CSV, or both")
+        cur = {**empty(), **(s.get("frame") or {})}
+        notes, counts = [], {}
+        for what in ("joints", "tubes"):
+            if body.get(what):
+                rows, n = parse_csv(str(body[what]), what, body.get("unit") or "mm")
+                cur[what] = _frame_materials_by_name(p, rows) if what == "tubes" else rows
+                notes += n
+                counts[what] = len(rows)
+        names = {j.get("name") for j in cur["joints"]}
+        bad = [t.get("name") for t in cur["tubes"] if t.get("a") not in names or t.get("b") not in names]
+        if bad:
+            raise FrameError(f"{len(bad)} tube(s) end at joints that are not in the frame ({', '.join(map(str, bad[:5]))}"
+                             f"{' ...' if len(bad) > 5 else ''}). Import the joints and tubes files together.")
+        for key in ("supports", "loads"):
+            kept = [x for x in cur.get(key) or [] if x.get("joint") in names]
+            if len(kept) < len(cur.get(key) or []):
+                notes.append(f"Removed {len(cur[key]) - len(kept)} {'fixed joint' if key == 'supports' else 'load'}(s) on joints "
+                             "that are no longer in the frame.")
+            cur[key] = kept
+        tt = cur.get("torsion_test") or {}
+        if tt and any(tt.get(x) and tt[x] not in names for x in TEST_JOINTS):
+            cur["torsion_test"] = None
+            notes.append("Cleared the torsion test: its joints are no longer in the frame.")
+        cur = check(cur, need_analysis=False)
+        s = p.update("setups", sid, {"frame": {**cur, "__replace__": True}})
+        return J({"setup": s, "notes": notes, "counts": counts, "check": _frame_report(p, s)})
+
+    @app.get("/api/setups/{sid}/frame/csv")
+    def setup_frame_csv_export(sid: str, what: str = "joints", download: bool = False):
+        from fastapi.responses import Response
+        from ..structural.tubeframe import to_csv
+        s = proj().get("setups", sid)
+        text = to_csv(s.get("frame") or {}, what)
+        name = "".join(c if c.isalnum() or c in "-_" else "-" for c in s.get("name", sid)).strip("-") or sid
+        headers = {"Content-Disposition": f'attachment; filename="{name}-{what}.csv"'} if download else {}
+        return Response(text, media_type="text/csv; charset=utf-8", headers=headers)
 
     # ---------------------------------------------------------------- runs
     def _run_file(rid, name):

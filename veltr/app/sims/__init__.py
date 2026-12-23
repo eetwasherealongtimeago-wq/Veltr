@@ -41,6 +41,7 @@ class Param:
     choice_labels: dict | None = None  # value -> what the UI shows
     advanced: bool = False
     group: str = "General"
+    hidden: bool = False  # set through its own editor (e.g. the Wings section), not the settings form
 
     def to_dict(self):
         return {k: v for k, v in self.__dict__.items() if v is not None}
@@ -57,6 +58,7 @@ class SimType:
     presets: dict = field(default_factory=dict)  # preset -> {param: value}
     preset_notes: dict = field(default_factory=dict)  # preset -> text (what accuracy / cost it trades)
     estimate: object = None  # fn(project, setup, params) -> dict(seconds, memory_bytes, ...)
+    check: object = None  # fn(project, setup, params) -> [problem, ...]: what stops a run before it starts
     available: object = None  # fn() -> (bool, reason)
     resource: str = "heavy"
     needs: tuple = ("environment",)  # environment | model | vehicle | track
@@ -110,7 +112,7 @@ _loaded = False
 def _load():
     global _loaded
     if not _loaded:
-        from . import aero, proving, roads, solid, vehicle  # noqa: F401  (registration side effects)
+        from . import aero, frame, proving, roads, solid, vehicle  # noqa: F401  (registration side effects)
         _loaded = True
 
 
@@ -139,6 +141,13 @@ def validate_params(st: SimType, params: dict) -> dict:
             v = bool(v)
         elif p.kind == "choice" and p.choices and v not in p.choices:
             raise ValueError(f"{p.label}: '{v}' is not one of {p.choices}")
+        elif p.kind in ("json", "vector") and isinstance(v, str):
+            try:
+                v = json.loads(v)
+            except ValueError:
+                raise ValueError(f"{p.label}: '{v[:40]}' is not valid JSON") from None
+            if not isinstance(v, (list, dict)):
+                raise ValueError(f"{p.label} must be a list or an object, not {type(v).__name__}")
         if p.kind in ("float", "int"):
             if p.min is not None and v < p.min:
                 raise ValueError(f"{p.label} must be ≥ {p.min} {p.unit}".strip())
@@ -157,11 +166,23 @@ def _strip(d):
     return d
 
 
+# setup fields besides params that solvers read: boundary conditions, which parts and which object, probes,
+# suspension hardpoints, and the tube frame (joints and tubes)
+SETUP_INPUTS = ("components", "subject", "supports", "loads", "thermal_bcs", "probes", "hardpoints", "wings")
+
+
 def inputs_hash(project, setup: dict) -> str:
     """Hash of everything that determines a result (used for staleness and the result cache)."""
     st = get_type(setup["type"])
     params = resolve_params(st, setup)
     parts = [st.id, st.version, params, setup.get("instances"), setup.get("model")]
+    extra = {k: setup[k] for k in SETUP_INPUTS if setup.get(k) not in (None, [], {})}
+    if extra:  # appended only when present, so setups without them keep their hash
+        parts.append(_strip(extra))  # names and labels of loads and supports do not change results
+    if setup.get("frame"):  # joint and tube names connect the frame, so they stay in
+        parts.append(setup["frame"])
+        tube_mats = sorted({t.get("material") or params.get("default_material") for t in setup["frame"].get("tubes") or []} - {None, ""})
+        parts.append([project.data["materials"].get(m) or m for m in tube_mats])
     env = project.data["environments"].get(setup.get("environment") or "")
     if env:
         parts.append(_strip(env))
@@ -230,6 +251,39 @@ class RunOutput:
     insight_ctx: dict = field(default_factory=dict)
     status: str = "done"  # done | partial (time budget / cancelled with usable data)
     notes: list = field(default_factory=list)
+    checks: list = field(default_factory=list)  # [{name, ok, value, limit, detail}] shown with the results
+
+
+def _pct(x: float) -> str:
+    v = x * 100
+    return "0 %" if v == 0 else f"{v:.2g} %" if v >= 0.01 else f"{v:.1e} %"
+
+
+def equilibrium_check(eq: dict | None, what: str = "") -> list[dict]:
+    """The reaction-balance check of a static solve (solid.equilibrium) as a results check."""
+    if not eq:
+        return []
+    fa, fr = eq["applied_force_N"], eq["reaction_force_N"]
+    vec = lambda v: "(" + ", ".join(f"{x:.4g}" for x in v) + ")"  # noqa: E731
+    return [{"name": "Reactions balance the loads" + (f" ({what})" if what else ""), "ok": bool(eq["ok"]),
+             "value": _pct(eq["relative"]) + " out of balance", "limit": f"at most {_pct(eq['tolerance'])}",
+             "detail": f"Applied force {vec(fa)} N, support reactions {vec(fr)} N. Out of balance: force "
+                       f"{_pct(eq['relative_force'])} of the applied load, moment {_pct(eq['relative_moment'])} of the "
+                       "applied moment (about the centroid)."}]
+
+
+def solver_check(info: dict | None, what: str = "") -> list[dict]:
+    """The linear solve's convergence (solid.linear_solve info) as a results check."""
+    if not info or info.get("relative_residual") is None:
+        return []
+    from ...structural.solid import RESIDUAL_LIMIT
+    how = info.get("method", "")
+    if info.get("iterations") is not None:
+        how += f", {info['iterations']:,} iterations"
+    return [{"name": "Equations solved" + (f" ({what})" if what else ""), "ok": info["relative_residual"] <= RESIDUAL_LIMIT,
+             "value": f"residual {info['relative_residual']:.1e}", "limit": f"at most {RESIDUAL_LIMIT:.0e}",
+             "detail": f"{how}. The residual is |K u − f| / |f|: how far the displacements are from satisfying the "
+                       "stiffness equations."}]
 
 
 def estimate(project, setup: dict) -> dict:
@@ -241,6 +295,17 @@ def estimate(project, setup: dict) -> dict:
         return jsonable(st.estimate(project, setup, params))
     except Exception as e:
         return {"error": str(e)}
+
+
+def problems(project, setup: dict) -> list[str]:
+    """What would stop this setup's run, found before it is queued (and before any meshing)."""
+    st = get_type(setup["type"])
+    if st.check is None:
+        return []
+    try:
+        return list(st.check(project, setup, resolve_params(st, setup)))
+    except (ValueError, LookupError) as e:
+        return [str(e)]
 
 
 def previous_run(project, setup_id: str, exclude: str | None = None) -> dict | None:
@@ -288,7 +353,8 @@ def execute(project, setup: dict, run: dict, job, settings: dict, cache=None) ->
         ins = []
         out.notes.append(f"Insight rules failed: {e}")
     result = {"run_id": rid, "metrics": md, "summary": out.summary, "assumptions": out.assumptions, "files": out.files,
-              "charts": out.charts, "viewport": out.viewport, "insights": ins, "notes": out.notes, "params": params,
+              "charts": out.charts, "viewport": out.viewport, "insights": ins, "notes": out.notes, "checks": out.checks,
+              "params": params,
               "preset": setup.get("preset") or "standard", "fidelity_note": st.preset_notes.get(setup.get("preset") or "standard"),
               "solver": st.solver, "validation": st.validation, "sim_status": st.status, "duration_s": time.time() - t0}
     result["headline"] = _headline(project, setup, md, rid)

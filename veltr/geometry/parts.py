@@ -28,8 +28,10 @@ AXES = "xyz"
 
 
 # ------------------------------------------------------------------ bodies
-def body_face_groups(mesh: TriMesh, tol: float | None = None) -> list[np.ndarray]:
-    """Face index arrays, one per connected body, largest first (by face count, then position)."""
+def body_face_groups(mesh: TriMesh, tol: float | None = None, cavities: list | None = None) -> list[np.ndarray]:
+    """Face index arrays, one per body, largest first (by face count, then position). A body is a connected shell
+    together with the shells of the hollow spaces inside it (see repair.cavity_shells): a sealed tube is one body,
+    not a tube plus a solid core. ``cavities``, if given, receives one entry per cavity kept inside its body."""
     nf = mesh.n_faces
     if nf == 0:
         return []
@@ -48,6 +50,24 @@ def body_face_groups(mesh: TriMesh, tol: float | None = None) -> list[np.ndarray
     order = np.argsort(flab, kind="stable")
     splits = np.flatnonzero(np.diff(flab[order])) + 1
     groups = [np.sort(g) for g in np.split(order, splits)]
+    if len(groups) > 1:
+        from .repair import cavity_shells
+        Vq = np.empty((nv, 3))
+        Vq[F.ravel()] = mesh.vertices[mesh.faces.ravel()]  # one position per merged vertex
+        cav = cavity_shells(Vq, F, groups)
+        if cav:
+            root = {}
+            for i in range(len(groups)):
+                j = i
+                while j in cav:
+                    j = cav[j]
+                root[i] = j
+            merged: dict[int, list[np.ndarray]] = {}
+            for i, g in enumerate(groups):
+                merged.setdefault(root[i], []).append(g)
+            groups = [np.sort(np.concatenate(gs)) for gs in merged.values()]
+            if cavities is not None:
+                cavities.extend(sorted(cav))
     cen = mesh.face_centers()
     return sorted(groups, key=lambda g: (-len(g), *np.round(cen[g].mean(0), 6)))
 
