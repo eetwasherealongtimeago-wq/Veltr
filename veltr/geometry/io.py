@@ -24,6 +24,7 @@ from __future__ import annotations
 import os
 import re
 import struct
+import threading
 import zipfile
 from dataclasses import dataclass, field
 from xml.etree import ElementTree
@@ -657,6 +658,10 @@ def _read_gltf(path: str) -> ImportResult:
 
 
 # --------------------------------------------------------------- STEP / IGES
+# Gmsh's Python API is one global session per process: everything that calls gmsh.initialize() holds this lock.
+GMSH_LOCK = threading.RLock()
+
+
 def gmsh_available() -> bool:
     try:
         import gmsh  # noqa: F401
@@ -666,6 +671,11 @@ def gmsh_available() -> bool:
 
 
 def _read_cad(path: str, mesh_size: float | None = None, angular_deflection: float = 0.2) -> ImportResult:
+    with GMSH_LOCK:
+        return _read_cad_session(path, mesh_size, angular_deflection)
+
+
+def _read_cad_session(path: str, mesh_size: float | None = None, angular_deflection: float = 0.2) -> ImportResult:
     """Import exact CAD (STEP/IGES/BREP) via Gmsh + OpenCASCADE.
 
     Each OCC solid becomes a component. Names from the STEP product structure

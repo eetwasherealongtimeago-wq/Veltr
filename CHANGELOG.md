@@ -9,6 +9,13 @@
   Joints and tubes import from and export to CSV. Claude can build, import, export and read frames through three new
   MCP tools (set_tube_frame, import_frame_csv, export_frame_csv). New example project: Tube-frame chassis.
 
+- **Run estimate.** Structural and thermal runs now predict their element count from a surface mesh of the parts.
+  That is the first step of the run's own meshing, so thin walls are counted correctly. A 25.4 × 1.6 mm tube T-joint
+  is now estimated at 48,800 elements and 99 s; its mesh has 48,520 elements and the run took 91 s. The old rule
+  said 1,000 elements and 5 s. The estimate is within 20 % on twelve test parts. Parts over 80,000 input triangles,
+  or a part estimated while another mesh is being made, use a rougher rule that is within a factor of 2. Time and
+  memory follow the solver the run will use, and the panel names that solver and what the count is based on. Once a
+  setup is meshed, the estimate shows the mesh's own count.
 - **Fix: multigrid on thin walls.** On a thin-walled tube T-joint (25.4 × 1.6 mm, 290,000 unknowns), multigrid
   reached a residual of 1e-8 and then drifted back up, to 1e-4 by its 400th iteration. The last, drifted answer was
   returned without a warning. Rounding sets that floor, above the 1e-9 target. Solves now keep their best answer

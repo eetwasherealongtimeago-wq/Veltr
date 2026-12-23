@@ -268,11 +268,13 @@ function EstimateView({ s }: { s: Setup }) {
   if (e.seconds != null) rows.push(["Run time", `about ${duration(e.seconds)}`]);
   if (e.memory_bytes != null) rows.push(["Memory", bytes(e.memory_bytes)]);
   for (const k of ["cells", "elements", "dofs", "lattice", "steps", "panels"]) if (e[k] != null) rows.push([k === "dofs" ? "Unknowns" : k[0].toUpperCase() + k.slice(1), Array.isArray(e[k]) ? e[k].join(" × ") : Number(e[k]).toLocaleString()]);
+  if (typeof e.solver === "string") rows.push(["Solver", e.solver]);
   return (
     <div className="stack" style={{ gap: 6 }}>
       <div className="props">{rows.map(([k, v]) => <FragmentKV key={k} k={k} v={v} />)}</div>
       {est.data?.warning && <div className="callout warning">{est.data.warning}</div>}
-      <div className="help">Estimated on this computer from the problem size; the first run of a solver also compiles it once.</div>
+      {typeof e.basis === "string" && <div className="help">{e.basis}</div>}
+      <div className="help">Times are from the problem size, measured on a 4-core PC; the first run of a solver also compiles it once.</div>
     </div>
   );
 }

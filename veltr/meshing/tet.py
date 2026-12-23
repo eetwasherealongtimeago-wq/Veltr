@@ -150,6 +150,77 @@ def box_mesh(size=(1.0, 0.1, 0.1), divisions=(20, 2, 2), origin=(0, 0, 0), order
 
 
 # ------------------------------------------------------------------- gmsh
+def _gmsh_model(sources: list, size: float | None, order: int, size_min: float | None, optimize: bool, algorithm3d: int,
+                threads: int, refinements: list[dict] | None, patch_angle_deg: float, tmpdir: str):
+    """Load the sources into the current Gmsh session and set every sizing option: shared by gmsh_mesh and
+    surface_mesh_counts, so an estimate meshes the surfaces exactly as the run will. Returns (region names, volume
+    tags, element size)."""
+    import gmsh
+
+    gmsh.option.setNumber("General.Terminal", 0)
+    gmsh.option.setNumber("General.NumThreads", threads or os.cpu_count() or 1)
+    gmsh.model.add("veltr")
+    region_names, vol_tags = [], []
+    diag = 0.0
+    for name, src in sources:
+        if isinstance(src, TriMesh):
+            p = os.path.join(tmpdir, f"{len(vol_tags)}.stl")
+            from ..geometry.io import write_stl
+            write_stl(p, src)
+            before = set(t for _, t in gmsh.model.getEntities(2))
+            gmsh.merge(p)
+            diag = max(diag, src.diagonal)
+            new = [t for _, t in gmsh.model.getEntities(2) if t not in before]
+            gmsh.model.mesh.classifySurfaces(np.radians(patch_angle_deg), True, True, np.pi)
+            gmsh.model.mesh.createGeometry()
+            surfs = [t for _, t in gmsh.model.getEntities(2) if t not in before]
+            loop = gmsh.model.geo.addSurfaceLoop(surfs)
+            vt = gmsh.model.geo.addVolume([loop])
+            gmsh.model.geo.synchronize()
+            vol_tags.append(vt)
+        else:
+            gmsh.option.setString("Geometry.OCCTargetUnit", "M")
+            ents = gmsh.model.occ.importShapes(str(src))
+            gmsh.model.occ.synchronize()
+            vols = [t for d, t in ents if d == 3]
+            bb = gmsh.model.getBoundingBox(-1, -1)
+            diag = max(diag, float(np.linalg.norm(np.array(bb[3:]) - np.array(bb[:3]))))
+            if len(vols) > 1:
+                # one region per solid, keep names
+                for t in vols:
+                    vol_tags.append(t)
+                    region_names.append(gmsh.model.getEntityName(3, t) or f"{name}_{t}")
+                continue
+            vol_tags.extend(vols)
+        region_names.append(name)
+    size = size or diag / 30.0
+    gmsh.option.setNumber("Mesh.MeshSizeMax", size)
+    gmsh.option.setNumber("Mesh.MeshSizeMin", size_min or size / 10.0)
+    gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 12)
+    gmsh.option.setNumber("Mesh.Algorithm", 6)
+    gmsh.option.setNumber("Mesh.Algorithm3D", algorithm3d)
+    gmsh.option.setNumber("Mesh.ElementOrder", order)
+    gmsh.option.setNumber("Mesh.SecondOrderLinear", 1)
+    gmsh.option.setNumber("Mesh.Optimize", 1 if optimize else 0)
+    if refinements:
+        fields = []
+        for r in refinements:
+            f = gmsh.model.mesh.field.add("Ball")
+            gmsh.model.mesh.field.setNumber(f, "Radius", r["radius"])
+            c = r["center"]
+            gmsh.model.mesh.field.setNumber(f, "XCenter", c[0])
+            gmsh.model.mesh.field.setNumber(f, "YCenter", c[1])
+            gmsh.model.mesh.field.setNumber(f, "ZCenter", c[2])
+            gmsh.model.mesh.field.setNumber(f, "VIn", r["size"])
+            gmsh.model.mesh.field.setNumber(f, "VOut", size)
+            gmsh.model.mesh.field.setNumber(f, "Thickness", r.get("transition", r["radius"]))
+            fields.append(f)
+        fm = gmsh.model.mesh.field.add("Min")
+        gmsh.model.mesh.field.setNumbers(fm, "FieldsList", fields)
+        gmsh.model.mesh.field.setAsBackgroundMesh(fm)
+    return region_names, vol_tags, size
+
+
 def gmsh_mesh(sources: list, size: float | None = None, order: int = 2, size_min: float | None = None,
               optimize: bool = True, algorithm3d: int = 1, threads: int = 0, progress=None,
               refinements: list[dict] | None = None, patch_angle_deg: float = 35.0) -> SolidMesh:
@@ -163,72 +234,59 @@ def gmsh_mesh(sources: list, size: float | None = None, order: int = 2, size_min
     """
     import gmsh
 
+    from ..geometry.io import GMSH_LOCK
     if progress:
         progress(0.02, "Initialising mesher")
+    with GMSH_LOCK:
+        return _gmsh_mesh_session(gmsh, sources, size, order, size_min, optimize, algorithm3d, threads, progress,
+                                  refinements, patch_angle_deg)
+
+
+def surface_mesh_counts(sources: list, size: float | None = None, size_min: float | None = None,
+                        refinements: list[dict] | None = None, patch_angle_deg: float = 35.0, threads: int = 0,
+                        wait: bool = False) -> list[int] | None:
+    """Surface triangles of each volume region, from the surface mesh gmsh_mesh makes as its first step (same
+    sources, sizes and options): the base of a run's element-count estimate. A thin wall's volume mesh follows its
+    surface mesh, whatever the element size. Returns None when Gmsh is busy (another mesh or import) and wait is
+    False."""
+    import shutil
+
+    import gmsh
+
+    from ..geometry.io import GMSH_LOCK
+    if not GMSH_LOCK.acquire(blocking=wait):
+        return None
+    try:
+        gmsh.initialize(interruptible=False)
+        tmpdir = tempfile.mkdtemp(prefix="veltr_mesh_")
+        try:
+            _, vol_tags, _ = _gmsh_model(sources, size, 1, size_min, False, 1, threads, refinements, patch_angle_deg,
+                                         tmpdir)
+            gmsh.model.mesh.generate(2)
+            counts = []
+            for vt in vol_tags:
+                n = 0
+                for _, st in gmsh.model.getBoundary([(3, vt)], oriented=False):
+                    _, tags, _ = gmsh.model.mesh.getElements(2, abs(st))
+                    n += sum(len(t) for t in tags)
+                counts.append(n)
+            return counts
+        finally:
+            gmsh.finalize()
+            shutil.rmtree(tmpdir, ignore_errors=True)
+    finally:
+        GMSH_LOCK.release()
+
+
+def _gmsh_mesh_session(gmsh, sources, size, order, size_min, optimize, algorithm3d, threads, progress, refinements,
+                       patch_angle_deg) -> SolidMesh:
+    import shutil
+
     gmsh.initialize(interruptible=False)
     tmpdir = tempfile.mkdtemp(prefix="veltr_mesh_")
     try:
-        gmsh.option.setNumber("General.Terminal", 0)
-        gmsh.option.setNumber("General.NumThreads", threads or os.cpu_count() or 1)
-        gmsh.model.add("veltr")
-        region_names, vol_tags = [], []
-        diag = 0.0
-        for name, src in sources:
-            if isinstance(src, TriMesh):
-                p = os.path.join(tmpdir, f"{len(vol_tags)}.stl")
-                from ..geometry.io import write_stl
-                write_stl(p, src)
-                before = set(t for _, t in gmsh.model.getEntities(2))
-                gmsh.merge(p)
-                diag = max(diag, src.diagonal)
-                new = [t for _, t in gmsh.model.getEntities(2) if t not in before]
-                gmsh.model.mesh.classifySurfaces(np.radians(patch_angle_deg), True, True, np.pi)
-                gmsh.model.mesh.createGeometry()
-                surfs = [t for _, t in gmsh.model.getEntities(2) if t not in before]
-                loop = gmsh.model.geo.addSurfaceLoop(surfs)
-                vt = gmsh.model.geo.addVolume([loop])
-                gmsh.model.geo.synchronize()
-                vol_tags.append(vt)
-            else:
-                gmsh.option.setString("Geometry.OCCTargetUnit", "M")
-                ents = gmsh.model.occ.importShapes(str(src))
-                gmsh.model.occ.synchronize()
-                vols = [t for d, t in ents if d == 3]
-                bb = gmsh.model.getBoundingBox(-1, -1)
-                diag = max(diag, float(np.linalg.norm(np.array(bb[3:]) - np.array(bb[:3]))))
-                if len(vols) > 1:
-                    # one region per solid, keep names
-                    for t in vols:
-                        vol_tags.append(t)
-                        region_names.append(gmsh.model.getEntityName(3, t) or f"{name}_{t}")
-                    continue
-                vol_tags.extend(vols)
-            region_names.append(name)
-        size = size or diag / 30.0
-        gmsh.option.setNumber("Mesh.MeshSizeMax", size)
-        gmsh.option.setNumber("Mesh.MeshSizeMin", size_min or size / 10.0)
-        gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 12)
-        gmsh.option.setNumber("Mesh.Algorithm", 6)
-        gmsh.option.setNumber("Mesh.Algorithm3D", algorithm3d)
-        gmsh.option.setNumber("Mesh.ElementOrder", order)
-        gmsh.option.setNumber("Mesh.SecondOrderLinear", 1)
-        gmsh.option.setNumber("Mesh.Optimize", 1 if optimize else 0)
-        if refinements:
-            fields = []
-            for r in refinements:
-                f = gmsh.model.mesh.field.add("Ball")
-                gmsh.model.mesh.field.setNumber(f, "Radius", r["radius"])
-                c = r["center"]
-                gmsh.model.mesh.field.setNumber(f, "XCenter", c[0])
-                gmsh.model.mesh.field.setNumber(f, "YCenter", c[1])
-                gmsh.model.mesh.field.setNumber(f, "ZCenter", c[2])
-                gmsh.model.mesh.field.setNumber(f, "VIn", r["size"])
-                gmsh.model.mesh.field.setNumber(f, "VOut", size)
-                gmsh.model.mesh.field.setNumber(f, "Thickness", r.get("transition", r["radius"]))
-                fields.append(f)
-            fm = gmsh.model.mesh.field.add("Min")
-            gmsh.model.mesh.field.setNumbers(fm, "FieldsList", fields)
-            gmsh.model.mesh.field.setAsBackgroundMesh(fm)
+        region_names, vol_tags, size = _gmsh_model(sources, size, order, size_min, optimize, algorithm3d, threads,
+                                                   refinements, patch_angle_deg, tmpdir)
         if progress:
             progress(0.15, "Meshing surfaces")
         gmsh.model.mesh.generate(2)
@@ -273,6 +331,7 @@ def gmsh_mesh(sources: list, size: float | None = None, order: int = 2, size_min
         R = np.concatenate(regs)
     finally:
         gmsh.finalize()
+        shutil.rmtree(tmpdir, ignore_errors=True)
     # renumber nodes to those used by volume elements
     used, inv = np.unique(E.ravel(), return_inverse=True)
     E = inv.reshape(E.shape)

@@ -65,6 +65,19 @@ def load_solid_mesh(path: str) -> SolidMesh:
                      patch_names=[str(s) for s in d["patch_names"]], meta=json.loads(str(d["meta"])))
 
 
+def _mesh_sizes(comps, p) -> tuple[float, float]:
+    """(maximum, minimum) element size of a setup's volume mesh; the maximum defaults to 1/30 of the parts' diagonal."""
+    lo = np.min([mm.bounds[0] for _, mm in comps], axis=0)
+    hi = np.max([mm.bounds[1] for _, mm in comps], axis=0)
+    diag = float(np.linalg.norm(hi - lo))
+    size = p.get("element_size") or diag / 30.0
+    return size, size * p.get("size_min_fraction", 0.2)
+
+
+def _mesh_path(project, setup, p) -> str:
+    return os.path.join(project.model_dir(setup["model"]), "meshes", f"solid-{mesh_key(project, setup, p)}.npz")
+
+
 def prepare_mesh(project, setup, p, progress=None, threads: int = 0) -> tuple[SolidMesh, dict]:
     """Volume mesh for a setup, cached per model revision + mesh parameters."""
     from ...meshing.tet import gmsh_mesh
@@ -76,12 +89,9 @@ def prepare_mesh(project, setup, p, progress=None, threads: int = 0) -> tuple[So
     if os.path.exists(fn):
         m = load_solid_mesh(fn)
         return m, {"cached": True, "key": key, "path": fn}
-    lo = np.min([mm.bounds[0] for _, mm in comps], axis=0)
-    hi = np.max([mm.bounds[1] for _, mm in comps], axis=0)
-    diag = float(np.linalg.norm(hi - lo))
-    size = p.get("element_size") or diag / 30.0
+    size, size_min = _mesh_sizes(comps, p)
     m = gmsh_mesh([(c["name"], mm) for c, mm in comps], size=size, order=p.get("element_order", 2),
-                  size_min=size * p.get("size_min_fraction", 0.2), progress=progress, threads=threads,
+                  size_min=size_min, progress=progress, threads=threads,
                   refinements=p.get("refinements") or None)
     m.meta.update({"components": [c["key"] for c, _ in comps], "element_size": size})
     save_solid_mesh(fn, m)
@@ -179,17 +189,132 @@ def _mesh_params():
 MESH_PRESETS = {"preview": {"element_order": 1}, "standard": {"element_order": 2}, "high": {"element_order": 2, "size_min_fraction": 0.1}}
 
 
+# ------------------------------------------------------------------ run estimate
+# Element counts: a volume mesh follows its surface mesh. Gmsh sizes the surface by curvature, which on a
+# triangulated (STL or tessellated STEP) part refines towards the minimum size; a thin wall gets one or two
+# elements through its thickness whatever the element size. So the count is predicted from the surface mesh the
+# run makes first, and the volume:
+#     n_tets = cbrt((1.5 n_surface)^3 + (V / (0.236 h^3))^3),  h = min(sqrt(A / (0.433 n_surface)), element size)
+# (a single layer under a thin wall; Delaunay tets of size h in bulk). Checked against the real mesh on twelve
+# parts (tube T-joint, tube, 2 and 4 mm plates, bracket, cylinders, box, thick tube, coarse and fine STL): within
+# 17 %.
+# Nodes: 1.32 n_tets + n_surface (quadratic), n_tets / 6 + n_surface / 4.5 (linear), within 3 %.
+# Times and memory were measured on a 4-core PC: SuperLU, pyamg and the whole run.
+PROBE_MAX_TRIANGLES = 80_000  # larger inputs take too long to surface-mesh for an estimate: geometric rule instead
+_probes: dict[str, dict] = {}
+
+
+def _surface_probe(project, setup, p, comps, size, size_min) -> dict | None:
+    """Surface triangles per component, from the same surface mesh the run makes first (cached per mesh)."""
+    import time
+
+    from ...meshing.tet import surface_mesh_counts
+    key = mesh_key(project, setup, p)
+    if key in _probes:
+        return _probes[key]
+    if sum(mm.n_faces for _, mm in comps) > PROBE_MAX_TRIANGLES:
+        return None
+    t0 = time.time()
+    try:
+        counts = surface_mesh_counts([(c["name"], mm) for c, mm in comps], size=size, size_min=size_min,
+                                     refinements=p.get("refinements") or None)
+    except Exception:
+        return None
+    if counts is None or len(counts) != len(comps):  # Gmsh busy with a run, or one file holding several solids
+        return None
+    if len(_probes) > 64:
+        _probes.clear()
+    _probes[key] = {"counts": counts, "seconds": time.time() - t0}
+    return _probes[key]
+
+
+def _surface_size_rule(mm, size: float, size_min: float, wall: float) -> float:
+    """Typical surface element size when no surface mesh is made: between the minimum size and the input's own
+    triangle size, and no larger than a thin wall (within a factor of 2 of Gmsh on the same ten parts)."""
+    e = mm.vertices[mm.faces[:, 1]] - mm.vertices[mm.faces[:, 0]]
+    edge = float(np.linalg.norm(e, axis=1).mean()) if len(e) else size
+    h = float(np.sqrt(size_min * min(size, max(edge, size_min))))
+    return min(h, max(size_min, wall))
+
+
+def _direct_cost(n: int, thin: bool) -> tuple[float, float]:
+    """(seconds, bytes) of a SuperLU solve of n unknowns. Thin-walled meshes fill in far less than bulky ones:
+    157k unknowns of a 3.7 mm bracket took 49 s and 2.9 GB; 86k of a solid beam took 87 s and 6 GB."""
+    r = n / 14_000
+    if thin:
+        return 1.0 * r ** 1.6, 2.7e3 * n + 0.2e9 * r ** 1.1
+    return 4.0 * r ** 1.7, 2.7e3 * n + 0.6e9 * r ** 1.27
+
+
+def _solve_cost(n: int, thin: bool) -> tuple[float, float, str]:
+    """(seconds, bytes, solver) of the static solve the run will use (linear_solve's automatic choice)."""
+    from ...structural.solid import DIRECT_MAX_DOFS
+    if n < DIRECT_MAX_DOFS:
+        sec, mem = _direct_cost(n, thin)
+        return sec, mem, "direct (SuperLU)"
+    try:
+        import pyamg  # noqa: F401
+    except ImportError:
+        return (1.2e-3 if thin else 6e-4) * n, 3.5e3 * n, "Jacobi-CG (pyamg is not installed)"
+    # 287k unknowns of a 1.6 mm tube joint: 86 s; 313k of a box: 59 s; 503k of a thick tube: 75 s; 5.5 kB each
+    return (3e-4 if thin else 1.5e-4) * n, 5.5e3 * n, "multigrid (pyamg)"
+
+
 def _mesh_estimate(project, setup, p):
     comps = _components(project, setup)
-    vol = sum(abs(mm.mass_properties().volume) for _, mm in comps if hasattr(mm, "mass_properties"))
-    lo = np.min([mm.bounds[0] for _, mm in comps], axis=0)
-    hi = np.max([mm.bounds[1] for _, mm in comps], axis=0)
-    h = p.get("element_size") or float(np.linalg.norm(hi - lo)) / 30.0
-    n_el = max(vol / (h ** 3 / 6.0 * 0.7), 1000) if vol else 50_000
-    nodes = n_el * (1.4 if p.get("element_order", 2) == 2 else 0.2)
-    dof = 3 * nodes
-    return {"elements": int(n_el), "dofs": int(dof), "memory_bytes": dof * 2.5e3 * (1 if dof < 1e6 else 1.5),
-            "seconds": 5 + dof ** 1.3 * 2e-6}
+    order = p.get("element_order", 2)
+    size, size_min = _mesh_sizes(comps, p)
+    vols = [abs(float(mm.volume)) for _, mm in comps]
+    areas = [float(mm.area) for _, mm in comps]
+    wall = 2 * sum(vols) / max(sum(areas), 1e-30)  # thickness of a wall with this volume and surface
+    fn = _mesh_path(project, setup, p)
+    mesh_s, basis = 0.0, None
+    if os.path.exists(fn):  # meshed already (the run reuses it): exact counts
+        with np.load(fn, allow_pickle=False) as d:
+            n_el, nodes, n_surf = len(d["elements"]), len(d["nodes"]), len(d["boundary_faces"])
+        basis = "Element count from this setup's mesh."
+    else:
+        probe = _surface_probe(project, setup, p, comps, size, size_min)
+        if probe:
+            n_surf_i = probe["counts"]
+            mesh_s = probe["seconds"]
+            basis = "Element count predicted from a surface mesh of the parts (the run's first meshing step); within about 20 %."
+        else:
+            n_surf_i = []
+            for (_, mm), v, a in zip(comps, vols, areas):
+                hs = _surface_size_rule(mm, size, size_min, 2 * v / max(a, 1e-30))
+                n_surf_i.append(a / (0.433 * hs ** 2))
+            mesh_s = 1e-4 * sum(mm.n_faces for _, mm in comps)
+            basis = ("Element count from the part's volume, surfaces and wall thickness (rough: the part is too large "
+                     "to surface-mesh for an estimate, or a mesh is being made).")
+        n_el = 0.0
+        for ns, v, a in zip(n_surf_i, vols, areas):
+            hb = min(np.sqrt(a / (0.433 * max(ns, 1))), size)  # the inside is no coarser than the element size
+            n_el += ((1.5 * ns) ** 3 + (v / (0.236 * hb ** 3)) ** 3) ** (1 / 3)
+        n_surf = sum(n_surf_i)
+        nodes = 1.32 * n_el + n_surf if order == 2 else n_el / 6 + n_surf / 4.5
+        mesh_s += (2e-5 if order == 2 else 1e-5) * n_el + 0.3
+    hs = float(np.sqrt(sum(areas) / (0.433 * max(n_surf, 1))))
+    thin = wall < 3 * hs  # at most about three elements through the wall: fills in like a shell, not a solid
+    kind = setup.get("type", "structural.static")
+    dofs = 3 * nodes
+    if kind == "thermal.conduction":
+        dofs = nodes
+        sec, mem = _direct_cost(int(dofs), thin)
+        sec, solver = 3 * sec, "direct (SuperLU)"
+    else:
+        sec, mem, solver = _solve_cost(int(dofs), thin)
+        if kind in ("structural.modal", "structural.buckling"):  # eigen solves factorise the stiffness directly
+            dsec, dmem = _direct_cost(int(dofs), thin)
+            sec = (sec if kind == "structural.buckling" else 0) + 1.5 * dsec
+            mem, solver = max(mem, dmem), "direct (SuperLU) + Lanczos"
+        elif kind == "multiphysics.thermal_stress":
+            tsec, tmem = _direct_cost(int(nodes), thin)
+            sec, mem = sec + tsec, max(mem, tmem)
+    if thin and wall < 0.5 * size:  # walls thinner than the elements would be: the walls set the mesh
+        basis += f" Thin walls (about {wall * 1e3:.1f} mm on average) set the element size."
+    return {"elements": int(round(n_el)), "dofs": int(round(dofs)), "memory_bytes": float(mem),
+            "seconds": float(2 + mesh_s + 1e-4 * n_el + sec), "solver": solver, "basis": basis}
 
 
 def _stage(rc, start: float, span: float):
