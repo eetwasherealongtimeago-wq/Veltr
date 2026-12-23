@@ -41,9 +41,9 @@ def _concept_gt(p: Project) -> None:
     p.add("setups", {"name": "Aero, 120 km/h (RANS)", "type": "aero.openfoam", "environment": env["id"], "vehicle": veh["id"],
                      "subject": "car", "preset": "standard", "params": {"speed_kmh": 120.0}})
     p.add("setups", {"name": "Rear wing", "type": "aero.vlm", "preset": "standard",
-                     "params": {"speed_kmh": 200.0, "ground_effect": True,
-                                "wings": [{"name": "rear wing", "span": 1.6, "chord": 0.30, "airfoil": "6412", "incidence_deg": 8.0,
-                                           "height": 1.16, "x_le": 3.99, "inverted": True}]}})
+                     "params": {"speed_kmh": 200.0, "ground_effect": True},
+                     "wings": [{"name": "rear wing", "span": 1.6, "chord": 0.30, "airfoil": "6412", "incidence_deg": 8.0,
+                                "height": 1.16, "x_le": 3.99, "inverted": True}]})
     p.add("setups", {"name": "Handling circuit lap", "type": "vehicle.lapsim", "vehicle": veh["id"], "environment": env["id"],
                      "track": "handling"})
     p.add("setups", {"name": "Straight-line performance", "type": "vehicle.performance", "vehicle": veh["id"], "environment": env["id"]})

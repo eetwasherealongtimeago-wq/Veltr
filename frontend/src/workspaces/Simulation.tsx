@@ -386,7 +386,8 @@ function FragmentNum({ id, label, unit, value, k, onCommit }: { id: string; labe
 const WING_FIELDS: [string, string, string][] = [["span", "Span", "m"], ["chord", "Chord", "m"], ["incidence_deg", "Incidence", "°"], ["height", "Height above ground", "m"], ["x_le", "Leading edge x", "m"]];
 
 function WingsEditor({ s }: { s: Setup }) {
-  const wings: any[] = s.wings || [];
+  // setups made before the Wings list kept their wings in the 'wings' setting; the first edit moves them here
+  const wings: any[] = s.wings ?? s.params?.wings ?? [];
   const set = (w: any[]) => patchSetup(s, { wings: w });
   return (
     <div className="stack" style={{ gap: 8 }}>

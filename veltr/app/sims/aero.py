@@ -556,12 +556,19 @@ register(SimType(
 
 
 # ================================================================== VLM
+def vlm_wings(setup: dict, p: dict) -> list:
+    """The wing elements to analyse: the setup's Wings list (what the Wings editor and the optimiser change), or, for
+    setups made before it existed, the 'wings' setting."""
+    w = setup.get("wings")
+    return p["wings"] if w is None else w
+
+
 def vlm_run(rc) -> RunOutput:
     from ...cfd import vlm
     p = rc.params
-    wings = p["wings"]
+    wings = vlm_wings(rc.setup, p)
     if not wings:
-        raise ValueError("define at least one wing element")
+        raise ValueError("define at least one wing element (Simulation > Wings)")
     surfaces = []
     for i, w in enumerate(wings):
         inv = w.get("inverted", True)
@@ -610,8 +617,8 @@ register(SimType(
         Param("alpha_deg", 0.0, "Angle of attack", "deg", min=-20, max=20),
         Param("ground_effect", True, "Ground effect", kind="bool"),
         Param("wings", [{"name": "rear wing", "span": 1.2, "chord": 0.30, "airfoil": "6412", "incidence_deg": 8.0, "height": 1.05,
-                         "x_le": 4.2, "inverted": True}], "Wing elements", kind="json",
-              help="span, chord (m), airfoil (NACA 4-digit), incidence_deg (for inverted elements positive = leading edge down = more downforce), "
+                         "x_le": 4.2, "inverted": True}], "Wing elements", kind="json", hidden=True,
+              help="Used only when the setup has no Wings list (setups made before it existed). span, chord (m), airfoil (NACA 4-digit), incidence_deg (for inverted elements positive = leading edge down = more downforce), "
                    "height above ground (m), x_le, taper, sweep_deg, inverted"),
         Param("n_chord", 8, "Chordwise panels", kind="int", min=2, max=30, advanced=True),
         Param("n_span", 24, "Spanwise panels (half span)", kind="int", min=4, max=120, advanced=True),
@@ -619,7 +626,9 @@ register(SimType(
     presets={"preview": {"n_chord": 4, "n_span": 12}, "standard": {"n_chord": 8, "n_span": 24}, "high": {"n_chord": 14, "n_span": 48}},
     preset_notes={"preview": "Coarse lattice (≈1-2% on CL).", "standard": "Converged to <0.5% on CL for typical wings.",
                   "high": "Lattice-converged; remaining error is the potential-flow model itself."},
-    estimate=lambda project, setup, p: {"seconds": 1.0 + 1e-6 * (len(p["wings"]) * p["n_chord"] * p["n_span"] * 2) ** 2, "memory_bytes": 5e7},
+    estimate=lambda project, setup, p: {"seconds": 1.0 + 1e-6 * (len(vlm_wings(setup, p)) * p["n_chord"] * p["n_span"] * 2) ** 2,
+                                        "memory_bytes": 5e7},
+    check=lambda project, setup, p: [] if vlm_wings(setup, p) else ["There are no wing elements: add one in the Wings section."],
     resource="light", needs=("none",), insight_kinds=(), version="1",
     validation="Lift slope vs lifting-surface reference values, elliptic-wing span efficiency, high-AR limit, camber zero-lift angle, ground-effect trend (tests/test_aero_vlm.py).",
     status="validated"))

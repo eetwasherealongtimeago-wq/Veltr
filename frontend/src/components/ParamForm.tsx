@@ -31,9 +31,13 @@ export function PresetPicker({ st, preset, onChange }: { st: SimType; preset?: s
   );
 }
 
+const isStructured = (p: Param) => p.kind === "json" || p.kind === "vector";
+const asText = (p: Param, v: any) => (isStructured(p) ? JSON.stringify(v ?? null) : String(v ?? ""));
+
 function Field({ p, value, changed, onCommit, onReset }: { p: Param; value: any; changed: boolean; onCommit: (v: any) => void; onReset: () => void }) {
-  const [text, setText] = useState(String(value ?? ""));
-  useEffect(() => setText(String(value ?? "")), [value]);
+  const [text, setText] = useState(asText(p, value));
+  const [bad, setBad] = useState<string | null>(null);
+  useEffect(() => { setText(asText(p, value)); setBad(null); }, [value, p]);
   const id = `p-${p.name}`;
   const commitNum = () => {
     const v = p.kind === "int" ? parseInt(text, 10) : parseFloat(text);
@@ -56,8 +60,25 @@ function Field({ p, value, changed, onCommit, onReset }: { p: Param; value: any;
       <input id={id} type="number" value={text} step={p.kind === "int" ? 1 : "any"} min={p.min} max={p.max}
         onChange={(e) => setText(e.target.value)} onBlur={commitNum} onKeyDown={(e) => e.key === "Enter" && commitNum()} />
     );
+  } else if (isStructured(p)) {
+    // lists and objects are edited as JSON; text that does not parse is not saved
+    const commitJson = () => {
+      if (text === asText(p, value)) return setBad(null);
+      try {
+        const v = JSON.parse(text);
+        if (v === null || typeof v !== "object") throw new Error("expected a list or an object");
+        setBad(null);
+        onCommit(v);
+      } catch (e) {
+        setBad(`Not saved: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    };
+    input = (
+      <textarea id={id} rows={Math.min(6, 1 + Math.floor(text.length / 48))} value={text} spellCheck={false} aria-invalid={!!bad}
+        style={{ fontFamily: "var(--f-mono, monospace)", fontSize: 11 }} onChange={(e) => setText(e.target.value)} onBlur={commitJson} />
+    );
   } else {
-    input = <input id={id} type="text" value={text} onChange={(e) => setText(e.target.value)} onBlur={() => text !== value && onCommit(text)} />;
+    input = <input id={id} type="text" value={text} onChange={(e) => setText(e.target.value)} onBlur={() => text !== String(value ?? "") && onCommit(text)} />;
   }
   return (
     <>
@@ -70,6 +91,7 @@ function Field({ p, value, changed, onCommit, onReset }: { p: Param; value: any;
         {p.unit && <span className="unit">{p.unit}</span>}
         {changed && <button className="icon-btn" style={{ width: 20 }} title="Reset to the preset value" onClick={onReset}><Icon name="refresh" size={12} /></button>}
       </div>
+      {bad && <div className="help err">{bad}</div>}
       {p.help && <div className="help">{p.help}</div>}
     </>
   );
@@ -85,12 +107,13 @@ export function ParamForm({ st, preset, params, onChange, onReset }: {
   const [advanced, setAdvanced] = useState(false);
   const values = resolvedParams(st, preset, params);
   const groups = new Map<string, Param[]>();
-  for (const p of st.params) {
+  const shown = st.params.filter((p) => !p.hidden);
+  for (const p of shown) {
     if (p.advanced && !advanced) continue;
     if (!groups.has(p.group || "General")) groups.set(p.group || "General", []);
     groups.get(p.group || "General")!.push(p);
   }
-  const nAdv = st.params.filter((p) => p.advanced).length;
+  const nAdv = shown.filter((p) => p.advanced).length;
   return (
     <div className="stack" style={{ gap: 10 }}>
       {[...groups.entries()].map(([g, ps]) => (

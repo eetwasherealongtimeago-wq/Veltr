@@ -9,6 +9,15 @@
   Joints and tubes import from and export to CSV. Claude can build, import, export and read frames through three new
   MCP tools (set_tube_frame, import_frame_csv, export_frame_csv). New example project: Tube-frame chassis.
 
+- **Fix: the Wings editor now changes the wing analysis.** Wing (vortex lattice) runs used the old "Wing elements"
+  setting and ignored the Wings section, so edits there, and wing variables in an optimisation study, had no effect.
+  Runs now use the Wings list; setups made before it keep working from the old setting, and a setup with no wings is
+  reported before the run starts.
+- **Fix: list settings are no longer overwritten.** Settings that hold a list or an object (local mesh refinements,
+  torsion probe, fatigue) showed as "[object Object]", and clicking into one and away saved that text over the real
+  value. They are now edited as JSON, text that does not parse is not saved (with the reason shown), and the solver
+  service rejects such text from any client.
+
 - **Sharp corners.** When the peak stress sits on a sharp inside corner, where linear elasticity has no finite
   stress, the results now say it may be a mesh effect and report the stress a short distance away: half the wall
   thickness there, or two element sizes if that is further. It appears as a warning at the top of the run's results

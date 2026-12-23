@@ -41,6 +41,7 @@ class Param:
     choice_labels: dict | None = None  # value -> what the UI shows
     advanced: bool = False
     group: str = "General"
+    hidden: bool = False  # set through its own editor (e.g. the Wings section), not the settings form
 
     def to_dict(self):
         return {k: v for k, v in self.__dict__.items() if v is not None}
@@ -140,6 +141,13 @@ def validate_params(st: SimType, params: dict) -> dict:
             v = bool(v)
         elif p.kind == "choice" and p.choices and v not in p.choices:
             raise ValueError(f"{p.label}: '{v}' is not one of {p.choices}")
+        elif p.kind in ("json", "vector") and isinstance(v, str):
+            try:
+                v = json.loads(v)
+            except ValueError:
+                raise ValueError(f"{p.label}: '{v[:40]}' is not valid JSON") from None
+            if not isinstance(v, (list, dict)):
+                raise ValueError(f"{p.label} must be a list or an object, not {type(v).__name__}")
         if p.kind in ("float", "int"):
             if p.min is not None and v < p.min:
                 raise ValueError(f"{p.label} must be ≥ {p.min} {p.unit}".strip())

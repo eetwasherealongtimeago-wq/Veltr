@@ -553,7 +553,8 @@ def t_sim_types(ctx: Ctx, a: dict):
                                "selections: read an example project's setup with get_entity for their exact shape. Load types: force "
                                "(value [Fx, Fy, Fz] N, total over the faces), pressure (value Pa), moment (value N·m), "
                                "remote_force (value [Fx, Fy, Fz] N acting at point [x, y, z] m, carried by the faces) and "
-                               "acceleration (value m/s², the whole part). Tube frames "
+                               "acceleration (value m/s², the whole part). Wing setups (aero.vlm) take wings: [{name, span, chord (m), "
+                               "airfoil (NACA 4-digit), incidence_deg, height (m), x_le (m), inverted}]. Tube frames "
                                "(structural.frame) take joints, tubes, fixed joints, loads and a torsion test through "
                                "set_tube_frame or import_frame_csv."}
     return [{k: t.get(k) for k in ("id", "name", "category", "needs", "solver", "status", "available", "unavailable_reason")}

@@ -239,6 +239,7 @@ export interface Param {
   help: string;
   advanced: boolean;
   group: string;
+  hidden?: boolean;
 }
 
 export interface SimType {
