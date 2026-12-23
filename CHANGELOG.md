@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+- **Fix: changed loads re-run.** Changing a setup's loads, supports, thermal conditions, analysed parts, reported
+  object, probes or hardpoints now marks its earlier runs out of date, and the next run computes instead of reusing
+  the stored result. Before, such a run could return the result of the old loads from the cache. Existing structural,
+  thermal and kinematics runs show as out of date once after updating.
+
 ## [0.3.2]
 
 Use Veltr from Claude.

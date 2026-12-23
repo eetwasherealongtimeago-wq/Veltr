@@ -157,11 +157,19 @@ def _strip(d):
     return d
 
 
+# setup fields besides params that solvers read: boundary conditions, which parts and which object, probes,
+# suspension hardpoints, and the tube frame (joints and tubes)
+SETUP_INPUTS = ("components", "subject", "supports", "loads", "thermal_bcs", "probes", "hardpoints", "wings")
+
+
 def inputs_hash(project, setup: dict) -> str:
     """Hash of everything that determines a result (used for staleness and the result cache)."""
     st = get_type(setup["type"])
     params = resolve_params(st, setup)
     parts = [st.id, st.version, params, setup.get("instances"), setup.get("model")]
+    extra = {k: setup[k] for k in SETUP_INPUTS if setup.get(k) not in (None, [], {})}
+    if extra:  # appended only when present, so setups without them keep their hash
+        parts.append(_strip(extra))  # names and labels of loads and supports do not change results
     env = project.data["environments"].get(setup.get("environment") or "")
     if env:
         parts.append(_strip(env))

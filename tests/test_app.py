@@ -187,6 +187,33 @@ def test_beam_example_matches_beam_theory(state, home):
     assert rec["metrics"]["max_displacement_mm"]["value"] == pytest.approx(1000 / (3 * E * I) * 1e3, rel=0.03)
 
 
+def test_changing_loads_or_supports_reruns_instead_of_reusing_the_cache(state, home):
+    """Loads, supports and the parts analysed are inputs: changing one marks earlier runs out of date and a new run
+    computes instead of returning the stored result. Renaming a load changes nothing."""
+    from veltr.app import sims
+    from veltr.examples import create_example
+    p = state.open_project(create_example("beam", str(home / "projects")))
+    s = next(s for s in p.data["setups"].values() if s["type"] == "structural.static")
+    h0 = sims.inputs_hash(p, s)
+    renamed = {**s, "loads": [{**s["loads"][0], "name": "Renamed"}]}
+    assert sims.inputs_hash(p, renamed) == h0
+    for change in ({"loads": [{**s["loads"][0], "value": [0, 0, -2000.0]}]},
+                   {"supports": [{**s["supports"][0], "dofs": [1, 1, 0]}]},
+                   {"components": ["not-a-part"]}):
+        assert sims.inputs_hash(p, {**s, **change}) != h0, change
+    bare = {k: v for k, v in s.items() if k not in sims.SETUP_INPUTS}
+    assert sims.inputs_hash(p, {**bare, "loads": [], "probes": None}) == sims.inputs_hash(p, bare)  # absent or empty: as before
+
+    first = state.run_sync(s["id"], timeout=300)
+    p.update("setups", s["id"], {"loads": [{**s["loads"][0], "value": [0, 0, -2000.0]}]})
+    p.refresh_staleness()
+    assert p.data["runs"][first["id"]]["stale"]
+    second = state.run_sync(s["id"], timeout=300)
+    assert not second.get("cached_from")
+    d1, d2 = first["metrics"]["max_displacement_mm"]["value"], second["metrics"]["max_displacement_mm"]["value"]
+    assert d2 == pytest.approx(2 * d1, rel=1e-6)  # linear: twice the load, twice the deflection
+
+
 def test_thermal_setup_temperatures_are_celsius(state, home):
     p = state.create_project("Rod", str(home / "projects"))
     m = p.add_model_meshes("Rod", [("rod", P.box((0.2, 0.02, 0.02), center=(0.1, 0, 0)))], materials={"rod": "al_6061_t6"})
