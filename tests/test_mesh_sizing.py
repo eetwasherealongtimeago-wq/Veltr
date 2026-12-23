@@ -60,13 +60,15 @@ def test_an_imported_flat_part_meshes_like_its_cad(tmp_path):
 
 
 @pytest.mark.slow
-def test_gmsh_curvature_sizing_over_refines_tessellated_parts(tmp_path):
-    """What Veltr's own sizing replaces (kept as sizing="gmsh" for comparison)."""
+def test_gmsh_curvature_sizing_does_not_over_refine_veltr_patches(tmp_path):
+    """Gmsh's curvature sizing (kept as sizing="gmsh" for comparison) gave this bracket 168,066 elements, 94 times its
+    CAD mesh, when Gmsh classified the triangles into surfaces itself; on Veltr's faces and pieces
+    (veltr.meshing.patches) it reads the same curvature without the over-refinement."""
     _l_bracket(tmp_path / "l.step")
     tri = io.load(str(tmp_path / "l.step"), unit="mm").components[0].mesh
     old = gmsh_mesh([("l", tri)], size=0.004, size_min=0.0008, order=1, sizing="gmsh")
     new = gmsh_mesh([("l", tri)], size=0.004, size_min=0.0008, order=1)
-    assert old.n_elements > 50 * new.n_elements
+    assert old.n_elements == pytest.approx(new.n_elements, rel=0.1)
 
 
 def test_an_imported_hole_is_refined_and_the_peak_stress_is_right(tmp_path):
@@ -79,7 +81,14 @@ def test_an_imported_hole_is_refined_and_the_peak_stress_is_right(tmp_path):
     assert m.n_elements < 6000
     on_hole = lambda c: np.abs(np.hypot(c[:, 0] - 0.06, c[:, 1] - 0.02) - 0.005) < 3e-4
     away = lambda c: (np.hypot(c[:, 0] - 0.06, c[:, 1] - 0.02) > 0.02) & (c[:, 2] > 0.005 - 1e-6)
-    assert np.median(_edges(m, on_hole)) == pytest.approx(2 * np.pi * 0.005 / 12, rel=0.25)
+    # around the hole: the hole's edges that run round it, not through the plate (its wall is meshed in two halves,
+    # whose seams add edges through the thickness)
+    F = m.boundary_faces[:, :3]
+    F = F[on_hole(m.nodes[F].mean(1))]
+    e = np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]])
+    d = m.nodes[e[:, 0]] - m.nodes[e[:, 1]]
+    around = np.abs(d[:, 2]) < 0.3 * np.linalg.norm(d, axis=1)
+    assert np.median(np.linalg.norm(d[around], axis=1)) == pytest.approx(2 * np.pi * 0.005 / 12, rel=0.25)
     assert np.median(_edges(m, away)) == pytest.approx(size, rel=0.2)
     r = SolidModel(m, [STEEL]).solve_static(
         [{"selection": {"kind": "plane", "point": [0, 0, 0], "normal": [1, 0, 0]}}],
@@ -107,9 +116,10 @@ def test_thin_walls_get_elements_no_larger_than_the_wall():
 
 @pytest.mark.slow
 def test_a_thin_walled_tube_joint_is_meshed_finely_enough(tmp_path):
-    """25.4 x 1.6 mm tube T-joint, ends fixed, 500 N sideways on the branch. Uniform meshes of 4, 3, 2 and 1.5 mm gave
-    tip deflections of 0.763, 0.776, 0.793 and 0.800 mm (681k unknowns at 1.5 mm), converging to about 0.81 mm. At
-    the automatic size (11.4 mm) the wall rule's mesh is within 2.5 %; without it the joint is 9 % too stiff."""
+    """25.4 x 1.6 mm tube T-joint, ends fixed, 500 N sideways on the branch. Uniform meshes of 4, 3 and 2 mm gave tip
+    deflections of 0.7751, 0.7912 and 0.7963 mm (445k unknowns at 2 mm), converging to about 0.798 mm. At the automatic
+    size (11.4 mm) the joint is within 2.5 % with the wall rule (350k unknowns) and without it (63k). (Before Veltr
+    split tessellated surfaces into remeshable pieces, the mesh without the wall rule was 9 % too stiff.)"""
     from test_solver_speed import _tube_tee
     _tube_tee(tmp_path / "tee.stl")
     tee = io.load(str(tmp_path / "tee.stl"), unit="m").components[0].mesh
@@ -121,5 +131,5 @@ def test_a_thin_walled_tube_joint_is_meshed_finely_enough(tmp_path):
         m = gmsh_mesh([("tee", tee)], size=h, size_min=0.2 * h, order=2, wall_layers=layers)
         r = SolidModel(m, [STEEL]).solve_static(fix, load)
         tips.append(r.displacement[np.abs(m.nodes[:, 2] - 0.15) < 1e-6, 0].mean())
-    assert tips[0] == pytest.approx(0.81e-3, rel=0.025)
-    assert tips[1] < 0.95 * 0.81e-3
+    assert tips[0] == pytest.approx(0.798e-3, rel=0.025)
+    assert tips[1] == pytest.approx(0.798e-3, rel=0.025)

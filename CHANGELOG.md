@@ -9,6 +9,14 @@
   Joints and tubes import from and export to CSV. Claude can build, import, export and read frames through three new
   MCP tools (set_tube_frame, import_frame_csv, export_frame_csv). New example project: Tube-frame chassis.
 
+- **Fix: studies with more than one part failed to mesh, and round parts meshed wrongly or not at all.** A
+  structural or thermal study uses every visible part unless you pick some; with two or more imported parts Gmsh
+  merged them into one volume and made no elements. Imported round parts (shafts, pins, tubes, hubs: CAD exports a
+  cylinder as strips running its full length) got surface meshes with edges 20 to 40 times the element size, so
+  their results were wrong, and at some sizes the mesher never finished. Each part's surface is now split into its
+  faces and into pieces Gmsh can remesh before meshing: every part gets its own volume, edges stay at the element
+  size, and a 40 mm round bar bends within 3 % of beam theory. The faces you pick for loads and supports are the
+  same as before.
 - **Fix: LBM runs of cars with wheels on the road became unstable.** The Concept GT example's LBM setup stopped
   with "LBM became unstable" within its first minute. In the wedge where a tyre meets the road, the wall function
   slipped the air along a direction that does not exist there (walls on both sides); those few cells now use plain
@@ -17,8 +25,7 @@
   them) were meshed far too finely: Gmsh read curvature from the triangles and refined almost everywhere towards the
   minimum size (a flat bracket got 218,809 elements where its CAD gets 1,779; a plate with a hole 189,751 for
   2,950). Veltr now sizes them itself, like CAD: 12 elements round curved surfaces, the element size on flat ones,
-  and, new, elements no larger than a thin wall's thickness, which keeps the stiffness of thin-walled parts right
-  (a tube joint was 9 % too stiff without it). Flat and bulky parts mesh and solve many times faster; thin-walled
+  and, new, elements no larger than a thin wall's thickness. Flat and bulky parts mesh and solve many times faster; thin-walled
   parts cost about what they did. The thin-wall rule is a mesh setting (Elements through thin walls; 0 = off).
   Meshes made by earlier versions are remade on the next run.
 - **Fix: OpenFOAM (RANS) runs from the app failed.** They stopped at the first line of solver output (a logging call

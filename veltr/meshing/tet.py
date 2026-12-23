@@ -155,47 +155,44 @@ def _gmsh_model(sources: list, size: float | None, order: int, size_min: float |
                 wall_layers: float = 1.0):
     """Load the sources into the current Gmsh session and set every sizing option: shared by gmsh_mesh and
     surface_mesh_counts, so an estimate meshes the surfaces exactly as the run will. Returns (region names, volume
-    tags, element size)."""
+    tags, element size, surface tag -> (source, face) for tessellated sources)."""
     import gmsh
 
     gmsh.option.setNumber("General.Terminal", 0)
     gmsh.option.setNumber("General.NumThreads", threads or os.cpu_count() or 1)
     gmsh.model.add("veltr")
-    region_names, vol_tags = [], []
+    per_source: list[list[tuple[str, int]]] = [[] for _ in sources]  # (region name, volume tag) of each source
+    face_of: dict[int, tuple[int, int]] = {}  # surface tag -> (source, face) for tessellated sources
     diag = 0.0
-    discrete = []
-    for name, src in sources:
-        if isinstance(src, TriMesh):
-            discrete.append(src)
-            p = os.path.join(tmpdir, f"{len(vol_tags)}.stl")
-            from ..geometry.io import write_stl
-            write_stl(p, src)
-            before = set(t for _, t in gmsh.model.getEntities(2))
-            gmsh.merge(p)
+    discrete = [src for _, src in sources if isinstance(src, TriMesh)]
+    if discrete:
+        # all tessellated sources first, in one topology: each is split into faces and remeshable pieces
+        # (veltr.meshing.patches) and added as discrete surfaces; Gmsh then builds the curves between them
+        idx = [i for i, (_, src) in enumerate(sources) if isinstance(src, TriMesh)]
+        tags = _add_tessellated(gmsh, discrete, patch_angle_deg)
+        for i, (surfs, faces) in zip(idx, tags):
+            src = sources[i][1]
             diag = max(diag, src.diagonal)
-            new = [t for _, t in gmsh.model.getEntities(2) if t not in before]
-            gmsh.model.mesh.classifySurfaces(np.radians(patch_angle_deg), True, True, np.pi)
-            gmsh.model.mesh.createGeometry()
-            surfs = [t for _, t in gmsh.model.getEntities(2) if t not in before]
+            for t, f in zip(surfs, faces):
+                face_of[t] = (i, int(f))
             loop = gmsh.model.geo.addSurfaceLoop(surfs)
-            vt = gmsh.model.geo.addVolume([loop])
-            gmsh.model.geo.synchronize()
-            vol_tags.append(vt)
+            per_source[i].append((sources[i][0], gmsh.model.geo.addVolume([loop])))
+        gmsh.model.geo.synchronize()
+    for i, (name, src) in enumerate(sources):
+        if isinstance(src, TriMesh):
+            continue
+        gmsh.option.setString("Geometry.OCCTargetUnit", "M")
+        ents = gmsh.model.occ.importShapes(str(src))
+        gmsh.model.occ.synchronize()
+        vols = [t for d, t in ents if d == 3]
+        bb = gmsh.model.getBoundingBox(-1, -1)
+        diag = max(diag, float(np.linalg.norm(np.array(bb[3:]) - np.array(bb[:3]))))
+        if len(vols) > 1:  # one region per solid, keep names
+            per_source[i] += [(gmsh.model.getEntityName(3, t) or f"{name}_{t}", t) for t in vols]
         else:
-            gmsh.option.setString("Geometry.OCCTargetUnit", "M")
-            ents = gmsh.model.occ.importShapes(str(src))
-            gmsh.model.occ.synchronize()
-            vols = [t for d, t in ents if d == 3]
-            bb = gmsh.model.getBoundingBox(-1, -1)
-            diag = max(diag, float(np.linalg.norm(np.array(bb[3:]) - np.array(bb[:3]))))
-            if len(vols) > 1:
-                # one region per solid, keep names
-                for t in vols:
-                    vol_tags.append(t)
-                    region_names.append(gmsh.model.getEntityName(3, t) or f"{name}_{t}")
-                continue
-            vol_tags.extend(vols)
-        region_names.append(name)
+            per_source[i] += [(name, t) for t in vols]
+    region_names = [n for regs in per_source for n, _ in regs]
+    vol_tags = [t for regs in per_source for _, t in regs]
     size = size or diag / 30.0
     size_min = size_min or size / 10.0
     fields = []  # background size fields
@@ -243,7 +240,42 @@ def _gmsh_model(sources: list, size: float | None, order: int, size_min: float |
         fm = gmsh.model.mesh.field.add("Min")
         gmsh.model.mesh.field.setNumbers(fm, "FieldsList", fields)
         gmsh.model.mesh.field.setAsBackgroundMesh(fm)
-    return region_names, vol_tags, size
+    return region_names, vol_tags, size, face_of
+
+
+def _add_tessellated(gmsh, parts: list, patch_angle_deg: float) -> list[tuple[list[int], np.ndarray]]:
+    """Add closed triangle surfaces to the Gmsh model as discrete surfaces, one per remeshable piece
+    (veltr.meshing.patches), with their curves and parametrisations. Returns (surface tags, face of each) per part.
+
+    Each part gets its own surfaces: Gmsh's classifySurfaces reclassifies every triangle in the model, so with it a
+    second part merged the first into one volume bounded by both shells, which Gmsh could not mesh."""
+    from .patches import mesh_patches
+
+    out = []
+    node0 = int(gmsh.model.mesh.getMaxNodeTag())
+    for src in parts:
+        V = np.asarray(src.vertices, float)
+        F = np.asarray(src.faces if src.signed_volume >= 0 else src.faces[:, ::-1], np.int64)  # outward
+        piece, face = mesh_patches(V, F, sharp_deg=patch_angle_deg)
+        owner = np.zeros(len(V), bool)
+        surfs = []
+        order = np.argsort(piece, kind="stable")
+        cut = np.flatnonzero(np.r_[True, piece[order][1:] != piece[order][:-1], True])
+        for k in range(len(cut) - 1):
+            tri = F[order[cut[k]:cut[k + 1]]]
+            tag = gmsh.model.addDiscreteEntity(2)
+            vs = np.unique(tri)
+            new = vs[~owner[vs]]
+            owner[new] = True
+            if len(new):
+                gmsh.model.mesh.addNodes(2, tag, new + node0 + 1, V[new].ravel())
+            gmsh.model.mesh.addElementsByType(tag, 2, [], (tri + node0 + 1).ravel())
+            surfs.append(tag)
+        node0 += len(V)
+        out.append((surfs, face[piece[order[cut[:-1]]]]))
+    gmsh.model.mesh.createTopology(False, True)  # curves and points between the pieces; pieces are already disks
+    gmsh.model.mesh.createGeometry()
+    return out
 
 
 def gmsh_mesh(sources: list, size: float | None = None, order: int = 2, size_min: float | None = None,
@@ -289,8 +321,8 @@ def surface_mesh_counts(sources: list, size: float | None = None, size_min: floa
         gmsh.initialize(interruptible=False)
         tmpdir = tempfile.mkdtemp(prefix="veltr_mesh_")
         try:
-            _, vol_tags, _ = _gmsh_model(sources, size, 1, size_min, False, 1, threads, refinements, patch_angle_deg,
-                                         tmpdir, wall_layers=wall_layers)
+            _, vol_tags, _, _ = _gmsh_model(sources, size, 1, size_min, False, 1, threads, refinements,
+                                            patch_angle_deg, tmpdir, wall_layers=wall_layers)
             gmsh.model.mesh.generate(2)
             counts = []
             for vt in vol_tags:
@@ -314,8 +346,9 @@ def _gmsh_mesh_session(gmsh, sources, size, order, size_min, optimize, algorithm
     gmsh.initialize(interruptible=False)
     tmpdir = tempfile.mkdtemp(prefix="veltr_mesh_")
     try:
-        region_names, vol_tags, size = _gmsh_model(sources, size, order, size_min, optimize, algorithm3d, threads,
-                                                   refinements, patch_angle_deg, tmpdir, sizing, wall_layers)
+        region_names, vol_tags, size, face_of = _gmsh_model(sources, size, order, size_min, optimize, algorithm3d,
+                                                            threads, refinements, patch_angle_deg, tmpdir, sizing,
+                                                            wall_layers)
         if progress:
             progress(0.15, "Meshing surfaces")
         gmsh.model.mesh.generate(2)
@@ -337,6 +370,7 @@ def _gmsh_mesh_session(gmsh, sources, size, order, size_min, optimize, algorithm
         nper = 10 if order == 2 else 4
         elems, regs = [], []
         patch_faces, patch_ids, patch_names = [], [], []
+        patch_of: dict = {}  # a tessellated part's face is one patch, whatever pieces Gmsh remeshed it in
         for ri, vt in enumerate(vol_tags):
             types, _, enodes = gmsh.model.mesh.getElements(3, vt)
             for t, nn in zip(types, enodes):
@@ -349,8 +383,12 @@ def _gmsh_mesh_session(gmsh, sources, size, order, size_min, optimize, algorithm
                 types, _, fnodes = gmsh.model.mesh.getElements(2, st)
                 for t, nn in zip(types, fnodes):
                     if t == ftype:
-                        pid = len(patch_names)
-                        patch_names.append(f"{region_names[ri] if ri < len(region_names) else 'solid'}:face{st}")
+                        rname = region_names[ri] if ri < len(region_names) else "solid"
+                        key = (ri, face_of[st][1]) if st in face_of else (ri, -st)
+                        if key not in patch_of:
+                            patch_of[key] = len(patch_names)
+                            patch_names.append(f"{rname}:face{st if st not in face_of else face_of[st][1] + 1}")
+                        pid = patch_of[key]
                         f = np.searchsorted(ntags, np.asarray(nn, np.int64)).reshape(-1, 6 if order == 2 else 3)
                         patch_faces.append(f)
                         patch_ids.append(np.full(len(f), pid))

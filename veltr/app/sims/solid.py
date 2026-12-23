@@ -21,7 +21,7 @@ from . import Param, RunOutput, SimType, equilibrium_check, register, solver_che
 
 # ------------------------------------------------------------------ mesh cache
 MESH_PARAMS = ("element_size", "element_order", "size_min_fraction", "wall_layers", "refinements")
-MESHER = "2"  # mesh sizing version, in the mesh cache key: 2 = Veltr's sizing of tessellated parts
+MESHER = "3"  # mesher version, in the mesh cache key: 2 = Veltr's sizing of tessellated parts, 3 = their own patches
 
 
 def _components(project, setup) -> list[tuple[dict, object]]:
@@ -217,8 +217,7 @@ def _mesh_params():
         Param("size_min_fraction", 0.2, "Minimum size (fraction)", min=0.01, max=1, group="Mesh", advanced=True),
         Param("wall_layers", 1.0, "Elements through thin walls", min=0, max=4, group="Mesh", advanced=True,
               help="Walls thinner than the element size get elements no larger than their thickness divided by this "
-                   "(never below the minimum size). 0 meshes them at the element size: faster, but stiff where a wall "
-                   "bends locally (a tube joint was 7 % too stiff)."),
+                   "(never below the minimum size). 0 meshes them at the element size: faster."),
         Param("refinements", [], "Local refinements", kind="json", group="Mesh", advanced=True,
               help='[{"type": "sphere", "center": [x,y,z], "radius": r, "size": h}]'),
         Param("default_material", "", "Material for unassigned components", kind="text", group="Materials", advanced=True),

@@ -1,16 +1,14 @@
 """Element sizes for volume meshes of tessellated parts (STL, or CAD imported as triangles).
 
-Gmsh's own curvature sizing works on CAD surfaces, but on a tessellated surface it reads curvature from the
-triangulation and refines towards the minimum size almost everywhere (a flat L-bracket got 123 times the elements of
-the same part meshed from CAD, a plate with a hole 70 times). For tessellated parts Veltr turns Gmsh's curvature
+Gmsh's own curvature sizing works on CAD surfaces, but on a tessellated surface classified into surfaces by Gmsh
+itself it refined towards the minimum size almost everywhere (a flat L-bracket got 123 times the elements of the
+same part meshed from CAD, a plate with a hole 70 times). For tessellated parts Veltr turns Gmsh's curvature
 sizing off and sets the size itself, as the smaller of:
 
 * curvature: Gmsh's rule for CAD, ``per_circle`` elements around a full circle of the local radius, read from the
   tessellation's vertex normals within each smooth patch (sharp edges are part boundaries and do not refine);
 * thin walls: the wall thickness divided by ``layers``, found by marching inward from points spread over the
-  surface until an opposite-facing surface is reached. A thin-walled tube T-joint meshed at the element size
-  (11 mm on a 1.6 mm wall) was 6.7 % too stiff; with elements no larger than the wall it was within about 1 % of a
-  converged mesh.
+  surface until an opposite-facing surface is reached.
 
 always between the minimum and the element size. Gmsh interpolates the sizes from a regular grid that holds, at
 each node, the size of the nearest vertex and of the nearest surface sample (veltr.meshing.tet).
