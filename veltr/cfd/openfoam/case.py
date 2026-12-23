@@ -92,6 +92,16 @@ class ExternalAeroCase:
     cofr: tuple | None = None
     porous: list[PorousZone] = field(default_factory=list)
     first_order: bool = False  # robust first-order convection for difficult meshes
+    # first-order convection for the first iterations, then second order: from the potential-flow start, second-order
+    # convection diverged in the wedges where tyres meet a moving ground (Concept GT: 377,000 m/s by iteration 10,
+    # Cd 2.2 at the end); started first order for 150 iterations the same mesh converges (Cd 0.29)
+    startup_iterations: int | None = None  # default min(150, iterations // 5)
+
+    def startup(self) -> int:
+        if self.first_order:
+            return 0
+        n = self.startup_iterations if self.startup_iterations is not None else min(150, self.iterations // 5)
+        return max(0, min(int(n), self.iterations - 1))
 
     # ---------------------------------------------------------- geometry
     def bounds(self):
@@ -177,6 +187,11 @@ relaxed { maxNonOrtho 75; }
         elif os.path.exists(fo_path):
             os.remove(fo_path)
         self._w(case_dir, "system/fvSchemes", "dictionary", "fvSchemes", self._schemes())
+        startup_path = os.path.join(case_dir, "system", "fvSchemes.startup")
+        if self.startup():
+            self._w(case_dir, "system/fvSchemes.startup", "dictionary", "fvSchemes", self._schemes(startup=True))
+        elif os.path.exists(startup_path):
+            os.remove(startup_path)
         self._w(case_dir, "system/fvSolution", "dictionary", "fvSolution", self._solution())
         self._w(case_dir, "system/decomposeParDict", "dictionary", "decomposeParDict", self._decompose())
         if self.porous:
@@ -201,6 +216,7 @@ relaxed { maxNonOrtho 75; }
                 "rho": self.rho, "nu": self.nu, "inflow": Uin.tolist(), "drag_dir": (Uin / np.linalg.norm(Uin)).tolist(),
                 "lift_dir": [0.0, 0.0, 1.0], "pitch_axis": [0.0, 1.0, 0.0], "cofr": list(self._cofr(lo, hi)),
                 "wheelbase": self.wheelbase, "ground": self.ground, "iterations": self.iterations,
+                "startup_iterations": self.startup(),
                 "nprocs": self.nprocs, "estimate": self.estimate_cells()}
         with open(os.path.join(case_dir, "veltr_case.json"), "w") as fh:
             import json
@@ -473,8 +489,8 @@ functions
     }}
 """
 
-    def _schemes(self):
-        conv = "bounded Gauss upwind" if self.first_order else "bounded Gauss linearUpwind grad(U)"
+    def _schemes(self, startup=False):
+        conv = "bounded Gauss upwind" if self.first_order or startup else "bounded Gauss linearUpwind grad(U)"
         turb = "bounded Gauss upwind" if self.first_order else "bounded Gauss limitedLinear 1"
         return f"""ddtSchemes {{ default steadyState; }}
 gradSchemes

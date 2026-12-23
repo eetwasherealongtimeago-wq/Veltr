@@ -225,10 +225,15 @@ def run_case(case_dir: str, env: OpenFOAMEnv, nprocs: int = 4, iterations: int |
         ("potentialFoam", f"{mpirun}potentialFoam -writephi{pflag}", 0.30),
         ("simpleFoam", f"{mpirun}simpleFoam{pflag}", 0.98 if reconstruct else 1.0),
     ]
+    startup = _startup_iterations(case_dir, iterations)
+    if startup:
+        # first-order convection for the first iterations (system/fvSchemes.startup), then the case's own schemes
+        all_stages.insert(-1, ("simpleFoamStartup", f"{mpirun}simpleFoam{pflag}",
+                               0.30 + (all_stages[-1][2] - 0.30) * startup / iterations))
     if reconstruct and par:
         all_stages.append(("reconstruct", "reconstructParMesh -constant && reconstructPar -latestTime", 1.0))
     if stages:
-        all_stages = [s for s in all_stages if s[0] in stages]
+        all_stages = [s for s in all_stages if s[0] in stages or (s[0] == "simpleFoamStartup" and "simpleFoam" in stages)]
     monitors = {"iteration": [], "residuals": {}, "Cd": [], "Cl": []}
     timings = {}
     prev = 0.0
@@ -240,53 +245,20 @@ def run_case(case_dir: str, env: OpenFOAMEnv, nprocs: int = 4, iterations: int |
             return {"status": "cancelled", "timings": timings, "monitors": monitors, "notes": notes}
         t0 = time.time()
         log_path = os.path.join(case_dir, f"log.{name}")
-        p = subprocess.Popen(env.command(cmd, case_dir), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-        watcher = None
-        if on_write and name == "simpleFoam":
-            watcher = _WriteWatcher(case_dir, on_write)
-            watcher.start()
-        killer = None
-        if cancel:
-            def watch():
-                while p.poll() is None:
-                    if cancel():
-                        p.terminate()
-                        return
-                    time.sleep(0.5)
-            killer = threading.Thread(target=watch, daemon=True)
-            killer.start()
-        with open(log_path, "w") as log:
-            it = 0
-            for line in p.stdout:
-                log.write(line)
-                if log_cb:
-                    log_cb(name, line.rstrip())
-                if name == "simpleFoam":
-                    m = _TIME.match(line)
-                    if m:
-                        it = float(m.group(1))
-                        monitors["iteration"].append(it)
-                        if progress and iterations:
-                            progress(prev + (frac - prev) * min(it / iterations, 1.0), f"simpleFoam iteration {int(it)}/{iterations}",
-                                     {"Cd": monitors["Cd"][-1:], "Cl": monitors["Cl"][-1:]})
-                    m = _RES.search(line)
-                    if m:
-                        monitors["residuals"].setdefault(m.group(1), []).append(float(m.group(2)))
-                    m = _CD.search(line)
-                    if m and "Cd" in line and "Cd(f)" not in line:
-                        monitors["Cd"].append(float(m.group(1)))
-                    m = _CL.search(line)
-                    if m and "Cl(f)" not in line and "Cl(r)" not in line:
-                        monitors["Cl"].append(float(m.group(1)))
-        p.wait()
-        if watcher:
-            watcher.finish(p.returncode == 0)
-            notes.extend(watcher.errors)
+        solver = name in ("simpleFoam", "simpleFoamStartup")
+        restore = _enter_startup(case_dir, startup) if name == "simpleFoamStartup" else None
+        try:
+            p = subprocess.Popen(env.command(cmd, case_dir), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            returncode = _follow(p, name, solver, log_path, case_dir, on_write, cancel, log_cb, progress, iterations, prev,
+                                 frac, monitors, notes)
+        finally:
+            if restore:
+                restore()
         timings[name] = time.time() - t0
-        if p.returncode != 0:
-            text = open(log_path).read()
+        if returncode != 0:
+            text = _read(log_path)
             fo = os.path.join(case_dir, "system", "veltrFunctions")
-            if name == "simpleFoam" and 'IOstream "sha1"' in text and os.path.exists(fo):
+            if solver and 'IOstream "sha1"' in text and os.path.exists(fo):
                 # this build cannot digest function-object dictionaries: disable them and rerun
                 os.replace(fo, fo + ".disabled")
                 os.replace(log_path, log_path + ".functionObjects")
@@ -294,9 +266,103 @@ def run_case(case_dir: str, env: OpenFOAMEnv, nprocs: int = 4, iterations: int |
                              "forces from the result fields (no per-iteration force history).")
                 queue.insert(0, (name, cmd, frac))
                 continue
-            raise RuntimeError(f"OpenFOAM stage '{name}' failed (exit {p.returncode}). See {log_path}\n{text[-4000:]}")
+            raise RuntimeError(f"OpenFOAM stage '{name}' failed (exit {returncode}). See {log_path}\n{text[-4000:]}")
         prev = frac
         if progress:
             progress(frac, f"{name} done in {timings[name]:.0f}s")
     return {"status": "completed", "timings": timings, "monitors": monitors, "notes": notes,
             "function_objects": os.path.exists(os.path.join(case_dir, "system", "veltrFunctions"))}
+
+
+def _startup_iterations(case_dir, iterations) -> int:
+    """First-order start length the case asks for (veltr_case.json), or 0: when the case has no
+    system/fvSchemes.startup, the iteration count is unknown, or the solver resumes from a result already written."""
+    meta_path = os.path.join(case_dir, "veltr_case.json")
+    if not iterations or not os.path.exists(os.path.join(case_dir, "system", "fvSchemes.startup")) or not os.path.exists(meta_path):
+        return 0
+    import json
+    try:
+        with open(meta_path) as fh:
+            n = int(json.load(fh).get("startup_iterations") or 0)
+    except (ValueError, OSError):
+        return 0
+    first = sorted(glob.glob(os.path.join(case_dir, "processor0"))) or [case_dir]
+    if any(_is_result_time(t) for t in os.listdir(first[0])):
+        return 0
+    return n if 0 < n < iterations else 0
+
+
+def _read(path) -> str:
+    with open(path) as fh:
+        return fh.read()
+
+
+def _is_result_time(name: str) -> bool:
+    try:
+        return float(name) > 0
+    except ValueError:
+        return False
+
+
+_END_TIME = re.compile(r"^(endTime\s+)\S+;", re.MULTILINE)
+_WRITE_INTERVAL = re.compile(r"^(writeInterval\s+)\S+;", re.MULTILINE)
+
+
+def _enter_startup(case_dir, n):
+    """Put the first-order schemes and an end time of n iterations (written at n) in place; returns the undo."""
+    schemes, control = os.path.join(case_dir, "system", "fvSchemes"), os.path.join(case_dir, "system", "controlDict")
+    saved = {path: _read(path) for path in (schemes, control)}
+    text = _WRITE_INTERVAL.sub(rf"\g<1>{n};", _END_TIME.sub(rf"\g<1>{n};", saved[control]))
+    with open(control, "w") as fh:
+        fh.write(text)
+    shutil.copyfile(os.path.join(case_dir, "system", "fvSchemes.startup"), schemes)
+
+    def restore():
+        for path, content in saved.items():
+            with open(path, "w") as fh:
+                fh.write(content)
+    return restore
+
+
+def _follow(p, name, solver, log_path, case_dir, on_write, cancel, log_cb, progress, iterations, prev, frac, monitors, notes):
+    """Stream one stage's output to its log, the callbacks and the monitors; returns its exit code."""
+    watcher = None
+    if on_write and solver:
+        watcher = _WriteWatcher(case_dir, on_write)
+        watcher.start()
+    if cancel:
+        def watch():
+            while p.poll() is None:
+                if cancel():
+                    p.terminate()
+                    return
+                time.sleep(0.5)
+        threading.Thread(target=watch, daemon=True).start()
+    label = "simpleFoam (first-order start)" if name == "simpleFoamStartup" else "simpleFoam"
+    with open(log_path, "w") as log:
+        for line in p.stdout:
+            log.write(line)
+            if log_cb:
+                log_cb(name, line.rstrip())
+            if solver:
+                m = _TIME.match(line)
+                if m:
+                    it = float(m.group(1))
+                    monitors["iteration"].append(it)
+                    if progress and iterations:
+                        progress(prev + (frac - prev) * min(it / iterations, 1.0), f"{label} iteration {int(it)}/{iterations}",
+                                 {"Cd": monitors["Cd"][-1:], "Cl": monitors["Cl"][-1:]})
+                m = _RES.search(line)
+                if m:
+                    monitors["residuals"].setdefault(m.group(1), []).append(float(m.group(2)))
+                m = _CD.search(line)
+                if m and "Cd" in line and "Cd(f)" not in line:
+                    monitors["Cd"].append(float(m.group(1)))
+                m = _CL.search(line)
+                if m and "Cl(f)" not in line and "Cl(r)" not in line:
+                    monitors["Cl"].append(float(m.group(1)))
+    p.wait()
+    if watcher:
+        watcher.finish(p.returncode == 0)
+        notes.extend(watcher.errors)
+    return p.returncode

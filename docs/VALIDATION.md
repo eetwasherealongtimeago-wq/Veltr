@@ -21,8 +21,14 @@ Run the benchmarks with `python -m pytest -m slow` (long) or `python -m pytest -
 
 | Case | Reference | Result | Test |
 |---|---|---|---|
-| Ahmed body, 25° slant, Re 2.8 × 10⁶ | Cd 0.285 (Ahmed, Ramm & Faltin 1984, SAE 840300) | Cd 0.273 at the Standard preset (178k cells), −4% | example project `ahmed-body` |
+| Ahmed body, 25° slant, Re 2.8 × 10⁶ | Cd 0.285 (Ahmed, Ramm & Faltin 1984, SAE 840300) | Cd 0.262 at the Preview preset (111k cells), −8%; Cd 0.245 at the Standard preset (391k cells), −14% | example project `ahmed-body`, `test_a_rans_setup_runs_through_the_app` |
 | Plane Couette flow | Exact wall shear | Wall forces exact to round-off, with and without wall functions | `tests/test_cfd_openfoam.py` |
+
+Steady RANS with wall functions (median y+ 330 on the Standard mesh) under-predicts this body's drag; the Preview
+value is closer by cancelling errors, not because its mesh is better. Every run starts with 150 iterations (a fifth
+of shorter runs) of first-order convection before the second-order schemes: from the potential-flow start, the
+second-order scheme diverged where tyres meet a moving road (`test_rans_runs_start_with_first_order_convection`).
+On the Ahmed body the start phase moved Cd by 1.3 %, within the run's own drift over its averaging window.
 
 ### Vortex-lattice method: **validated** for attached flow
 Lift slope against lifting-surface reference values, elliptic-wing span efficiency, high-aspect-ratio limit,

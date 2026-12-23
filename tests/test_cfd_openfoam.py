@@ -266,17 +266,64 @@ def test_the_mesh_location_point_is_inside_a_cell(upstream, cells):
     assert np.allclose(written, loc, atol=1e-5)
 
 
+class _RecordingFoam:
+    """Stands in for OpenFOAM: every stage succeeds, and each solver run records the convection scheme and end time
+    it was started with, writes its last iteration as a result time and prints its iterations."""
+
+    def fork(self):
+        return "esi"
+
+    def command(self, cmd, cwd):
+        if "simpleFoam" not in cmd:
+            return ["true"]
+        script = ("grep -h '^ *div(phi,U)' system/fvSchemes >> runs.txt; grep -h '^endTime' system/controlDict >> runs.txt; "
+                  "end=$(awk '/^endTime/{print $2}' system/controlDict | tr -d ';'); mkdir -p processor0/$end; "
+                  "echo \"Time = $end\"")
+        return ["bash", "-c", f"cd '{cwd}' && {script}"]
+
+
+def test_rans_runs_start_with_first_order_convection(tmp_path):
+    """From the potential-flow start, second-order convection diverged in the wedges where tyres meet the moving
+    ground (Concept GT: 377,000 m/s by iteration 10, Cd 2.2 at the end of the run); started first order for 150
+    iterations it converges (Cd 0.29). The case's own second-order schemes and end time are back in place for the
+    rest of the run and afterwards; a run resuming from a written result, or set to first order, has no start."""
+    from veltr.cfd.openfoam.runner import run_case
+    body = P.ahmed_body(25.0)
+    case = ExternalAeroCase([FoamPart("ahmed", body)], speed=40.0, ground="moving", iterations=1000, nprocs=2,
+                            wheelbase=None)
+    assert case.startup() == 150 and ExternalAeroCase([FoamPart("a", body)], iterations=400).startup() == 80
+    case.write(str(tmp_path))
+    schemes, control = ((tmp_path / "system" / f).read_text() for f in ("fvSchemes", "controlDict"))
+    assert "linearUpwind" in schemes and "bounded Gauss upwind" in (tmp_path / "system" / "fvSchemes.startup").read_text()
+    os.makedirs(tmp_path / "processor0" / "0")
+    out = run_case(str(tmp_path), _RecordingFoam(), nprocs=2, iterations=1000)
+    runs = (tmp_path / "runs.txt").read_text().split("\n")
+    assert "upwind;" in runs[0] and "linearUpwind" not in runs[0] and runs[1].split()[1] == "150;"
+    assert "linearUpwind" in runs[2] and runs[3].split()[1] == "1000;"
+    assert list(out["timings"])[-2:] == ["simpleFoamStartup", "simpleFoam"]
+    assert (tmp_path / "system" / "fvSchemes").read_text() == schemes
+    assert (tmp_path / "system" / "controlDict").read_text() == control
+    # resuming from the result just written: no first-order start
+    os.remove(tmp_path / "runs.txt")
+    run_case(str(tmp_path), _RecordingFoam(), nprocs=2, iterations=1000, stages=["simpleFoam"])
+    assert "linearUpwind" in (tmp_path / "runs.txt").read_text()
+    # a first-order case has none either, and loses the startup schemes of an earlier write
+    case.first_order = True
+    case.write(str(tmp_path))
+    assert not os.path.exists(tmp_path / "system" / "fvSchemes.startup")
+
+
 def test_the_rans_estimate_counts_the_mesh(tmp_path, monkeypatch):
     """The estimate read a key the cell count is not stored under, so every RANS run was estimated at 0 cells, no
-    memory and 60 s. Measured, 4 processes, 1000 iterations: the Ahmed body example 390,641 cells in 475 s, the
-    Concept GT 469,834 in 571 s."""
+    memory and 60 s. Measured, 4 processes, 1000 iterations: the Ahmed body example 390,641 cells in 420 s, the
+    Concept GT 469,834 in 462 s."""
     monkeypatch.setenv("VELTR_HOME", str(tmp_path / "home"))
     from veltr.app import sims
     from veltr.app.state import AppState
     from veltr.examples import create_example
     st = AppState(autosave=False)
     try:
-        for ex, cells, seconds in (("ahmed-body", 390_641, 475), ("concept-gt", 469_834, 571)):
+        for ex, cells, seconds in (("ahmed-body", 390_641, 420), ("concept-gt", 469_834, 462)):
             p = st.open_project(create_example(ex, str(tmp_path)))
             s = next(x for x in p.data["setups"].values() if x["type"] == "aero.openfoam")
             est = sims.estimate(p, s)

@@ -75,9 +75,17 @@
 - **Fix: the Concept GT's RANS setup failed in meshing.** snappyHexMesh stopped with "Point ... is not inside the mesh
   or on a face or edge": the point that marks the fluid side lay exactly on a cell face, as it did for every domain
   length and cell size Veltr offers. It is now placed inside a cell, off the faces of refined cells too.
+- **Fix: RANS runs of cars with wheels on the road diverged.** The Concept GT example's run finished with Cd 2.2: in
+  the wedge where each tyre meets the moving road, both walls drag air into a gap that closes to nothing, and the
+  second-order convection scheme blew up there from the first iterations (377,000 m/s by iteration 10), then
+  everywhere. Runs now start with first-order convection for 150 iterations (a fifth of shorter runs) and switch to
+  the case's second-order schemes, as is usual for automated meshes. The Concept GT now gives Cd 0.29 and 590 N of
+  downforce at 120 km/h. The Ahmed body, which converged before, is unchanged within its run-to-run spread (Cd
+  0.245, was 0.242), and both runs are 10 to 20 % faster. Runs set to first order, and runs resuming from a result,
+  have no start phase.
 - **Fix: RANS run estimates.** Every OpenFOAM estimate showed 0 cells, no memory and 60 s (the cell count was read
   under the wrong name). Estimates now count the mesh and are calibrated on measured runs: the Ahmed body example
-  8.6 minutes (measured 7.9), the Concept GT 9.2 minutes (measured 9.5) on 4 cores.
+  7.2 minutes (measured 7.0), the Concept GT 7.7 minutes (measured 7.7) on 4 cores.
 - **Fix: the Wings editor now changes the wing analysis.** Wing (vortex lattice) runs used the old "Wing elements"
   setting and ignored the Wings section, so edits there, and wing variables in an optimisation study, had no effect.
   Runs now use the Wings list; setups made before it keep working from the old setting, and a setup with no wings is
