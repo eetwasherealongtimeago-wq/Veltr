@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -77,6 +78,33 @@ class OpenFOAMEnv:
             return "foundation" if int(v.split(".")[0]) < 100 else "esi"
         except ValueError:
             return "foundation" if v.startswith("dev") else "esi"
+
+
+_SAFE_PATH = re.compile(r"[A-Za-z0-9_.,+=@/:~-]+")
+
+
+def case_workdir(case_dir: str, env: OpenFOAMEnv, name: str) -> str:
+    """Where OpenFOAM can run a case meant for ``case_dir``: ``case_dir`` itself, unless its path (as OpenFOAM sees it)
+    has characters OpenFOAM rejects in file names, such as spaces ('My projects/Concept GT.veltr'); then a folder
+    without them (VELTR_FOAM_WORKDIR, the temporary folder, or on Windows ProgramData), which the caller moves back."""
+    if _SAFE_PATH.fullmatch(env.path(os.path.abspath(case_dir))):
+        return case_dir
+    bases = [os.environ.get("VELTR_FOAM_WORKDIR"), tempfile.gettempdir()]
+    bases += [os.path.join(os.environ.get("ProgramData") or "C:\\ProgramData", "Veltr")] if os.name == "nt" else ["/tmp", "/var/tmp"]
+    for b in bases:
+        if not b:
+            continue
+        d = os.path.join(b, "veltr-foam", name)
+        if _SAFE_PATH.fullmatch(env.path(os.path.abspath(d))):
+            try:
+                if os.path.exists(d):
+                    shutil.rmtree(d)
+                os.makedirs(d)
+                return d
+            except OSError:
+                continue
+    raise RuntimeError(f"OpenFOAM cannot use folders whose path has spaces or quotes ({case_dir}), and no folder without "
+                       "them could be made: set VELTR_FOAM_WORKDIR to one.")
 
 
 def find_openfoam() -> OpenFOAMEnv | None:

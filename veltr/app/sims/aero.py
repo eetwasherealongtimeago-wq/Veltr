@@ -423,14 +423,36 @@ def _foam_live_coeffs(hist: list, average_fraction: float) -> dict:
 
 
 def foam_run(rc) -> RunOutput:
+    import shutil
+
+    from ...cfd.openfoam.runner import case_workdir
+    foam = _foam_env(rc)
+    final = rc.path("case")
+    cdir = case_workdir(final, foam, rc.run["id"])
+    if cdir != final:
+        rc.log(f"OpenFOAM rejects this run folder's path; running the case in {cdir} and moving it here afterwards")
+    try:
+        out = _foam_run(rc, foam, cdir)
+    finally:
+        if cdir != final and os.path.isdir(cdir):
+            try:
+                if os.path.isdir(final):
+                    shutil.rmtree(final)
+                shutil.move(cdir, final)
+            except OSError as e:
+                rc.log(f"the case stays in {cdir}: moving it to the run folder failed ({e})")
+                final = cdir
+    out.summary["case_dir"] = final
+    return out
+
+
+def _foam_run(rc, foam, cdir: str) -> RunOutput:
     from ...cfd.openfoam import post
     from ...cfd.openfoam.runner import run_case
     p = rc.params
     env = rc.environment()
     fc = flow_conditions(env, p)
-    foam = _foam_env(rc)
     case = _foam_case(rc, p, fc)
-    cdir = rc.path("case")
     rc.progress(0.01, "Writing OpenFOAM case")
     case.write(cdir)
     hist = []
@@ -453,7 +475,7 @@ def foam_run(rc) -> RunOutput:
                     live[0] if live else None)
 
     out = run_case(cdir, foam, nprocs=case.nprocs, iterations=p["iterations"], progress=progress, cancel=rc.cancelled,
-                   log_cb=rc.log, on_write=on_write)
+                   log_cb=foam_log(rc.log), on_write=on_write)
     if rc.cancelled() and len(hist) < 2:
         from ..jobs import Cancelled
         raise Cancelled()
@@ -510,6 +532,21 @@ def _tri_to_vertex(V, T, vals):
         np.add.at(num, T[:, k], a * vals)
         np.add.at(den, T[:, k], a)
     return num / np.maximum(den, 1e-300)
+
+
+def foam_log(log):
+    """The runner's (stage, line) log callback, for the run's log: each stage's start, and warnings and errors.
+    OpenFOAM prints thousands of lines per run; every line stays in the case folder (log.<stage>)."""
+    seen = set()
+
+    def cb(stage: str, line: str):
+        if stage not in seen:
+            seen.add(stage)
+            log(f"{stage}: started")
+        low = line.lower()
+        if "fatal" in low or "error" in low or "warning" in low:
+            log(f"{stage}: {line.strip()}")
+    return cb
 
 
 def _foam_available():

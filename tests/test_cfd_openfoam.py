@@ -229,3 +229,42 @@ def test_pipeline_end_to_end(tmp_path):
     assert r["status"] == "completed"
     f = post.wall_forces(str(tmp_path))
     assert f["drag_N"] > 0 and np.isfinite(f["Cd"])
+
+
+def test_the_run_log_keeps_each_stage_start_and_its_problems():
+    """The runner calls back with (stage, line); the run's log takes one line (the old call passed two and every
+    OpenFOAM run failed at the first line of output)."""
+    from veltr.app.sims.aero import foam_log
+    lines = []
+    cb = foam_log(lambda line: lines.append(line))
+    for stage, line in [("blockMesh", "Create time"), ("blockMesh", "Writing polyMesh"), ("simpleFoam", "Time = 1"),
+                        ("simpleFoam", "--> FOAM Warning : bounding k, min: -1e-3"), ("simpleFoam", "Time = 2")]:
+        cb(stage, line)
+    assert lines == ["blockMesh: started", "simpleFoam: started", "simpleFoam: --> FOAM Warning : bounding k, min: -1e-3"]
+
+
+@pytest.mark.external
+@pytest.mark.slow
+def test_a_rans_setup_runs_through_the_app(tmp_path, monkeypatch):
+    """The Ahmed body example's RANS setup at the preview preset (about a minute), from the job queue to its results:
+    Cd within 15 % of the measured 0.285 (0.263 on this coarse mesh)."""
+    from veltr.cfd.openfoam.runner import find_openfoam
+    if find_openfoam() is None:
+        pytest.skip("OpenFOAM not installed")
+    monkeypatch.setenv("VELTR_HOME", str(tmp_path / "home"))
+    from veltr.app.state import AppState
+    from veltr.examples import create_example
+    st = AppState(autosave=False)
+    try:
+        p = st.open_project(create_example("ahmed-body", str(tmp_path)))
+        s = next(x for x in p.data["setups"].values() if x["type"] == "aero.openfoam")
+        p.update("setups", s["id"], {"preset": "preview"})
+        rec = st.run_sync(s["id"], timeout=3600, use_cache=False)
+        assert rec["status"] == "done"
+        assert rec["metrics"]["Cd"]["value"] == pytest.approx(0.285, rel=0.15)
+        # the project's path has spaces, which OpenFOAM rejects: the case ran elsewhere and was moved into the run
+        assert " " in p.run_dir(rec["id"])
+        assert rec["summary"]["case_dir"] == os.path.join(p.run_dir(rec["id"]), "case")
+        assert os.path.exists(os.path.join(rec["summary"]["case_dir"], "log.simpleFoam"))
+    finally:
+        st.shutdown()
