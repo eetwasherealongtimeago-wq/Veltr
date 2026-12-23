@@ -339,3 +339,23 @@ def test_a_run_stopped_before_averaging_says_its_values_are_not_results():
     assert "averages cover 100 of the 900 averaging steps" in _stopped_note(late)
     done = LBMSimulation([FlowObject("b", body)], LBMSettings(**{**s.__dict__, "max_steps": 60})).run()
     assert done.groups["b"]["averaged"] is True and done.groups["b"]["uncertainty_Cd"] is not None
+
+
+def test_lbm_estimates_use_this_computers_measured_speed(tmp_path, monkeypatch):
+    """The estimate assumed 25 million cell updates per second on any computer; 4 cores did 11.6-15.4 over whole
+    runs, so the drafting example's two-car run (about 3.6 h here) was estimated at 1.7 h. It now assumes 3.5 per
+    core until a run of at least 200 steps and 30 s has been timed with the same number of threads, then uses that."""
+    from veltr.app.sims import aero
+    from veltr.cfd.lbm import HAVE_NUMBA
+    monkeypatch.setenv("VELTR_HOME", str(tmp_path))
+    rate, basis = aero.lbm_rate(4)
+    if HAVE_NUMBA:
+        assert rate == pytest.approx(4 * aero.LBM_MLUPS_PER_CORE) and "per core" in basis
+    assert aero.record_lbm_rate(4, 2_000_000, 150, 100.0) is None  # too short to time
+    assert aero.record_lbm_rate(4, 2_000_000, 1_000, 100.0) == pytest.approx(20.0)
+    rate, basis = aero.lbm_rate(4)
+    assert rate == pytest.approx(20.0) and "measured" in basis
+    assert aero.lbm_rate(8)[0] != pytest.approx(20.0)  # another thread count has not been timed
+    (tmp_path / "measured_speed.json").write_text("not json")
+    assert aero.measured_lbm_rate(4) is None  # a damaged file is ignored, and replaced by the next timed run
+    assert aero.record_lbm_rate(4, 1_000_000, 1_000, 100.0) == pytest.approx(10.0) and aero.measured_lbm_rate(4) == 10.0

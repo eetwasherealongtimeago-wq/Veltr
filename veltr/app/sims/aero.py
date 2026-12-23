@@ -134,6 +134,66 @@ def _convergence_from_history(hist: dict, group: str, warm_fraction: float) -> d
 
 
 # ================================================================== LBM
+# Cell updates per second per core, millions, until this computer has a measured speed: 4 cores did 15.4 (Ahmed body,
+# 2.5M cells) and 11.6 (two cars with rotating wheels, 20M cells) over whole runs, live pictures included.
+LBM_MLUPS_PER_CORE = 3.5
+_MIN_TIMED_STEPS, _MIN_TIMED_SECONDS = 200, 30.0  # shorter runs are mostly start-up and compiling
+
+
+def _speed_file() -> str:
+    from ..paths import data_dir
+    return os.path.join(data_dir(), "measured_speed.json")
+
+
+def measured_lbm_rate(threads: int) -> float | None:
+    """Millions of cell updates per second of the last long LBM run on this computer with this many threads."""
+    try:
+        with open(_speed_file(), encoding="utf-8") as f:
+            v = float((json.load(f).get("lbm_mlups") or {}).get(str(int(threads))) or 0)
+        return v if v > 0 else None
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def record_lbm_rate(threads: int, cells: int, steps: int, seconds: float) -> float | None:
+    """Store the speed of a run's stepping (steps taken in this session, over their wall time) for later estimates."""
+    if steps < _MIN_TIMED_STEPS or seconds < _MIN_TIMED_SECONDS:
+        return None
+    from ..paths import write_json_atomic
+    rate = cells * steps / seconds / 1e6
+    try:
+        with open(_speed_file(), encoding="utf-8") as f:
+            d = json.load(f)
+        d = d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        d = {}
+    rates = d.get("lbm_mlups") if isinstance(d.get("lbm_mlups"), dict) else {}
+    rates[str(int(threads))] = round(rate, 3)
+    d["lbm_mlups"] = rates
+    try:
+        write_json_atomic(_speed_file(), d)
+    except OSError:
+        return None
+    return rate
+
+
+def lbm_rate(threads: int | None = None) -> tuple[float, str]:
+    """(MLUPS, how it was found) for estimating an LBM run's time on this computer."""
+    from ...cfd.lbm import HAVE_NUMBA
+    from ..paths import load_settings
+    from ..system import default_threads
+    if threads is None:
+        threads = default_threads(load_settings().get("compute", {}).get("threads", 0))
+    measured = measured_lbm_rate(threads)
+    if measured:
+        return measured, f"Run time at this computer's measured speed ({measured:.1f} million cell updates/s, last run)."
+    if not HAVE_NUMBA:
+        return 0.3, "Run time at the slow pure-Python speed (numba is not installed)."
+    rate = LBM_MLUPS_PER_CORE * threads
+    return rate, (f"Run time assumed at {LBM_MLUPS_PER_CORE:g} million cell updates/s per core ({rate:.0f} on {threads}); "
+                  "after its first LBM run the estimate uses this computer's measured speed.")
+
+
 def _stopped_note(meta: dict) -> str:
     """What a run stopped early (time limit, cancelled) can be used for."""
     why = {"time_budget_reached": "at its time limit", "cancelled": "when cancelled"}.get(meta.get("status"), "early")
@@ -197,9 +257,10 @@ def lbm_estimate(project, setup, p):
     rc.environment = lambda: project.get("environments", setup["environment"])
     fc = flow_conditions(rc.environment(), p)
     objs, _, A, L = _lbm_objects(rc, p, fc)
-    e = estimate(objs, _lbm_settings(p, fc, A, L, 0))
+    rate, basis = lbm_rate()
+    e = estimate(objs, _lbm_settings(p, fc, A, L, 0), mlups=rate)
     return {"seconds": e["estimated_seconds"], "memory_bytes": e["memory_bytes"], "cells": e["cells"], "steps": e["steps"],
-            "grid": [e["nx"], e["ny"], e["nz"]], "dx_m": e["dx"], "assumed_mlups": e["assumed_mlups"]}
+            "grid": [e["nx"], e["ny"], e["nz"]], "dx_m": e["dx"], "assumed_mlups": e["assumed_mlups"], "basis": basis}
 
 
 def _live_flow_payload(f: dict) -> dict:
@@ -246,7 +307,9 @@ def lbm_run(rc) -> RunOutput:
                 json.dump(sim.history, f)
             last_ck[0] = _t.time()
 
+    first_step = sim.step_count  # after a resume, only this session's steps count towards its speed
     res = sim.run(progress=progress, cancel=rc.cancelled, time_budget_s=p["time_budget_min"] * 60 if p["time_budget_min"] else None)
+    record_lbm_rate(rc.threads, int(np.prod(sim.shape)), res.meta["steps"] - first_step, res.meta["wall_time_s"])
     rc.progress(0.93, "Post-processing fields")
     F = sim.mean_fields()
     grid = FieldGrid(origin=sim.origin, dx=sim.dx, shape=sim.shape, fields=F, solid=sim.solid, L=sim.L, speed=s.air_speed,

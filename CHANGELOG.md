@@ -58,6 +58,10 @@
   thin-wall rule is a mesh setting (Elements per thin-wall thickness: 0.25; 1 for elements no larger than the wall;
   0 = off).
   Meshes made by earlier versions are remade on the next run.
+- **LBM run-time estimates from this computer's own speed.** The estimate assumed 25 million cell updates per second
+  on any computer; a 4-core PC does 12 to 15, so the drafting example's two-car run (about 3.6 h there) was estimated
+  at 1.7 h. It now assumes 3.5 per core until an LBM run has been timed on the computer, then uses the measured speed
+  (for the same number of threads), and says which it used.
 - **Fix: an LBM run stopped before averaging showed its numbers as results.** A run ended by its time limit (or
   cancelled) during the start-up transient reported the developing flow's forces with an uncertainty, drag as
   "converged" from a handful of samples, and a note about averages. It now gives those forces no uncertainty, says
