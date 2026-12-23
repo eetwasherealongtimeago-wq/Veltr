@@ -110,7 +110,7 @@ _loaded = False
 def _load():
     global _loaded
     if not _loaded:
-        from . import aero, proving, roads, solid, vehicle  # noqa: F401  (registration side effects)
+        from . import aero, frame, proving, roads, solid, vehicle  # noqa: F401  (registration side effects)
         _loaded = True
 
 
@@ -170,6 +170,10 @@ def inputs_hash(project, setup: dict) -> str:
     extra = {k: setup[k] for k in SETUP_INPUTS if setup.get(k) not in (None, [], {})}
     if extra:  # appended only when present, so setups without them keep their hash
         parts.append(_strip(extra))  # names and labels of loads and supports do not change results
+    if setup.get("frame"):  # joint and tube names connect the frame, so they stay in
+        parts.append(setup["frame"])
+        tube_mats = sorted({t.get("material") or params.get("default_material") for t in setup["frame"].get("tubes") or []} - {None, ""})
+        parts.append([project.data["materials"].get(m) or m for m in tube_mats])
     env = project.data["environments"].get(setup.get("environment") or "")
     if env:
         parts.append(_strip(env))

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { create } from "zustand";
 import { api, apiUrl, f32, u32, type FieldInfo, type Insight, type Metric, type RunRecord, type RunSummary } from "../api";
+import { TubeResults, isFrame } from "./Frame";
 import { errorToast, useStore } from "../store";
 import { useFetch, useRun, useSimType } from "../hooks";
 import { runSurface, surfaceToMeshes, type SurfacePayload } from "../viewport/content";
@@ -907,6 +908,11 @@ function CompareDock() {
   );
 }
 
+function TubesDock() {
+  const { run } = useSelectedRun();
+  return <TubeResults run={run} />;
+}
+
 function LogDock() {
   const rid = useStore((s) => s.sel.run);
   const log = useFetch<{ log: string[] }>(rid ? `/runs/${rid}/log` : null);
@@ -931,6 +937,7 @@ export const analyticsWs: WorkspaceDef = {
   docks: [
     { id: "charts", label: "Charts", C: ChartsDock },
     { id: "compare", label: "Comparison", C: CompareDock },
+    { id: "tubes", label: "Tubes", C: TubesDock, when: (s) => isFrame(s.project?.runs[s.sel.run || ""]?.type) },
     { id: "log", label: "Log", C: LogDock },
   ],
 };

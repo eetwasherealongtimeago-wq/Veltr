@@ -27,7 +27,7 @@ interface SimUi {
 }
 export const useSimUi = create<SimUi>((set) => ({ mesh: null, meshing: null, picking: null, picked: [], set: (p) => set(p) }));
 
-export const isSolid = (type: string) => type.startsWith("structural.") || type.startsWith("thermal.conduction") || type.startsWith("multiphysics.");
+export const isSolid = (type: string) => (type.startsWith("structural.") && type !== "structural.frame") || type.startsWith("thermal.conduction") || type.startsWith("multiphysics.");
 const lists = (type: string): ListName[] =>
   type === "thermal.conduction" ? ["thermal_bcs"] : type === "structural.modal" ? ["supports"] : type.startsWith("multiphysics") ? ["supports", "loads", "thermal_bcs"] : ["supports", "loads"];
 
@@ -99,7 +99,7 @@ function selectionLabel(sel: any): string {
 const LOAD_TYPES: [string, string, string][] = [["force", "Force (total, spread over the faces)", "N"], ["pressure", "Pressure (positive pushes in)", "Pa"], ["moment", "Moment", "N·m"], ["acceleration", "Acceleration of the whole part (g load)", "m/s²"]];
 const THERMAL_TYPES: [string, string][] = [["temperature", "Fixed temperature"], ["flux", "Heat input"], ["convection", "Convection"], ["radiation", "Radiation"]];
 
-function VecField({ value, onCommit, unit, label }: { value: number[]; onCommit: (v: number[]) => void; unit: string; label: string }) {
+export function VecField({ value, onCommit, unit, label }: { value: number[]; onCommit: (v: number[]) => void; unit: string; label: string }) {
   const [t, setT] = useState(value.map(String));
   useEffect(() => setT(value.map(String)), [value]);
   const commit = () => {
@@ -119,7 +119,7 @@ function VecField({ value, onCommit, unit, label }: { value: number[]; onCommit:
   );
 }
 
-function NumField({ value, onCommit, unit, label }: { value: number | undefined; onCommit: (v: number) => void; unit: string; label: string }) {
+export function NumField({ value, onCommit, unit, label }: { value: number | undefined; onCommit: (v: number) => void; unit: string; label: string }) {
   const [t, setT] = useState(value != null ? String(value) : "");
   useEffect(() => setT(value != null ? String(value) : ""), [value]);
   const commit = () => {

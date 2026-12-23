@@ -13,6 +13,7 @@ import { modelVersion } from "./Model";
 import { BoundaryConditions, MeshQuality, isSolid, meshSetup, useSimUi } from "./Boundary";
 import { openDock } from "../App";
 import { LiveFlowLayer, LiveRunPanel, useSetupJob } from "./LiveRun";
+import { FrameInspector, FrameTables, isFrame, useFrameScene, useFrameSel } from "./Frame";
 import type { WorkspaceDef } from "./types";
 
 function useSetup() {
@@ -180,7 +181,11 @@ function SimScene() {
       return env.instances.filter((i) => project.models[i.model]).map((i) => ({ mid: i.model, revision: modelVersion(project.models[i.model]), matrix: poseMatrix(i.pose), prefix: i.id }));
     return [];
   }, [s, project]);
-  const { meshes } = useModelMeshes(items);
+  const { meshes: modelMeshes } = useModelMeshes(items);
+  const fr = useFrameScene(s);
+  const frameSel = useFrameSel();
+  const isFr = isFrame(s?.type);
+  const meshes = isFr ? fr.meshes : modelMeshes;
   const showMesh = !!(s && ui.mesh?.setup === s.id && ui.picking);
   const fitted = useRef<string | null>(null);
 
@@ -205,10 +210,23 @@ function SimScene() {
   useEffect(() => {
     if (!scene) return;
     if (showMesh) scene.setSelected(ui.picked.map((p) => `patch:${p}`));
+    else if (isFr) scene.setSelected(frameSel.tube ? [`tube:${frameSel.tube}`] : []);
     else if (s?.subject && meshes) scene.setSelected([]);
-  }, [scene, showMesh, ui.picked, s, meshes]);
+  }, [scene, showMesh, ui.picked, s, meshes, isFr, frameSel.tube]);
+  // fixed and loaded joints of a tube frame
+  useEffect(() => {
+    if (!scene) return;
+    scene.setMarkers(isFr ? fr.markers : []);
+    return () => scene.setMarkers([]);
+  }, [scene, isFr, fr.markers]);
   // picking faces
   useEffect(() => {
+    if (!showMesh && isFr) {
+      useVp.getState().set({
+        onPick: (hit) => hit?.meshId.startsWith("tube:") && useFrameSel.getState().set({ tube: hit.meshId.slice(5), joint: null }),
+      });
+      return () => useVp.getState().set({ onPick: null });
+    }
     if (!showMesh) {
       useVp.getState().set({ onPick: null });
       return;
@@ -223,15 +241,16 @@ function SimScene() {
       },
     });
     return () => useVp.getState().set({ onPick: null });
-  }, [showMesh]);
+  }, [showMesh, isFr]);
   useEffect(() => {
     let empty: { title: string; text: string } | null = null;
     if (!s) empty = { title: "No setup selected", text: "Select a setup in the outline or create a new one." };
     else if (s.type === "aero.vlm") empty = { title: "Wing planform analysis", text: "The vortex-lattice method uses the wing dimensions in the setup, not a 3D model." };
+    else if (isFrame(s.type)) empty = meshes?.length ? null : { title: "No tubes yet", text: "Add joints and tubes, import them as CSV, or start from a space frame in the setup panel." };
     else if (st?.category === "vehicle" || s.type === "vehicle.brakes") empty = { title: "Vehicle model", text: "Vehicle dynamics setups use the vehicle definition (mass, tyres, suspension, powertrain, aero map), not 3D geometry." };
     else if (!items.length) empty = { title: "No geometry", text: "Choose a model or an environment with objects in the setup." };
     useVp.getState().set({ empty });
-  }, [s, st, items.length]);
+  }, [s, st, items.length, meshes?.length]);
   const job = useSetupJob(s?.id);
   return s?.type === "aero.lbm" ? <LiveFlowLayer job={job} /> : null;
 }
@@ -407,7 +426,7 @@ function SimInspector() {
           <LiveRunPanel job={job} hasFlow={s.type === "aero.lbm"} />
         </Section>
       )}
-      <Section title="Inputs">
+      {(st.needs.length > 0 || s.environment) && <Section title="Inputs">
         <div className="props">
           {st.needs.includes("model") && (
             <>
@@ -453,7 +472,12 @@ function SimInspector() {
             </>
           )}
         </div>
-      </Section>
+      </Section>}
+      {isFrame(s.type) && (
+        <Section title="Tube frame">
+          <FrameInspector s={s} />
+        </Section>
+      )}
       {isSolid(s.type) && (
         <Section title="Boundary conditions">
           <BoundaryConditions s={s} />
@@ -573,6 +597,7 @@ export const simulationWs: WorkspaceDef = {
   Scene: SimScene,
   docks: [
     { id: "runs", label: "Runs", C: SetupRuns },
-    { id: "mesh", label: "Mesh quality", C: MeshQuality },
+    { id: "mesh", label: "Mesh quality", C: MeshQuality, when: (s) => !isFrame(s.project?.setups[s.sel.setup || ""]?.type) },
+    { id: "frame", label: "Joints and tubes", C: FrameTables, when: (s) => isFrame(s.project?.setups[s.sel.setup || ""]?.type) },
   ],
 };

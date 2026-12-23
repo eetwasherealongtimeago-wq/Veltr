@@ -121,10 +121,20 @@ Limitations:
 | Buckling | Fixed-free Euler column | 1% | `test_euler_buckling` |
 | Thermal stress | Unconstrained expansion: zero stress, exact elongation | < 1 kPa, 1e-6 | `test_free_thermal_expansion_is_stress_free` |
 | Frame (beam elements) | Cantilever deflection and column buckling | see test | `test_frame_cantilever_and_buckling` |
+| Tube frame | Clamped tube under an end load vs PL³/3EI, and exactly the Timoshenko value (bending plus shear); root stress Mc/I; reaction balance | 1% (Timoshenko 1e-6) | `test_cantilever_tube_matches_PL3_over_3EI` |
+| Tube frame | Pinned tube column: Euler load per tube and global eigen-buckling | exact per tube, 1% global | `test_pinned_column_buckles_at_the_euler_load` |
+| Tube frame | Torsion test on an H frame: twist = atan(TL/GJ + 4δ/track), spine's share of the stored energy | 1e-4, 1e-3 | `test_torsion_test_matches_the_closed_form` |
 | Composites | Quasi-isotropic laminate in-plane stiffness | see test | `test_laminate_quasi_isotropic` |
 | Fatigue | Rainflow counting (ASTM E1049 example), Miner's rule at constant amplitude | exact | `test_rainflow_astm_example`, `test_miner_constant_amplitude` |
 
 Example project `beam`: tip deflection 0.383 mm against 0.381 mm by hand calculation (bending plus shear).
+
+Tube frames are beam models: joints are rigid, every tube is a round tube of constant section, and local effects at
+the welds (joint flexibility, stress concentration, local wall buckling) are not modelled. The per-tube buckling
+factor is the Euler load of the tube as a pinned column (times the effective-length factor you set) over its
+compression; the frame buckling load factor comes from the eigenvalue solve of the whole frame. A tube's share of the
+twist is its share of the strain energy stored in the torsion test, which is also, to first order, the percentage gain
+in torsional stiffness per percent of extra stiffness in that tube.
 
 ## Heat transfer
 

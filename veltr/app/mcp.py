@@ -546,7 +546,9 @@ def t_sim_types(ctx: Ctx, a: dict):
                 "setup_shape": "Create a setup with create_entity kind=setups and data {name, type, preset, params: {...}} "
                                "plus the ids it needs: model, environment, vehicle or track (built-in tracks by name, e.g. "
                                "'nordschleife'). Structural and thermal setups also take supports and loads with surface "
-                               "selections: read an example project's setup with get_entity for their exact shape."}
+                               "selections: read an example project's setup with get_entity for their exact shape. Tube frames "
+                               "(structural.frame) take joints, tubes, fixed joints, loads and a torsion test through "
+                               "set_tube_frame or import_frame_csv."}
     return [{k: t.get(k) for k in ("id", "name", "category", "needs", "solver", "status", "available", "unavailable_reason")}
             | {"presets": list((t.get("presets") or {}).keys())} for t in types]
 
@@ -754,6 +756,115 @@ def t_set_parts(ctx: Ctx, a: dict):
     return {"model": a["model"], "changed": a["parts"], "set": patch, "revision": (r or {}).get("revision")}
 
 
+# ----------------------------------------------------------------------------- tube frames
+JOINT = {"type": "object", "properties": {"name": S, "x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}},
+         "required": ["name", "x", "y", "z"]}
+TUBE = {"type": "object", "properties": {"name": S, "a": _desc("Joint name at one end"), "b": _desc("Joint name at the other end"),
+                                         "od": _desc("Outside diameter (in unit)", type="number"), "wall": _desc("Wall thickness (in unit)", type="number"),
+                                         "material": _desc("Material id or name (list_library materials); empty = the setup's default"),
+                                         "group": S},
+        "required": ["a", "b", "od", "wall"]}
+
+
+def _frame_check_text(c: dict) -> dict:
+    out = {k: c.get(k) for k in ("joints", "tubes", "tube_length_m", "mass_kg") if c.get(k) is not None}
+    out["ready_to_run"] = bool(c.get("ok"))
+    if c.get("problem"):
+        out["to_fix"] = c["problem"]
+    return out
+
+
+@tool("set_tube_frame", "Set a tube frame",
+      "Set the joints, tubes, fixed joints, joint loads or torsion test of a tube-frame setup (type structural.frame; "
+      "create one with create_entity kind=setups data {name, type: 'structural.frame'}). Each list given replaces the "
+      "setup's list; lists not given are kept. Coordinates z up, x along the car. Returns what still needs fixing.",
+      {"setup": _desc("Setup id"),
+       "unit": {"type": "string", "enum": ["mm", "m", "cm", "in"], "description": "Unit of x/y/z, od and wall (default mm)"},
+       "joints": {"type": "array", "items": JOINT},
+       "tubes": {"type": "array", "items": TUBE},
+       "supports": {"type": "array", "description": "Fixed joints: [{joint, dofs: [x, y, z, rx, ry, rz] as 1/0}]; dofs default all "
+                                                    "fixed (clamped); [1,1,1,0,0,0] is a pin.",
+                    "items": {"type": "object"}},
+       "loads": {"type": "array", "description": "Joint loads: [{joint, force: [Fx, Fy, Fz] N, moment: [Mx, My, Mz] N·m}]",
+                 "items": {"type": "object"}},
+       "torsion_test": {"type": "object", "description": "Chassis torsion test: {front_left, front_right, rear_left, rear_right "
+                                                         "(joint names at the suspension mounts), torque_Nm}; null clears it"}},
+      ["setup"])
+def t_set_frame(ctx: Ctx, a: dict):
+    body = {k: a[k] for k in ("joints", "tubes", "supports", "loads", "torsion_test") if k in a}
+    if not body:
+        raise ToolError("nothing to set: give joints, tubes, supports, loads or torsion_test")
+    body["unit"] = a.get("unit") or "mm"
+    r = ctx.engine.api("POST", f"/api/setups/{urllib.parse.quote(a['setup'])}/frame", body)
+    return _round({"setup": a["setup"], **_frame_check_text(r["check"])})
+
+
+@tool("import_frame_csv", "Import a tube frame from CSV",
+      "Read joints and/or tubes from CSV files on this computer into a tube-frame setup. Joints CSV: name, x, y, z. Tubes "
+      "CSV: name, joint_a, joint_b, od, wall, material (optional), group (optional). Units go in the column names "
+      "(x_mm, od_in); columns without one use unit. Give both files when joint names change.",
+      {"setup": _desc("Setup id"), "joints_file": _desc("Path of the joints CSV"), "tubes_file": _desc("Path of the tubes CSV"),
+       "unit": {"type": "string", "enum": ["mm", "m", "cm", "in"], "description": "Unit for columns without one (default mm)"}},
+      ["setup"])
+def t_import_frame(ctx: Ctx, a: dict):
+    body = {"unit": a.get("unit") or "mm"}
+    for what in ("joints", "tubes"):
+        fn = a.get(f"{what}_file")
+        if fn:
+            path = os.path.abspath(os.path.expanduser(fn))
+            if not os.path.isfile(path):
+                raise ToolError(f"no file at {path}")
+            with open(path, encoding="utf-8-sig", errors="replace") as f:
+                body[what] = f.read()
+    if len(body) == 1:
+        raise ToolError("give joints_file, tubes_file or both")
+    r = ctx.engine.api("POST", f"/api/setups/{urllib.parse.quote(a['setup'])}/frame/csv", body)
+    return _round({"setup": a["setup"], "read": r.get("counts"), "notes": r.get("notes"), **_frame_check_text(r["check"])})
+
+
+@tool("export_frame_csv", "Export a tube frame to CSV",
+      "Write a tube-frame setup's joints and tubes as two CSV files (millimetres, unit in the column names) into a "
+      "folder on this computer. Refuses to overwrite files unless overwrite is true.",
+      {"setup": _desc("Setup id"), "folder": _desc("Folder to write joints.csv and tubes.csv into"),
+       "prefix": _desc("File name prefix (default: none)"), "overwrite": {"type": "boolean"}},
+      ["setup", "folder"])
+def t_export_frame(ctx: Ctx, a: dict):
+    folder = os.path.abspath(os.path.expanduser(a["folder"]))
+    if not os.path.isdir(folder):
+        raise ToolError(f"no folder at {folder}")
+    out = {}
+    for what in ("joints", "tubes"):
+        fn = os.path.join(folder, f"{a.get('prefix') or ''}{what}.csv")
+        if os.path.exists(fn) and not a.get("overwrite"):
+            raise ToolError(f"{fn} exists; pass overwrite=true to replace it")
+        text = ctx.engine.api("GET", f"/api/setups/{urllib.parse.quote(a['setup'])}/frame/csv", query={"what": what}, raw=True)
+        with open(fn, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        out[what] = {"file": fn, "rows": max(0, text.count("\n") - 1)}
+    return out
+
+
+def _frame_tubes(rec: dict, limit: int) -> dict | None:
+    tubes = ((rec.get("summary") or {}).get("tubes")) if isinstance(rec.get("summary"), dict) else None
+    if not tubes:
+        return None
+    keys = ("name", "a", "b", "od_mm", "wall_mm", "material", "safety_factor", "von_mises_MPa", "axial_force_N",
+            "max_displacement_mm", "buckling_factor", "torsion_share_pct", "torsional_stiffness_Nm_per_deg")
+    row = lambda t: {k: t[k] for k in keys if t.get(k) is not None}  # noqa: E731
+    out = {"count": len(tubes)}
+    if any("safety_factor" in t for t in tubes):
+        out["lowest_safety_factor"] = [row(t) for t in sorted(tubes, key=lambda t: t.get("safety_factor", math.inf))[:limit]]
+    if any(t.get("buckling_factor") is not None for t in tubes):
+        out["lowest_buckling_factor"] = [row(t) for t in sorted((t for t in tubes if t.get("buckling_factor") is not None),
+                                                                key=lambda t: t["buckling_factor"])[:limit]]
+    if any("torsion_share_pct" in t for t in tubes):
+        out["largest_torsion_share"] = [row(t) for t in sorted(tubes, key=lambda t: -t.get("torsion_share_pct", 0))[:limit]]
+    out["meaning"] = ("safety_factor: yield / peak von Mises in the tube; buckling_factor: Euler load of the tube as a column "
+                      "over its compression (none in tension); torsion_share_pct: the tube's share of the energy stored in the "
+                      "torsion test, about the % gain in frame torsional stiffness per % stiffer tube.")
+    return out
+
+
 @tool("estimate_run", "Estimate a run",
       "Before running a setup: its expected time and memory on this computer, the parameters it will use, and any "
       "warning (for example memory above the limit). Cheap; call it before heavy CFD or FEM runs.",
@@ -837,11 +948,18 @@ def t_wait(ctx: Ctx, a: dict):
       "(useful when a run failed).",
       {"run": _desc("Run id"), "chart": _desc("Chart name from the run's chart list"),
        "include_params": {"type": "boolean", "description": "Also return the parameters the run used"},
-       "log_lines": {"type": "integer", "minimum": 0, "maximum": 2000}},
+       "log_lines": {"type": "integer", "minimum": 0, "maximum": 2000},
+       "tubes": {"type": "integer", "minimum": 0, "maximum": 500,
+                 "description": "Tube-frame runs: how many tubes to list per ranking (default 10)"}},
       ["run"], read_only=True)
 def t_get_run(ctx: Ctx, a: dict):
     rid = urllib.parse.quote(a["run"])
-    out = _run_summary(ctx.engine.api("GET", f"/api/runs/{rid}"), a.get("chart"), bool(a.get("include_params")))
+    rec = ctx.engine.api("GET", f"/api/runs/{rid}")
+    out = _run_summary(rec, a.get("chart"), bool(a.get("include_params")))
+    tubes = _frame_tubes(rec, int(a.get("tubes", 10)))
+    if tubes:
+        out.get("summary", {}).pop("tubes", None)
+        out["tubes"] = _round(tubes)
     if a.get("log_lines"):
         out["log"] = ctx.engine.api("GET", f"/api/runs/{rid}/log", query={"tail": int(a["log_lines"])}).get("log") or \
             "no log kept (the log lives only while the app that ran it is open)"

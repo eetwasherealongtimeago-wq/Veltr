@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+- **Tube frames.** A new simulation type for space-frame chassis: joints, round tubes (outside diameter, wall,
+  material), fixed joints, and forces and moments at joints. Results per tube: stress and safety factor, movement,
+  axial force, Euler buckling factor, the frame's buckling load factor, and in a torsion test the frame's torsional
+  stiffness and each tube's share of the twist, all coloured on the tubes in 3D and listed in a sortable table.
+  Joints and tubes import from and export to CSV. Claude can build, import, export and read frames through three new
+  MCP tools (set_tube_frame, import_frame_csv, export_frame_csv). New example project: Tube-frame chassis.
+
 - **Fix: changed loads re-run.** Changing a setup's loads, supports, thermal conditions, analysed parts, reported
   object, probes or hardpoints now marks its earlier runs out of date, and the next run computes instead of reusing
   the stored result. Before, such a run could return the result of the old loads from the cache. Existing structural,

@@ -5,6 +5,8 @@ engineering. It imports CAD from Autodesk Fusion and other tools (STEP, IGES, ST
 
 - **Aerodynamics:** OpenFOAM RANS, a built-in lattice Boltzmann solver, and a vortex-lattice method.
 - **Structural analysis:** stress, modes and buckling, with its own FEM solver or CalculiX.
+- **Tube frames:** space-frame chassis from joints and tubes (or CSV): stress, movement, buckling and torsional
+  stiffness per tube.
 - **Heat transfer:** steady and transient.
 - **Vehicle analyses:** tyres, suspension kinematics, powertrain, lap time and brake temperatures.
 - **Studies:** optimisation and design comparison.
