@@ -9,6 +9,13 @@
   Joints and tubes import from and export to CSV. Claude can build, import, export and read frames through three new
   MCP tools (set_tube_frame, import_frame_csv, export_frame_csv). New example project: Tube-frame chassis.
 
+- **Hollow parts.** Sealed hollow parts now keep their inner cavity, from STEP and STL. Before, a sealed tube's
+  cavity surface became a separate solid part, and the import turned every closed surface outward. A 40 × 2 mm
+  steel tube weighed 5.3 kg instead of 0.596 kg (8.9×), and the outer surface alone meshed as a solid rod. A
+  surface inside a closed part is now a cavity when the file winds it inward, as CAD exporters write a void. In a
+  STEP solid, every inner surface is a cavity. A part sitting inside a closed body, wound like the body, stays a
+  separate part. The tube now weighs 0.5956 kg from STEP and 0.5935 kg from STL (its flat facets), and its volume
+  mesh fills only the walls. The import notes say when a cavity was kept.
 - **Run estimate.** Structural and thermal runs now predict their element count from a surface mesh of the parts.
   That is the first step of the run's own meshing, so thin walls are counted correctly. A 25.4 × 1.6 mm tube T-joint
   is now estimated at 48,800 elements and 99 s; its mesh has 48,520 elements and the run took 91 s. The old rule

@@ -79,14 +79,110 @@ def orient_consistently(mesh: TriMesh) -> tuple[TriMesh, int]:
     return TriMesh(mesh.vertices, f, mesh.name, dict(mesh.meta)), flipped
 
 
-def orient_outward(mesh: TriMesh) -> TriMesh:
-    """Consistent winding, then flip each closed component to positive volume."""
+def winding_number(tris: np.ndarray, p: np.ndarray, chunk: int = 200_000) -> float:
+    """Generalised winding number of the triangles (T, 3, 3) at point p: 1 inside a closed, outward-wound surface,
+    -1 inside an inward-wound one, 0 outside (sum of signed solid angles, Van Oosterom and Strackee 1983)."""
+    total = 0.0
+    for i in range(0, len(tris), chunk):
+        t = tris[i:i + chunk] - p
+        a, b, c = t[:, 0], t[:, 1], t[:, 2]
+        la, lb, lc = np.linalg.norm(a, axis=1), np.linalg.norm(b, axis=1), np.linalg.norm(c, axis=1)
+        num = np.einsum("ij,ij->i", a, np.cross(b, c))
+        den = (la * lb * lc + np.einsum("ij,ij->i", a, b) * lc + np.einsum("ij,ij->i", a, c) * lb
+               + np.einsum("ij,ij->i", b, c) * la)
+        total += float(2.0 * np.arctan2(num, den).sum())
+    return total / (4.0 * np.pi)
+
+
+def _shell_stats(vertices: np.ndarray, faces: np.ndarray, groups: list[np.ndarray]) -> list[dict]:
+    """Per shell, in one pass: closed (every edge shared by two of its faces), consistently wound (each edge used
+    once each way), signed volume, bounding box and a point on it."""
+    ng, nv = len(groups), len(vertices)
+    lab = np.empty(len(faces), np.int64)
+    for i, g in enumerate(groups):
+        lab[g] = i
+    used = np.zeros(len(faces), bool)
+    for g in groups:
+        used[g] = True
+    fid = np.flatnonzero(used)
+    F, L = faces[fid], lab[fid]
+    u = np.concatenate([F[:, 0], F[:, 1], F[:, 2]]).astype(np.int64)
+    v = np.concatenate([F[:, 1], F[:, 2], F[:, 0]]).astype(np.int64)
+    el = np.concatenate([L, L, L])
+    und = np.minimum(u, v) * nv + np.maximum(u, v)
+    _, inv, cnt = np.unique(und, return_inverse=True, return_counts=True)
+    open_e = np.bincount(el, weights=(cnt[inv] != 2), minlength=ng) > 0
+    _, dinv, dcnt = np.unique(u * nv + v, return_inverse=True, return_counts=True)
+    dup = np.bincount(el, weights=(dcnt[dinv] > 1), minlength=ng) > 0
+    t = vertices[F]
+    vol = np.bincount(L, weights=np.einsum("ij,ij->i", t[:, 0], np.cross(t[:, 1], t[:, 2])), minlength=ng) / 6.0
+    tmin, tmax = t.min(axis=1), t.max(axis=1)
+    lo, hi = np.full((ng, 3), np.inf), np.full((ng, 3), -np.inf)
+    np.minimum.at(lo, L, tmin)
+    np.maximum.at(hi, L, tmax)
+    out = []
+    for i, g in enumerate(groups):
+        closed = len(g) > 0 and not open_e[i]
+        out.append({"closed": bool(closed), "consistent": bool(closed and not dup[i]), "vol": float(vol[i]),
+                    "lo": lo[i], "hi": hi[i], "point": vertices[faces[g[0]]].mean(0) if len(g) else np.zeros(3)})
+    return out
+
+
+def cavity_shells(vertices: np.ndarray, faces: np.ndarray, groups: list[np.ndarray],
+                  nested_are_cavities: bool = False) -> dict[int, int]:
+    """Closed shells that bound a hollow space inside another shell: {cavity group: enclosing group}.
+
+    ``groups`` are the face index arrays of the connected shells; ``faces`` index ``vertices`` with shared vertices
+    merged (closure is checked on them). A closed shell lying inside another closed shell is a cavity:
+    - always, with ``nested_are_cavities`` (the shells of one CAD solid: its inner shells are voids by definition);
+    - otherwise (meshes: STL, OBJ...) when the file winds it the other way round from the shell around it, as CAD
+      exporters write a void. A closed part sitting inside a closed body (a seat inside a car body) is wound like
+      the body and stays a part.
+    A shell inside a cavity is a solid again (an island)."""
+    if len(groups) < 2:
+        return {}
+    info = _shell_stats(vertices, faces, groups)
+    eligible = [i for i, s in enumerate(info) if s["closed"] and (nested_are_cavities or s["consistent"])]
+    if len(eligible) < 2:
+        return {}
+    tol = 1e-9 * max(float(np.linalg.norm(vertices.max(0) - vertices.min(0))), 1e-12)
+    parent: dict[int, int] = {}
+    for i in eligible:
+        si, best = info[i], None
+        for j in eligible:
+            sj = info[j]
+            if i == j or abs(sj["vol"]) <= abs(si["vol"]):
+                continue
+            if not nested_are_cavities and np.sign(si["vol"]) == np.sign(sj["vol"]):
+                continue  # wound alike: a part inside a body, not its cavity (an island's enclosing cavity is opposite)
+            if not (np.all(si["lo"] >= sj["lo"] - tol) and np.all(si["hi"] <= sj["hi"] + tol)):
+                continue
+            if abs(winding_number(vertices[faces[groups[j]]], si["point"])) < 0.5:
+                continue
+            if best is None or abs(sj["vol"]) < abs(info[best]["vol"]):
+                best = j
+        if best is not None:
+            parent[i] = best
+    cavity: dict[int, int] = {}
+    for i in sorted(parent, key=lambda k: -abs(info[k]["vol"])):  # enclosing shells first
+        j = parent[i]
+        if j in cavity:  # inside a cavity: an island, a solid of its own
+            continue
+        cavity[i] = j
+    return cavity
+
+
+def orient_outward(mesh: TriMesh, nested_are_cavities: bool = False) -> TriMesh:
+    """Consistent winding, then wind each closed shell outward from the material: a solid's outer shell to
+    positive volume, a cavity's shell (see cavity_shells) to negative, so the mesh's volume is the material's."""
     m, _ = orient_consistently(mesh)
     f = m.faces.copy()
-    for comp in connected_components(m):
+    comps = connected_components(m)
+    cav = cavity_shells(m.vertices, m.faces, comps, nested_are_cavities) if len(comps) > 1 else {}
+    for k, comp in enumerate(comps):
         t = m.vertices[f[comp]]
         vol = np.einsum("ij,ij->i", t[:, 0], np.cross(t[:, 1], t[:, 2])).sum()
-        if vol < 0:
+        if (vol < 0) != (k in cav):
             f[comp] = f[comp][:, ::-1]
     return TriMesh(m.vertices, f, m.name, dict(m.meta))
 

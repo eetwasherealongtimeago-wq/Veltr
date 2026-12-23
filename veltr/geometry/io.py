@@ -140,7 +140,10 @@ def split_component(c: ImportedComponent, single: bool) -> list[ImportedComponen
     """Separate bodies of one imported part. ``single``: the part is the whole file (names become "Body n")."""
     from .mesh import submesh
     from .parts import body_face_groups, body_key
-    groups = body_face_groups(c.mesh)
+    cav: list = []
+    groups = body_face_groups(c.mesh, cavities=cav)
+    if cav:
+        c.mesh.meta["cavities"] = len(cav)
     if len(groups) <= 1:
         return [c]
     out = []
@@ -161,6 +164,11 @@ def _split_result(res: ImportResult, every: bool) -> None:
     out = []
     for c in res.components:
         out.extend(split_component(c, single=len(res.components) == 1))
+    n_cav = sum(c.mesh.meta.pop("cavities", 0) for c in res.components)
+    if n_cav:
+        res.notes.append(f"Kept {n_cav} sealed inner cavit{'ies' if n_cav != 1 else 'y'} as hollow space inside "
+                         f"{'their parts' if n_cav != 1 else 'its part'} (the surface around the space is wound "
+                         "inward), so volume and weight leave the space out.")
     if len(out) > len(res.components):
         res.notes.append(f"Separated {len(out)} bodies from {len(res.components)} mesh{'es' if len(res.components) != 1 else ''} in the file.")
         res.components = out
@@ -736,9 +744,9 @@ def _read_cad_session(path: str, mesh_size: float | None = None, angular_deflect
             m = surf_mesh(stags)
             if m is None:
                 continue
-            # orient outward
+            # orient outward from the material: a solid's inner shells are voids
             from .repair import orient_outward
-            m = orient_outward(m)
+            m = orient_outward(m, nested_are_cavities=True)
             parts = name.split("/")
             leaf = parts[-1] if parts[-1] else f"solid_{tag}"
             if "STEP translator" in leaf or "IGES" in leaf or not leaf.strip():
