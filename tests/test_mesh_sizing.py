@@ -116,9 +116,9 @@ def test_thin_walls_get_elements_no_larger_than_the_wall():
 
 def test_the_default_thin_wall_rule_is_accurate_at_a_fraction_of_the_cost():
     """A 200 x 100 x 1 mm cantilever sheet, 100 N at its end, at the automatic element size (7.5 mm, 7.5 wall
-    thicknesses). Reference, elements no larger than the wall (wall_layers 1): 384,918 unknowns, 401 s on 4 cores,
+    thicknesses). Reference, elements no larger than the wall (wall_layers 1): 384,918 unknowns,
     tip 153.303 mm, largest von Mises away from the ends 1091.5 MPa (0.5: 153.252 mm, 1092.9 MPa). The app's default
-    gets within 0.25 % on 54k unknowns in about 8 s; with the rule off the peak stress is 1.9 % low."""
+    gets within 0.25 % on 54k unknowns, a seventh; with the rule off the peak stress is 1.9 % low."""
     from veltr.app.sims import get_type
     default = next(p.default for p in get_type("structural.static").params if p.name == "wall_layers")
     assert default == 0.25

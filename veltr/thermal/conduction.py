@@ -40,8 +40,8 @@ class SPDSolver:
         n = A.shape[0]
         self.kind = "direct"
         if n <= DIRECT_MAX:
-            lu = spla.splu(A.tocsc())
-            self.apply = lu.solve
+            from ..structural.solid import factorize_spd
+            self.apply = factorize_spd(A).solve
             return
         try:
             import pyamg

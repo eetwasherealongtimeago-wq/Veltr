@@ -157,7 +157,10 @@ must pass the same checks. Above 20,000 unknowns multigrid is used, except on wa
 90 % of the elements' corner nodes on the surface), which are factorised while the direct solver's memory estimate is
 at most 25 % of the RAM; when multigrid does not converge, the direct solver is tried if its estimate is at most 60 %
 of the RAM
-(`tests/test_solver_speed.py`, with the timings).
+(`tests/test_solver_speed.py`, with the timings). The direct solver orders the stiffness matrix as a symmetric one
+(minimum degree, pivoting on the diagonal); its answers leave the same residual as SuperLU's default ordering and
+agree with it to rounding (1e-9 of the largest displacement on a block, 1e-7 on a thin sheet, whose equations are
+ill-conditioned).
 
 Tube frames are beam models: joints are rigid, every tube is a round tube of constant section, and local effects at
 the welds (joint flexibility, stress concentration, local wall buckling) are not modelled. The per-tube buckling

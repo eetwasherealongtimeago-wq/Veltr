@@ -13,11 +13,15 @@
   each of its 12,000 time steps; it now reads it from a table every 0.25 m/s (matching to within the limit's own
   1e-4 m/s² tolerance), and works out every gear's force at once. The Concept GT run: 5.8 s to 1.0 s, every
   metric unchanged.
+- **Direct solves 2 to 3 times faster, with up to half the memory.** The direct solver ordered the stiffness matrix
+  as an unsymmetric one (SuperLU's default); it is now ordered as the symmetric matrix it is. A 71,000-unknown block
+  factorises in 24 s instead of 49 s, a 94,000-unknown sheet in 6.5 s instead of 18 s with half the memory, and the
+  answers are as accurate (they agree to rounding). Static, modal, buckling and heat-transfer solves all use it.
 - **Faster structural solves: the solver is chosen by the part's shape.** Bulky parts above 20,000 unknowns (was
-  150,000) now use multigrid, 3 to 12 times faster with a quarter of the memory (a 124,000-unknown block: 17.5 s and
-  1 GB instead of 198 s and 4.7 GB). Walls meshed one element thick (sheets, thin tubes) keep the direct solver while
-  it needs at most a quarter of the RAM (about 210,000 unknowns on 16 GB): there it is the faster one (a
-  141,000-unknown tube joint: 21 s instead of 43 s) and multigrid sometimes does not converge at all (a coarse
+  150,000) now use multigrid, about 5 times faster with a third of the memory (a 124,000-unknown block: 17.5 s and
+  1 GB instead of 85 s and 2.9 GB). Walls meshed one element thick (sheets, thin tubes) keep the direct solver while
+  it needs at most a quarter of the RAM (about 360,000 unknowns on 16 GB): there it is about 3 times faster (a
+  141,000-unknown tube joint: 12 s instead of 43 s) and multigrid sometimes does not converge at all (a coarse
   300 x 150 x 3 mm sheet). If multigrid does not converge, the direct solver now takes over when memory allows, and
   the run notes say so. Answers are unchanged: the two solvers agree to within 1e-8. The run estimate uses the same
   choice and the new measurements.
@@ -44,7 +48,7 @@
   2,950). Veltr now sizes them itself, like CAD: 12 elements round curved surfaces, the element size on flat ones,
   and, new, elements no larger than four times a thin wall's thickness, which on cantilever sheets 1 to 4 mm thick is
   within 0.6 % (deflection and peak stress) of elements no larger than the wall, on a half to a tenth of the unknowns
-  (a 400 x 200 x 1.5 mm sheet: 18 s instead of 7 minutes). Flat and bulky parts mesh and solve many times faster. The
+  (a 400 x 200 x 1.5 mm sheet: 8 s instead of 4.5 minutes). Flat and bulky parts mesh and solve many times faster. The
   thin-wall rule is a mesh setting (Elements per thin-wall thickness: 0.25; 1 for elements no larger than the wall;
   0 = off).
   Meshes made by earlier versions are remade on the next run.

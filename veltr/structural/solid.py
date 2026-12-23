@@ -454,7 +454,10 @@ class SolidModel:
         if progress:
             progress(0.3, "Solving eigenproblem")
         k = min(n_modes + (6 if len(cd) == 0 else 0), len(free) - 2)
-        lam, vec = spla.eigsh(Kff.tocsc(), k=k, M=Mff.tocsc(), sigma=-1.0, which="LM")
+        # shift-invert about -1: (K + M) is positive definite also for a part without supports
+        lu = factorize_spd(Kff + Mff)
+        OPinv = spla.LinearOperator(Kff.shape, matvec=lu.solve, dtype=float)
+        lam, vec = spla.eigsh(Kff.tocsc(), k=k, M=Mff.tocsc(), sigma=-1.0, which="LM", OPinv=OPinv)
         order = np.argsort(lam)
         lam, vec = lam[order], vec[:, order]
         rigid = lam < 1e-3 * max(lam.max(), 1.0) * 1e-4 if len(cd) == 0 else np.zeros_like(lam, bool)
@@ -499,7 +502,7 @@ class SolidModel:
             progress(0.6, "Solving buckling eigenproblem")
         # (-Kg) phi = mu K phi ; load factor = 1/mu for the largest positive mu
         k = min(n_modes * 2 + 2, len(free) - 2)
-        lu = spla.splu(Kff)
+        lu = factorize_spd(Kff)
         Kinv = spla.LinearOperator(Kff.shape, matvec=lu.solve, dtype=float)
         mu, vec = spla.eigsh(Gff, k=k, M=Kff, Minv=Kinv, which="LA")
         pos = mu > 1e-12
@@ -552,10 +555,10 @@ class SolveError(RuntimeError):
 
 
 # "auto" solver choice, from SuperLU and pyamg on 4 cores (tests/test_solver_speed.py has the table): below
-# DIRECT_MAX_DOFS unknowns the direct solver; above, multigrid (a 124k-unknown block: 17.5 s and 1 GB against 198 s
-# and 4.7 GB direct), except on walls one element thick (SolidModel.thin_walled) while the direct solver needs at most
-# DIRECT_MEMORY_SHARE of the RAM: there it is faster (a 141k-unknown tube joint: 21 s against 43 s) and multigrid
-# does not always converge; at about 210k unknowns the two take the same time and multigrid a quarter of the memory.
+# DIRECT_MAX_DOFS unknowns the direct solver; above, multigrid (a 124k-unknown block: 17.5 s and 1 GB against 85 s
+# and 2.9 GB direct), except on walls one element thick (SolidModel.thin_walled) while the direct solver needs at most
+# DIRECT_MEMORY_SHARE of the RAM: there it is 3 times faster (a 141k-unknown tube joint: 12 s against 43 s; a
+# 217k-unknown sheet: 25 s and 2.1 GB against 73 s and 0.9 GB) and multigrid does not always converge.
 # When an iterative solve fails, the direct solver is tried if it needs at most FALLBACK_MEMORY_SHARE of the RAM.
 DIRECT_MAX_DOFS = 20_000
 THIN_SHARE = 0.9
@@ -675,14 +678,15 @@ class _Best:
 
 
 def direct_cost(n: int, thin: bool) -> tuple[float, float]:
-    """(seconds, bytes) of a SuperLU solve of n unknowns of tet10 elasticity, on 4 cores. Thin-walled meshes fill in
-    far less than bulky ones. Measured: sheets and a tube joint 14.5k-217k unknowns, 1.0-73 s and 0.15-4.0 GB; a block
-    and a round bar 20k-208k, 4.2-346 s and 0.35-8.3 GB (a 124k block: 198 s, 4.7 GB). Memory errs high (by up to 2
-    for elongated bulky parts; a cube-like part took 6 GB at 86k) because it decides whether to factorise at all."""
+    """(seconds, bytes) of a SuperLU solve (factorize_spd) of n unknowns of tet10 elasticity, on 4 cores. Thin-walled
+    meshes fill in far less than bulky ones. Measured: sheets and a tube joint, 14.5k-217k unknowns, 0.8-25 s and
+    0.13-2.1 GB; a 200 x 50 x 50 block and a round bar, 20k-208k, 2.0-177 s and 0.2-5.5 GB; a cube, 73k and 141k, 64 s
+    and 245 s, 1.9 and 4.9 GB. Bulky parts: time between the elongated parts and the cube, memory as the cube (1.6 times
+    the elongated parts), because it decides whether to factorise at all."""
     r = n / 14_000
     if thin:
-        return 0.65 * r ** 1.6, 2.7e3 * n + 0.15e9 * r ** 1.15
-    return 1.6 * r ** 2.08, 2.7e3 * n + 0.35e9 * r ** 1.45
+        return 0.7 * r ** 1.35, 2.7e3 * n + 0.085e9 * r ** 1.1
+    return 1.4 * r ** 2.0, 2.7e3 * n + 0.15e9 * r ** 1.5
 
 
 def _ram() -> float:
@@ -824,6 +828,16 @@ def _iterative_solve(A, b, method, auto, coords, free, tol, progress, n):
     raise ValueError(f"unknown iterative method {method!r}")
 
 
+def factorize_spd(A):
+    """SuperLU factorisation of a symmetric positive-definite matrix, ordered as one (minimum degree on A + A^T, in
+    symmetric mode, pivoting on the diagonal unless it is under 0.001 of its column) rather than with SuperLU's
+    default for unsymmetric matrices (COLAMD, partial pivoting). Without the small pivot threshold symmetric mode
+    pivots off the diagonal and the fill grows instead (a 94k-unknown sheet: 278 M entries in 209 s, against 56 M in
+    6.5 s with it and 116 M in 18 s with the default). The answers agree to rounding (tests/test_solver_speed.py)."""
+    return spla.splu(sp.csc_matrix(A), permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.001,
+                     options={"SymmetricMode": True})
+
+
 def _direct_solve(A, b, progress, n, thin):
     try:
         import pypardiso  # type: ignore
@@ -832,12 +846,11 @@ def _direct_solve(A, b, progress, n, thin):
         return x, _accepted({"method": "PARDISO (MKL)"}, *_residuals(A, x, b))
     except ImportError:
         pass
-    import warnings
-
     def _superlu():
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", spla.MatrixRankWarning)
-            return spla.spsolve(A.tocsc(), b)
+        try:
+            return factorize_spd(A).solve(np.asarray(b, float))
+        except RuntimeError:  # exactly singular: refused below with the solver's advice
+            return np.full(A.shape[0], np.nan)
     x = _with_heartbeat(_superlu, progress, n, "direct", thin)
     return x, _accepted({"method": "SuperLU direct"}, *_residuals(A, x, b))
 

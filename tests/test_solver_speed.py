@@ -134,17 +134,18 @@ def test_auto_picks_the_solver_by_the_shape_of_the_part():
     """Measured on 4 cores (each solver on the same mesh; multigrid answers within 1e-8 of direct):
 
     =====================  =========  ======================  ======================
-    part                   unknowns   multigrid               direct (SuperLU)
+    part                   unknowns   multigrid               direct (factorize_spd)
     =====================  =========  ======================  ======================
-    block 200x50x50        20k / 72k  1.6 s / 8.2 s           4.2 s / 56 s
-    block                  124k       17.5 s, 1.0 GB          198 s, 4.7 GB
-    round bar 40x250       135k       16 s, 0.7 GB            124 s, 4.3 GB
-    round bar              208k       28 s, 1.1 GB            346 s, 8.3 GB
-    sheet 300x150x3        14.5k      did not converge        1.0 s
-    sheet                  101k       35 s                    20 s, 1.6 GB
-    sheet, default mesh    211k       72 s, 1.0 GB            63 s, 3.7 GB
-    tube joint 25.4x1.6    63k / 141k 14 s / 43 s             4.8 s / 21 s, 1.9 GB
-    sheet 6 mm, 2 elements 300k       92 s, 1.4 GB            223 s, 7.9 GB
+    block 200x50x50        20k / 72k  1.6 s / 8.2 s           2.0 s / 27 s
+    block                  124k       17.5 s, 1.0 GB          85 s, 2.9 GB
+    cube 100 mm            141k                               245 s, 4.9 GB
+    round bar 40x250       135k       16 s, 0.7 GB            88 s, 3.1 GB
+    round bar              208k       28 s, 1.1 GB            177 s, 5.5 GB
+    sheet 300x150x3        14.5k      did not converge        0.8 s
+    sheet                  101k       35 s                    9.1 s, 0.9 GB
+    sheet, default mesh    217k       73 s, 0.9 GB            25 s, 2.1 GB
+    tube joint 25.4x1.6    63k / 141k 14 s / 43 s             3.8 s / 12 s, 1.1 GB
+    sheet 6 mm, 2 elements 300k       92 s, 1.4 GB            136 s, 5.0 GB
     =====================  =========  ======================  ======================
 
     Above 20,000 unknowns multigrid, except for walls one element thick (all corner nodes on the surface; bulky parts
@@ -156,6 +157,67 @@ def test_auto_picks_the_solver_by_the_shape_of_the_part():
     block, fix, load = _part(P.box((0.2, 0.05, 0.05), center=(0.1, 0, 0)), 0.008)
     assert block.ndof > 1.2 * S.DIRECT_MAX_DOFS and not block.thin_walled  # also counting only the unfixed ones
     assert block.solve_static(fix, load).summary["solver"]["method"].startswith("pyamg")
+
+
+@pytest.mark.parametrize("shape", ["block", "sheet"])
+def test_direct_solves_are_ordered_as_symmetric_matrices(shape):
+    """factorize_spd orders the stiffness matrix as a symmetric one (minimum degree on A + A^T, pivoting on the
+    diagonal): on a block it fills in 40 % less than SuperLU's default ordering and is twice as fast (71k unknowns:
+    24 s against 49 s), on a sheet one element thick half as much (a 400 x 200 x 1.5 mm sheet, 94k unknowns: 6.5 s
+    and 56 M entries against 18 s and 116 M). Symmetric mode needs the small pivot threshold: without it, it pivots
+    off the diagonal on thin elements and fills in more than the default (278 M entries, 209 s). The answers agree
+    to rounding. Modal, buckling, thermal and static solves use it."""
+    from pathlib import Path
+
+    import scipy.sparse.linalg as spla
+
+    from veltr.geometry import primitives as P
+    from veltr.thermal import conduction as C
+    if shape == "block":
+        part, fix, load = _part(P.box((0.2, 0.05, 0.05), center=(0.1, 0, 0)), 0.009)
+    else:  # 20k unknowns, thin elements four times as wide as the wall
+        part, fix, load = _part(P.box((0.1, 0.05, 0.001), center=(0.05, 0, 0)), 0.1 / 30, wall_layers=0.25)
+    A, b = _free_system(part, fix, load)
+    lu, default = S.factorize_spd(A), spla.splu(A)
+    assert lu.L.nnz + lu.U.nnz < 0.7 * (default.L.nnz + default.U.nnz)
+    x, y = lu.solve(b), default.solve(b)
+    # as accurate: residuals measured 2.0e-11 / 2.7e-11 (block), 7.3e-8 / 1.0e-7 (sheet, ill-conditioned as sheets are;
+    # a step of iterative refinement changes either answer by about 5e-9, so they differ by 1.7e-8)
+    assert np.linalg.norm(A @ x - b) <= 1.5 * np.linalg.norm(A @ y - b)
+    assert np.abs(x - y).max() <= (1e-9 if shape == "block" else 1e-7) * np.abs(y).max()
+    src = Path(S.__file__).read_text(encoding="utf-8")
+    assert src.count("factorize_spd(") >= 4 and "spla.splu(" not in src.replace("spla.splu(sp.csc_matrix(A), permc_spec", "")
+    assert "factorize_spd(A)" in Path(C.__file__).read_text(encoding="utf-8")
+
+
+def _free_system(part, fix, load):
+    cd, _ = part.constrained_dofs(fix)
+    free = np.setdiff1d(np.arange(part.ndof), cd)
+    return part.stiffness()[free][:, free].tocsc(), part.load_vector(load)[free]
+
+
+def test_the_symmetric_factorisation_pivots_on_the_diagonal(monkeypatch):
+    import scipy.sparse.linalg as spla
+    seen = {}
+    monkeypatch.setattr(spla, "splu", lambda A, **kw: seen.update(kw))
+    S.factorize_spd(np.eye(3))
+    assert seen["permc_spec"] == "MMD_AT_PLUS_A" and seen["options"] == {"SymmetricMode": True}
+    assert 0 < seen["diag_pivot_thresh"] <= 0.01
+
+
+@pytest.mark.slow
+def test_without_diagonal_pivoting_a_thin_sheet_fills_in_more():
+    """Why factorize_spd sets a small pivot threshold: on a sheet one element thick (200 x 100 x 1 mm, 53k unknowns),
+    symmetric mode with SuperLU's default threshold pivots off the diagonal: measured 92 M entries in 31 s, against
+    28.5 M in 2.6 s with it and 56 M in 6 s with the default ordering."""
+    import scipy.sparse.linalg as spla
+
+    from veltr.geometry import primitives as P
+    sheet = P.box((0.2, 0.1, 0.001), center=(0.1, 0, 0))
+    A, b = _free_system(*_part(sheet, sheet.diagonal / 30, wall_layers=0.25))
+    fill = [lu.L.nnz + lu.U.nnz for lu in (S.factorize_spd(A), spla.splu(A),
+                                           spla.splu(A, permc_spec="MMD_AT_PLUS_A", options={"SymmetricMode": True}))]
+    assert fill[0] < 0.7 * fill[1] and fill[0] < 0.5 * fill[2]
 
 
 def test_when_multigrid_fails_the_direct_solver_takes_over(monkeypatch):

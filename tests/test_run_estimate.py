@@ -119,14 +119,20 @@ def test_solver_choice_time_and_memory_follow_the_size():
     assert _solve_cost(DIRECT_MAX_DOFS, False)[2].startswith("multigrid")
     assert _solve_cost(141_000, True)[2].startswith("direct")  # thin-walled: direct while it fits in memory
     assert _solve_cost(5_000_000, True)[2].startswith("multigrid")
-    # measured (tests/test_solver_speed.py): a 1.6 mm tube joint, 141k unknowns, SuperLU 21 s and 1.9 GB; a block,
-    # 124k unknowns, 198 s and 4.7 GB (memory errs high for bulky parts: a cube-like one took 6 GB at 86k)
+    # measured (tests/test_solver_speed.py): a 1.6 mm tube joint, 141k unknowns, SuperLU 12 s and 1.1 GB; a
+    # 200 x 50 x 50 block, 124k unknowns, 85 s and 2.9 GB, and a cube, 141k, 245 s and 4.9 GB (memory follows the cube)
     sec, mem = _direct_cost(141_000, thin=True)
-    assert 15 < sec < 45 and 1.5e9 < mem < 4e9
+    assert 8 < sec < 25 and 1.0e9 < mem < 2.5e9
     sec, mem = _direct_cost(124_000, thin=False)
-    assert 100 < sec < 300 and 4.5e9 < mem < 12e9
-    # a 1.6 mm tube joint, 287k unknowns, multigrid 86 s
-    assert 60 < _solve_cost(287_000, True)[0] < 120
+    assert 60 < sec < 250 and 3.5e9 < mem < 6e9
+    sec, mem = _direct_cost(141_000, thin=False)
+    assert 120 < sec < 300 and 4.5e9 < mem < 7e9
+    # a 1.6 mm tube joint, 287k unknowns, multigrid 86 s (with a wall more than one element thick; at one element the
+    # run factorises it, as a 217k-unknown sheet: 25 s and 2.1 GB)
+    assert _solve_cost(287_000, True, one_layer=False)[2].startswith("multigrid")
+    assert 60 < _solve_cost(287_000, True, one_layer=False)[0] < 120
+    sec, mem, solver = _solve_cost(217_000, True, one_layer=True)
+    assert solver.startswith("direct") and 15 < sec < 40 and 1.5e9 < mem < 3.5e9
 
 
 def test_modal_and_thermal_estimates_name_their_solver(app):
