@@ -9,6 +9,10 @@
   Joints and tubes import from and export to CSV. Claude can build, import, export and read frames through three new
   MCP tools (set_tube_frame, import_frame_csv, export_frame_csv). New example project: Tube-frame chassis.
 
+- **Missing material.** A part without a material (or with an unknown one) is now reported beside the Run button
+  as soon as the setup is opened, and the run refuses to start, naming the part and where to fix it. Before,
+  the run started, meshed the part and only then failed. The estimate (and Claude's estimate_run) lists the same
+  problems.
 - **Remote force.** The load menu now offers a remote force: a force acting at a point, which can lie off the part
   (a bolt or wheel centre), carried by the picked faces as the same force plus its moment. The point is typed in
   mm or picked by clicking the part, and a marker shows it in the viewport. Checked against beam theory: 1 kN acting

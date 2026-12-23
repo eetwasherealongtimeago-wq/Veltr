@@ -144,6 +144,39 @@ def _remap_all(items, table):
 
 
 # ------------------------------------------------------------------ helpers
+def _material_problems(project, setup, p) -> list[str]:
+    """Parts without a material, or with one Veltr does not know: found before the run is queued, not after meshing."""
+    from ...materials import get as get_material
+    default = p.get("default_material") or None
+    mid = setup.get("model")
+    if not mid or mid not in project.data["models"]:
+        return []  # the estimate says what is missing
+    keys = setup.get("components")
+    comps = [c for c in project.data["models"][mid]["components"]
+             if (c["key"] in keys if keys else c.get("visible", True) and c.get("closed", True))]
+    missing, unknown = [], []
+    for c in comps:
+        mid = c.get("material") or default
+        if not mid:
+            missing.append(c["name"])
+            continue
+        if mid not in project.data["materials"]:
+            try:
+                get_material(mid)
+            except KeyError:
+                unknown.append(f"{c['name']} ({mid})")
+
+    def names(xs):
+        return ", ".join(xs[:6]) + (f" and {len(xs) - 6} more" if len(xs) > 6 else "")
+    out = []
+    if missing:
+        out.append(f"No material is assigned to {names(missing)}. Assign one in Model > Materials, or set 'Material "
+                   "for unassigned components' in this setup's Materials settings.")
+    if unknown:
+        out.append(f"Unknown material for {names(unknown)}: choose one from the library in Model > Materials.")
+    return out
+
+
 def _materials(rc, m: SolidMesh):
     comps = {c["name"]: c for c, _ in _components(rc.project, rc.setup)}
     mats = []
@@ -416,7 +449,7 @@ register(SimType(
     preset_notes={"preview": "Linear tetrahedra: stiff and stress-poor - trends only.",
                   "standard": "Quadratic tetrahedra; cantilever tip deflection and root stress within 1% of beam theory in the test suite.",
                   "high": "Finer minimum size near features; check peak stresses with a mesh study."},
-    estimate=_mesh_estimate, resource="heavy", needs=("model",), insight_kinds=("structural",), version="1",
+    estimate=_mesh_estimate, check=_material_problems, resource="heavy", needs=("model",), insight_kinds=("structural",), version="1",
     available=lambda: (bool(__import__("veltr.geometry.io", fromlist=["gmsh_available"]).gmsh_available()),
                        "gmsh is not installed (pip install gmsh)"),
     validation="Cantilever deflection/stress vs Timoshenko beam (1%), reaction balance, CalculiX cross-check when installed (tests/test_structural.py).",
@@ -452,7 +485,7 @@ register(SimType(
     description="Natural frequencies, mode shapes and effective modal mass; flags modes inside typical vehicle excitation bands.",
     params=_mesh_params() + [Param("n_modes", 8, "Number of modes", kind="int", min=1, max=60)],
     presets=MESH_PRESETS, preset_notes={"standard": "Cantilever bending modes within 1% of Euler-Bernoulli in the test suite."},
-    estimate=_mesh_estimate, resource="heavy", needs=("model",), insight_kinds=("structural",), version="1",
+    estimate=_mesh_estimate, check=_material_problems, resource="heavy", needs=("model",), insight_kinds=("structural",), version="1",
     validation="First two cantilever bending modes vs Euler-Bernoulli within 1% (tests/test_structural.py).", status="validated"))
 
 
@@ -485,7 +518,7 @@ register(SimType(
     description="Load factors at which slender or thin-walled parts buckle under the applied loads, with buckled shapes.",
     params=_mesh_params() + [Param("n_modes", 4, "Number of modes", kind="int", min=1, max=20)],
     presets=MESH_PRESETS, preset_notes={"standard": "Euler column within 1% in the test suite; real collapse loads are lower (imperfections)."},
-    estimate=_mesh_estimate, resource="heavy", needs=("model",), insight_kinds=("structural",), version="1",
+    estimate=_mesh_estimate, check=_material_problems, resource="heavy", needs=("model",), insight_kinds=("structural",), version="1",
     validation="Fixed-free Euler column vs closed form within 1% (tests/test_structural.py).", status="validated"))
 
 
@@ -590,7 +623,7 @@ register(SimType(
              "high": {"element_order": 2, "size_min_fraction": 0.1, "step_tolerance_K": 0.01, "step_rel_tolerance": 2e-4}},
     preset_notes={"standard": "Fin, lumped-capacitance, radiation-equilibrium and radiative-cooling references reproduced in the test suite; "
                               "adaptive steps hold each step's error below 0.05 K or 0.1% of the temperature range."},
-    estimate=_mesh_estimate, resource="heavy", needs=("model",), insight_kinds=("thermal",), version="1",
+    estimate=_mesh_estimate, check=_material_problems, resource="heavy", needs=("model",), insight_kinds=("thermal",), version="1",
     validation="Fin with adiabatic tip (<0.1 K), lumped-capacitance transient (<0.05 K), radiation equilibrium (0.2%), "
                "nonlinear radiative + convective cooling vs ODE (0.5 K) (tests/test_thermal.py).", status="validated"))
 
@@ -630,5 +663,5 @@ register(SimType(
     description="Steady temperature field followed by a static stress analysis including thermal expansion.",
     params=_mesh_params() + [Param("reference_temperature_c", 20.0, "Stress-free temperature", "°C")],
     presets=MESH_PRESETS, preset_notes={"standard": "Free thermal expansion is stress-free with exact elongation in the test suite."},
-    estimate=_mesh_estimate, resource="heavy", needs=("model",), insight_kinds=("structural", "thermal"), version="1",
+    estimate=_mesh_estimate, check=_material_problems, resource="heavy", needs=("model",), insight_kinds=("structural", "thermal"), version="1",
     validation="Unconstrained thermal expansion: zero stress, exact elongation (tests/test_structural.py).", status="validated"))

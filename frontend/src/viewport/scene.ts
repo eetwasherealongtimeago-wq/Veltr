@@ -65,6 +65,7 @@ export class ViewportScene {
   private flow = new THREE.Group();
   private helpers = new THREE.Group();
   private markers = new THREE.Group();
+  private pins = new THREE.Group(); // points that belong to the setup (fixed joints, remote-force points)
   private guides = new THREE.Group();
   private surfaces = new Map<string, SurfaceEntry>();
   private ground: THREE.Mesh;
@@ -121,7 +122,7 @@ export class ViewportScene {
     this.ground = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), new THREE.ShadowMaterial({ opacity: 0.32, color: "#000000" }));
     this.ground.receiveShadow = true;
     this.helpers.add(this.ground);
-    this.scene.add(this.models, this.results, this.flow, this.helpers, this.markers, this.guides);
+    this.scene.add(this.models, this.results, this.flow, this.helpers, this.markers, this.pins, this.guides);
     this.setQuality("medium");
     this.loop();
   }
@@ -142,6 +143,7 @@ export class ViewportScene {
     this.clearGroup(this.results);
     this.clearGroup(this.flow);
     this.clearGroup(this.markers);
+    this.clearGroup(this.pins);
     this.clearGroup(this.guides);
     this.envTex?.dispose();
     this.renderer.dispose();
@@ -757,20 +759,37 @@ export class ViewportScene {
   }
 
   setMarkers(points: THREE.Vector3[], line = false) {
-    this.clearGroup(this.markers);
+    this.drawPoints(this.markers, points, line);
+  }
+
+  /** Points that belong to the setup (fixed joints, where a remote force acts), kept apart from measure and probe markers. */
+  setPins(points: THREE.Vector3[]) {
+    this.drawPoints(this.pins, points, false, true);
+  }
+
+  private drawPoints(group: THREE.Group, points: THREE.Vector3[], line: boolean, outlined = false) {
+    this.clearGroup(group);
     const box = this.bounds();
     const L = box.isEmpty() ? 1 : box.getSize(new THREE.Vector3()).length();
     for (const p of points) {
-      const m = new THREE.Mesh(new THREE.SphereGeometry(L * 0.004, 12, 8), new THREE.MeshBasicMaterial({ color: "#e9d6b0", depthTest: false }));
+      const r = L * (outlined ? 0.005 : 0.004);
+      const m = new THREE.Mesh(new THREE.SphereGeometry(r, 12, 8), new THREE.MeshBasicMaterial({ color: "#e9d6b0", depthTest: false }));
       m.position.copy(p);
-      m.renderOrder = 10;
-      this.markers.add(m);
+      m.renderOrder = 11;
+      group.add(m);
+      if (outlined) {
+        // a dark ring behind the dot, so it reads on a light part as well as on the background
+        const o = new THREE.Mesh(new THREE.SphereGeometry(r * 1.6, 12, 8), new THREE.MeshBasicMaterial({ color: "#15181c", depthTest: false }));
+        o.position.copy(p);
+        o.renderOrder = 10;
+        group.add(o);
+      }
     }
     if (line && points.length >= 2) {
       const g = new THREE.BufferGeometry().setFromPoints(points);
       const l = new THREE.Line(g, new THREE.LineBasicMaterial({ color: "#e9d6b0", depthTest: false }));
       l.renderOrder = 10;
-      this.markers.add(l);
+      group.add(l);
     }
     this.needsRender = true;
   }

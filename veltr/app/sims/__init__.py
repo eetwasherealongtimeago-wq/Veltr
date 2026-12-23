@@ -57,6 +57,7 @@ class SimType:
     presets: dict = field(default_factory=dict)  # preset -> {param: value}
     preset_notes: dict = field(default_factory=dict)  # preset -> text (what accuracy / cost it trades)
     estimate: object = None  # fn(project, setup, params) -> dict(seconds, memory_bytes, ...)
+    check: object = None  # fn(project, setup, params) -> [problem, ...]: what stops a run before it starts
     available: object = None  # fn() -> (bool, reason)
     resource: str = "heavy"
     needs: tuple = ("environment",)  # environment | model | vehicle | track
@@ -286,6 +287,17 @@ def estimate(project, setup: dict) -> dict:
         return jsonable(st.estimate(project, setup, params))
     except Exception as e:
         return {"error": str(e)}
+
+
+def problems(project, setup: dict) -> list[str]:
+    """What would stop this setup's run, found before it is queued (and before any meshing)."""
+    st = get_type(setup["type"])
+    if st.check is None:
+        return []
+    try:
+        return list(st.check(project, setup, resolve_params(st, setup)))
+    except (ValueError, LookupError) as e:
+        return [str(e)]
 
 
 def previous_run(project, setup_id: str, exclude: str | None = None) -> dict | None:

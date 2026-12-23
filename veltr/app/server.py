@@ -659,7 +659,14 @@ def create_app(state: AppState | None = None, require_token: bool = True) -> Fas
         s = p.get("setups", sid)
         est = sims.estimate(p, s)
         return J({"estimate": est, "warning": st.check_resources(est) if "error" not in est else None,
+                  "problems": sims.problems(p, s),
                   "params": sims.resolve_params(sims.get_type(s["type"]), s) if "error" not in est else None})
+
+    @app.get("/api/setups/{sid}/problems")
+    def setup_problems(sid: str):
+        """What would stop this setup's run (missing materials...), found before it is queued."""
+        p = proj()
+        return J({"problems": sims.problems(p, p.get("setups", sid))})
 
     @app.post("/api/setups/{sid}/run")
     def setup_run(sid: str, body: dict = Body(default={})):

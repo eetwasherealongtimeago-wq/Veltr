@@ -871,8 +871,9 @@ def _frame_tubes(rec: dict, limit: int) -> dict | None:
 
 
 @tool("estimate_run", "Estimate a run",
-      "Before running a setup: its expected time and memory on this computer, the parameters it will use, and any "
-      "warning (for example memory above the limit). Cheap; call it before heavy CFD or FEM runs.",
+      "Before running a setup: its expected time and memory on this computer, the parameters it will use, any "
+      "warning (for example memory above the limit) and problems that stop the run from starting (for example a part "
+      "without a material). Cheap; call it before heavy CFD or FEM runs.",
       {"setup": _desc("Setup id")}, ["setup"], read_only=True)
 def t_estimate(ctx: Ctx, a: dict):
     return _round(ctx.engine.api("GET", f"/api/setups/{urllib.parse.quote(a['setup'])}/estimate"))

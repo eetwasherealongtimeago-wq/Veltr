@@ -219,8 +219,8 @@ function SimScene() {
   // fixed and loaded joints of a tube frame
   useEffect(() => {
     if (!scene) return;
-    scene.setMarkers(isFr ? fr.markers : remotePoints);
-    return () => scene.setMarkers([]);
+    scene.setPins(isFr ? fr.markers : remotePoints);
+    return () => scene.setPins([]);
   }, [scene, isFr, fr.markers, remotePoints]);
   // picking faces
   useEffect(() => {
@@ -285,6 +285,16 @@ function EstimateView({ s }: { s: Setup }) {
       <div className="help">Times are from the problem size, measured on a 4-core PC; the first run of a solver also compiles it once.</div>
     </div>
   );
+}
+
+/** What would stop the run (a part without a material...), shown beside the Run button before anything is meshed. */
+function RunProblems({ s }: { s: Setup }) {
+  const project = useStore((st) => st.project);
+  const models = s.model && project ? project.models[s.model] : undefined;
+  const r = useFetch<{ problems: string[] }>(`/setups/${s.id}/problems`, [JSON.stringify(s), JSON.stringify(models?.components?.map((c: any) => [c.key, c.material]) || [])]);
+  const list = r.data?.problems || [];
+  if (!list.length) return null;
+  return <div className="stack" style={{ gap: 6, marginTop: 8 }}>{list.map((p, i) => <div key={i} className="callout warning">{p}</div>)}</div>;
 }
 
 function FragmentKV({ k, v }: { k: string; v: string }) {
@@ -424,6 +434,7 @@ function SimInspector() {
           <span className="k">Status</span><span className="v"><SimStatus status={st.status} title={st.validation} /></span>
         </div>
         {!st.available && <div className="callout critical" style={{ marginTop: 8 }}>Unavailable: {st.unavailable_reason}</div>}
+        <RunProblems s={s} />
         <div className="row" style={{ marginTop: 8 }}>
           <RunButton s={s} small />
           <button className="btn small" onClick={() => api.post<Setup>(`/entities/setups/${s.id}/duplicate`, {}).then((n) => select({ setup: n.id })).catch(errorToast)}><Icon name="copy" size={12} />Duplicate</button>
