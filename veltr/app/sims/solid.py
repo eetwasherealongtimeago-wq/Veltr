@@ -365,6 +365,29 @@ def _solver_notes(res) -> list[str]:
     return [note] if note else []
 
 
+def _corner(m: SolidMesh, res, metrics: dict, summary: dict, ctx: dict, notes: list, src: dict) -> None:
+    """Peak stress on a sharp inside corner: say it may be a mesh effect, and report the stress a short distance away.
+    Adds to the run's outputs; the solver's own results (peak, safety factor) are left as they are."""
+    from ...structural.corners import corner_note, read_basis_text, sharp_corner_at_peak
+    try:
+        c = sharp_corner_at_peak(m, res.von_mises)
+    except Exception:  # an advisory check must never lose a result
+        import logging
+        logging.getLogger(__name__).exception("sharp-corner check failed")
+        return
+    if not c:
+        return
+    summary["sharp_corner"] = c
+    ctx["sharp_corner"] = c
+    notes.append(corner_note(c))
+    if c.get("stress_at_distance") is not None:
+        metrics["von_mises_near_corner_MPa"] = Metric(
+            "von_mises_near_corner_MPa", c["stress_at_distance"] / 1e6, "MPa", "von Mises near the sharp corner",
+            direction="min", group="structural", source=src,
+            basis=f"Highest surface value {c['read_distance'] * 1e3:.2g} to {1.5 * c['read_distance'] * 1e3:.2g} mm from the "
+                  f"corner ({read_basis_text(c)}), away from the corner's mesh-dependent peak")
+
+
 # ------------------------------------------------------------------ static
 def static_run(rc) -> RunOutput:
     from ...structural.fatigue import miner_life, rainflow, sn_curve_for, signed_von_mises
@@ -427,9 +450,11 @@ def static_run(rc) -> RunOutput:
         summary["fatigue"] = {"cycles": [list(c) for c in cyc], "sn_curves": curves}
     surf = write_surface(rc.path("surface.npz"), _surface(m, fields, {"displacement": res.displacement}))
     assumptions = list(res.assumptions) + [f"Volume mesh from the tessellated surface; element size {m.meta.get('element_size', 0):.4g} m."]
+    notes = _solver_notes(res)
+    _corner(m, res, metrics, summary, ctx, notes, src)
     return RunOutput(metrics=metrics, summary=summary, assumptions=assumptions, files=["surface.npz", "surface.json"],
                      insight_ctx=ctx, viewport={"surface": "surface.npz", "fields": surf["fields"], "default_field": "von_mises",
-                                                "deform": "displacement"}, notes=_solver_notes(res),
+                                                "deform": "displacement"}, notes=notes,
                      checks=solver_check(res.summary.get("solver")) + equilibrium_check(res.summary.get("equilibrium")))
 
 
@@ -648,12 +673,16 @@ def thermostructural_run(rc) -> RunOutput:
                                           group="thermal", source={"solver": "Veltr FEM", "run": rc.run["id"]})
     fields = {**res.fields(), "temperature": th.temperature - 273.15}
     surf = write_surface(rc.path("surface.npz"), _surface(m, fields, {"displacement": res.displacement}))
-    return RunOutput(metrics=metrics, summary={**res.summary, "thermal": th.summary, "mesh": {**m.summary(), **minfo}},
+    summary = {**res.summary, "thermal": th.summary, "mesh": {**m.summary(), **minfo}}
+    ctx = {"von_mises": res.von_mises, "max_stress_location": res.summary.get("max_von_mises_at")}
+    notes = _solver_notes(res)
+    _corner(m, res, metrics, summary, ctx, notes, {"solver": "Veltr FEM", "run": rc.run["id"]})
+    return RunOutput(metrics=metrics, summary=summary,
                      assumptions=list(res.assumptions) + list(th.assumptions) + ["One-way coupling: deformation does not change the heat flow."],
                      files=["surface.npz", "surface.json"],
-                     insight_ctx={"von_mises": res.von_mises, "max_stress_location": res.summary.get("max_von_mises_at")},
+                     insight_ctx=ctx,
                      viewport={"surface": "surface.npz", "fields": surf["fields"], "default_field": "von_mises", "deform": "displacement"},
-                     notes=_solver_notes(res),
+                     notes=notes,
                      checks=solver_check(res.summary.get("solver")) + equilibrium_check(res.summary.get("equilibrium")))
 
 

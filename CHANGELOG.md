@@ -9,6 +9,13 @@
   Joints and tubes import from and export to CSV. Claude can build, import, export and read frames through three new
   MCP tools (set_tube_frame, import_frame_csv, export_frame_csv). New example project: Tube-frame chassis.
 
+- **Sharp corners.** When the peak stress sits on a sharp inside corner, where linear elasticity has no finite
+  stress, the results now say it may be a mesh effect and report the stress a short distance away: half the wall
+  thickness there, or two element sizes if that is further. It appears as a run note, a "von Mises near the sharp
+  corner" result, the stress-concentration insight and in reports and Claude's get_run. The peak and safety factor
+  are reported as before. Checked on an L-bracket: the corner's peak climbs from 75.8 to 83.7 MPa as the mesh is
+  refined, while the reading stays within 1 % and matches beam theory (58.0 MPa) within 3 %. A 4 mm fillet is not
+  flagged.
 - **Missing material.** A part without a material (or with an unknown one) is now reported beside the Run button
   as soon as the setup is opened, and the run refuses to start, naming the part and where to fix it. Before,
   the run started, meshed the part and only then failed. The estimate (and Claude's estimate_run) lists the same

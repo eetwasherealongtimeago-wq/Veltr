@@ -359,6 +359,8 @@ def _run_summary(rec: dict, chart: str | None = None, include_params: bool = Fal
     out["assumptions"] = rec.get("assumptions") or []
     if rec.get("checks"):
         out["checks"] = [{k: c.get(k) for k in ("name", "ok", "value", "limit")} for c in rec["checks"]]
+    if rec.get("notes"):
+        out["notes"] = list(rec["notes"])  # e.g. a peak on a sharp inside corner, or the solver used
     metrics = []
     for k, m in (rec.get("metrics") or {}).items():
         if not isinstance(m, dict):

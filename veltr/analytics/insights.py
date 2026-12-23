@@ -249,6 +249,25 @@ def structural_rules(metrics: dict, ctx: dict) -> list[Insight]:
                             "Mass reduction of unknown size", ["Lower stiffness"], "Optimisation study (NSGA-II: mass vs stiffness)")],
                 impact=0.4))
     vm = ctx.get("von_mises")
+    corner = ctx.get("sharp_corner")
+    if corner:
+        near = corner.get("stress_at_distance")
+        ev = [_ev("peak at the corner", corner["peak"] / 1e6, "MPa"), _ev("angle between the faces", corner["opening_deg"], "deg")]
+        if near is not None:
+            ev.append(_ev(f"{corner['read_distance'] * 1e3:.2g} mm from the corner", near / 1e6, "MPa"))
+        out.append(Insight(
+            "struct.concentration", "structural", "advisory", "Peak stress on a sharp inside corner",
+            "The highest stress sits on a sharp inside corner, where it may be a mesh effect: it keeps rising as the mesh is refined.",
+            ("Linear elasticity gives no finite stress at a sharp inside corner (about r^-0.46 for 90°), so the peak and "
+             "the safety factor taken from it depend on the element size there."
+             + (f" A short distance away the stress is {near / 1e6:.4g} MPa against {corner['peak'] / 1e6:.4g} MPa at the corner."
+                if near is not None else "")),
+            ev,
+            [Suggestion("Model the real fillet radius (or weld shape) at the corner, then refine the mesh there",
+                        "A fillet gives a finite peak that converges with refinement; a sharp corner never does.",
+                        "Trustworthy peak stress", ["More elements"], "Mesh-refinement study at the corner")],
+            impact=0.6, location={"point": corner["point"]}))
+        vm = None  # the corner case replaces the generic localised-peak advice
     if vm is not None and len(vm) > 100:
         vm = np.asarray(vm)
         p99 = np.percentile(vm, 99)
